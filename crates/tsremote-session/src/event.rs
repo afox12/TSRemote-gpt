@@ -124,7 +124,7 @@ pub struct SessionInfo {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SessionEvent {
     /// A session changed state or its statistics were refreshed.
-    Updated { session: SessionInfo },
+    Updated { session: Box<SessionInfo> },
     /// A text message arrived.
     Text {
         local_id: u64,

@@ -64,11 +64,9 @@ pub(crate) async fn run(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>
             (Some(_), Err(_)) => true,
             (None, _) => false,
         };
-        if stale {
-            if let Some(old) = bound.take() {
-                tracing::warn!(address = %old.ip, "the listener address is no longer valid; closing the listener");
-                old.close("address changed").await;
-            }
+        if stale && let Some(old) = bound.take() {
+            tracing::warn!(address = %old.ip, "the listener address is no longer valid; closing the listener");
+            old.close("address changed").await;
         }
 
         match (&bound, desired) {

@@ -133,10 +133,10 @@ pub fn describe(info: &ServiceStatusInfo) -> String {
         };
         lines.push(format!("  executable      {}{note}", path.display()));
     }
-    if let (RunState::Stopped, Some(code)) = (info.state, info.exit_code) {
-        if code != 0 {
-            lines.push(format!("  last exit code  {code} (see the service log)"));
-        }
+    if let (RunState::Stopped, Some(code)) = (info.state, info.exit_code)
+        && code != 0
+    {
+        lines.push(format!("  last exit code  {code} (see the service log)"));
     }
     lines.join("\n")
 }

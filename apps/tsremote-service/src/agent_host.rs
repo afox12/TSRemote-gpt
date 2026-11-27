@@ -6,7 +6,7 @@
 //! service starts it with that user's token and accepts exactly that process
 //! on the agent pipe.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -220,7 +220,7 @@ enum Child {
     /// Started in a user session with that user's token (service mode).
     AsUser(ChildProcess),
     /// Started as a child of this process (console mode).
-    Local(tokio::process::Child),
+    Local(Box<tokio::process::Child>),
 }
 
 impl Child {
@@ -258,7 +258,7 @@ fn agent_arguments(shared: &Shared) -> Vec<String> {
 
 fn start_in_user_session(
     shared: &Shared,
-    agent_exe: &PathBuf,
+    agent_exe: &Path,
     session: u32,
 ) -> Result<Started, String> {
     let user = session_user_name(session)
@@ -279,7 +279,7 @@ fn start_in_user_session(
     })
 }
 
-fn start_as_child(shared: &Shared, agent_exe: &PathBuf) -> Result<Started, String> {
+fn start_as_child(shared: &Shared, agent_exe: &Path) -> Result<Started, String> {
     let mut command = tokio::process::Command::new(agent_exe);
     command
         .args(agent_arguments(shared))
@@ -304,7 +304,7 @@ fn start_as_child(shared: &Shared, agent_exe: &PathBuf) -> Result<Started, Strin
             user: std::env::var("USERNAME").unwrap_or_default(),
             user_sid: current_user_sid().map_err(|e| e.to_string())?,
         },
-        child: Child::Local(child),
+        child: Child::Local(Box::new(child)),
     })
 }
 

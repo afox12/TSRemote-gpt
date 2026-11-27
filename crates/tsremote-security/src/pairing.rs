@@ -68,7 +68,7 @@ impl PairingCode {
 
     /// The code grouped for reading aloud, e.g. `1234 5678`.
     pub fn display_grouped(&self) -> String {
-        let group = if self.0.len() % 4 == 0 { 4 } else { 3 };
+        let group = if self.0.len().is_multiple_of(4) { 4 } else { 3 };
         self.0
             .as_bytes()
             .chunks(group)

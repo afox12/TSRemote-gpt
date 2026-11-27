@@ -353,7 +353,7 @@ pub enum ServerMessage {
         error: Option<IpcError>,
     },
     Event {
-        event: Event,
+        event: Box<Event>,
     },
 }
 
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), err);
 
         let event = ServerMessage::Event {
-            event: Event::PairingChanged { active: true },
+            event: Box::new(Event::PairingChanged { active: true }),
         };
         let json = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), event);

@@ -213,11 +213,10 @@ async fn watch(
                 } else {
                     print_event(&event, &mut states);
                 }
-                if let (Some(id), Event::Session(tsremote_session::SessionEvent::Updated { session })) = (only_session, &event) {
-                    if session.local_id == id && session.state.is_closed() {
+                if let (Some(id), Event::Session(tsremote_session::SessionEvent::Updated { session })) = (only_session, &event)
+                    && session.local_id == id && session.state.is_closed() {
                         return Ok(());
                     }
-                }
             }
             result = tokio::signal::ctrl_c() => {
                 result.context("cannot wait for Ctrl+C")?;

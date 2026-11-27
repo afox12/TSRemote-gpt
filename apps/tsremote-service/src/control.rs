@@ -115,9 +115,10 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
                             // A client that cannot keep up misses events
                             // instead of blocking the service.
                             Ok(event) => {
-                                if out.try_send(ServerMessage::Event { event }).is_err()
-                                    && out.is_closed()
-                                {
+                                let message = ServerMessage::Event {
+                                    event: Box::new(event),
+                                };
+                                if out.try_send(message).is_err() && out.is_closed() {
                                     break;
                                 }
                             }
@@ -184,10 +185,10 @@ fn storage_error(e: impl std::fmt::Display) -> IpcError {
 /// Looks up the path Tailscale currently uses for a session's peer.
 async fn refresh_path(shared: &Shared, local_id: u64, node_id: Option<&str>) {
     let Some(node_id) = node_id else { return };
-    if let Ok(snapshot) = shared.tailscale.status_fresh().await {
-        if let Some(device) = snapshot.peer_by_stable_id(node_id) {
-            lock(&shared.session_paths).insert(local_id, device.path.clone());
-        }
+    if let Ok(snapshot) = shared.tailscale.status_fresh().await
+        && let Some(device) = snapshot.peer_by_stable_id(node_id)
+    {
+        lock(&shared.session_paths).insert(local_id, device.path.clone());
     }
 }
 
@@ -252,11 +253,15 @@ async fn connect(
             ),
         ));
     }
-    if let Some(expected) = resolved.expected.filter(|_| code.is_none()) {
+    // One interactive session per device: a second one would only compete
+    // with the first. The device is recognised by its identity when that is
+    // known, and by the address being connected to otherwise.
+    if code.is_none() {
         let existing = shared.manager.sessions().into_iter().find(|s| {
             s.direction == Direction::Outgoing
-                && s.peer_device_id == expected
                 && s.purpose == SessionPurpose::INTERACTIVE.name()
+                && (resolved.expected.is_some_and(|id| id == s.peer_device_id)
+                    || s.remote_addr == Some(resolved.remote))
         });
         if let Some(existing) = existing {
             return Err(IpcError::new(
@@ -319,17 +324,12 @@ async fn ping(shared: &Shared, target: &str, count: u32) -> Result<Response, Ipc
     let session = shared.manager.connect(request).await?;
     let deadline = Instant::now() + PING_INTERVAL * (count as u32) + Duration::from_secs(4);
     let mut last = session.clone();
-    loop {
-        match shared.manager.session(session.local_id) {
-            Some(info) => {
-                let done = info.rtt.samples >= count;
-                last = info;
-                if done || Instant::now() >= deadline {
-                    break;
-                }
-            }
-            // The probe ended early (connection lost).
-            None => break,
+    // The loop also ends when the probe session disappears (connection lost).
+    while let Some(info) = shared.manager.session(session.local_id) {
+        let done = info.rtt.samples >= count;
+        last = info;
+        if done || Instant::now() >= deadline {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }

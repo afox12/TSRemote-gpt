@@ -2860,16 +2860,10 @@ dependencies = [
 [[package]]
 name = "tsremote-audio"
 version = "0.1.0"
-dependencies = [
- "tsremote-core",
-]
 
 [[package]]
 name = "tsremote-capture"
 version = "0.1.0"
-dependencies = [
- "tsremote-core",
-]
 
 [[package]]
 name = "tsremote-cli"
@@ -2892,9 +2886,6 @@ dependencies = [
 [[package]]
 name = "tsremote-codec"
 version = "0.1.0"
-dependencies = [
- "tsremote-core",
-]
 
 [[package]]
 name = "tsremote-core"
@@ -2925,9 +2916,6 @@ dependencies = [
 [[package]]
 name = "tsremote-input"
 version = "0.1.0"
-dependencies = [
- "tsremote-core",
-]
 
 [[package]]
 name = "tsremote-ipc"
@@ -3060,10 +3048,6 @@ dependencies = [
 name = "tsremote-tests"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "serde_json",
  "tokio",
  "tsremote-core",
  "tsremote-ipc",
@@ -3079,9 +3063,6 @@ dependencies = [
 [[package]]
 name = "tsremote-transfer"
 version = "0.1.0"
-dependencies = [
- "tsremote-core",
-]
 
 [[package]]
 name = "typenum"

@@ -172,7 +172,7 @@ impl Inner {
 
     fn publish(&self, entry: &Entry) {
         let _ = self.events.send(SessionEvent::Updated {
-            session: Self::info_of(entry),
+            session: Box::new(Self::info_of(entry)),
         });
     }
 
@@ -821,11 +821,11 @@ impl Inner {
                 self.finalize(&entry, SessionError::from_local_close(CloseReason::USER));
                 return;
             }
-            if let Some(resolver) = &request.resolver {
-                if let Some((remote, local_ip)) = resolver.resolve().await {
-                    request.remote = remote;
-                    request.local_ip = local_ip;
-                }
+            if let Some(resolver) = &request.resolver
+                && let Some((remote, local_ip)) = resolver.resolve().await
+            {
+                request.remote = remote;
+                request.local_ip = local_ip;
             }
         }
     }

@@ -66,7 +66,7 @@ impl Drop for AbortOnDrop {
 
 fn publish(entry: &Entry, events: &broadcast::Sender<SessionEvent>) {
     let _ = events.send(SessionEvent::Updated {
-        session: entry.snapshot(),
+        session: Box::new(entry.snapshot()),
     });
 }
 

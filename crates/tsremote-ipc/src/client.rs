@@ -118,6 +118,9 @@ impl ControlClient {
     }
 
     /// Subscribes to service events. Can be called once per connection.
+    ///
+    /// The returned receiver ends when this client is dropped, so keep the
+    /// client alive for as long as events are wanted.
     pub async fn subscribe(
         &self,
         timeout: Duration,
@@ -156,7 +159,7 @@ async fn read_loop(
                 }
             }
             Ok(ServerMessage::Event { event }) => {
-                let _ = events.send(event);
+                let _ = events.send(*event);
             }
             Err(e) => {
                 if !matches!(e, CodecError::Closed) {

@@ -478,7 +478,7 @@ async fn run(
                 },
                 _ = ticker.tick() => {
                     tick = tick.wrapping_add(1);
-                    if let Err(e) = refresh(&client, &model, tick % FULL_REFRESH_EVERY == 0).await {
+                    if let Err(e) = refresh(&client, &model, tick.is_multiple_of(FULL_REFRESH_EVERY)).await {
                         break e.to_string();
                     }
                 },

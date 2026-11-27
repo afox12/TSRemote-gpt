@@ -97,10 +97,10 @@ impl<P: TailscaleProvider> TailscaleProvider for CachingProvider<P> {
         // Holding the lock across the fetch makes concurrent callers share a
         // single CLI invocation instead of each starting their own.
         let mut guard = self.cache.lock().await;
-        if let Some(cached) = guard.as_ref() {
-            if cached.at.elapsed() < self.ttl {
-                return cached.result.clone();
-            }
+        if let Some(cached) = guard.as_ref()
+            && cached.at.elapsed() < self.ttl
+        {
+            return cached.result.clone();
         }
         let result = self.inner.status().await;
         *guard = Some(Cached {

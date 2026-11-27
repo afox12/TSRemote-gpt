@@ -130,6 +130,9 @@ macro_rules! open_enum {
             }
 
             /// Whether this build assigns a meaning to the value.
+            // The assigned values are listed one by one: they are not
+            // required to stay contiguous as the protocol grows.
+            #[allow(clippy::manual_range_patterns)]
             pub fn is_known(self) -> bool {
                 matches!(self.0, $( $value )|+)
             }

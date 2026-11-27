@@ -97,14 +97,13 @@ fn find_device<'a>(
     }
     // Maybe the name (or fingerprint) of a paired TS Remote device was given.
     let trusted = shared.trust.find(target);
-    if let [device] = trusted.as_slice() {
-        if let Some(found) = device
+    if let [device] = trusted.as_slice()
+        && let Some(found) = device
             .tailscale_node_id
             .as_deref()
             .and_then(|id| snapshot.peer_by_stable_id(id))
-        {
-            return Ok(found);
-        }
+    {
+        return Ok(found);
     }
     Err(IpcError::new(
         "device_not_found",
