@@ -140,7 +140,7 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 | Real Tailscale interface | `cargo test -p tsremote-tests --test network -- --ignored` | 2 passed: QUIC handshake on the Tailscale address; no answer on 127.0.0.1 |
 | Release build | `cargo build --workspace --release --target x86_64-pc-windows-msvc` | 4 executables (2.5 - 8.7 MB) |
 | Release, console mode, real Tailscale | `tsremote diagnostics`, `devices`, `connect` | listener on the Tailscale address, agent connected, 8 devices listed; connect to an unpaired peer refused with instructions; connect to a peer without TS Remote times out after 10 s |
-| Local package | `installer\scriptsuild.ps1 -Zip` | all checks passed, then `dist\TSRemote-0.1.0-x64.zip`; extracted copy verified (`sha256sum -c`, console-mode start). See `local-package.txt` |
+| Local package | `installer\scripts\build.ps1 -Zip` | all checks passed, then `dist\TSRemote-0.1.0-x64.zip`; extracted copy verified (`sha256sum -c`, console-mode start). See `local-package.txt` |
 | Two instances, loopback | see `loopback-two-instances-release.txt` | pairing, wrong code, messages both ways, RTT, ping, one-way permission, restart + reconnect, revoke, single instance |
 
 | Question | Answer |
@@ -200,10 +200,10 @@ Each work session ends with: 1. what was completed, 2. new files,
 | Latest commit | head of `develop`; see `git log -1` |
 | Sync | `develop` and `main` are in sync with `origin` after each work session |
 | Tags | none (V0.1 not accepted) |
-| Release | none. Local package: `dist\TSRemote-0.1.0-x64.zip` (built by `installer\scriptsuild.ps1 -Zip`, not committed) |
+| Release | none. Local package: `dist\TSRemote-0.1.0-x64.zip` (built by `installer\scripts\build.ps1 -Zip`, not committed) |
 | Last CI run | **BLOCKED** - runs 46045090087 (CI) and 46045090067 (Windows build) on `develop` did not start: "recent account payments have failed or your spending limit needs to be increased". No job step ran, so they say nothing about the code |
 
 Until GitHub Actions is usable again, the checks of `ci.yml` are run locally
-by `installer\scriptsuild.ps1` (format, clippy, tests, release build).
+by `installer\scripts\build.ps1` (format, clippy, tests, release build).
 Commits pushed in the meantime carry `[skip ci]` to avoid runs that cannot
 start.
