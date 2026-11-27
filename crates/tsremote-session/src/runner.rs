@@ -1,0 +1,310 @@
+//! The loop serving one session on one connection: heartbeats, round-trip
+//! time, liveness, text messages and orderly shutdown.
+
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::MissedTickBehavior;
+use tsremote_core::SessionId;
+use tsremote_core::timeutil::unix_now_millis;
+use tsremote_network::{FrameReader, FrameWriter, NetworkError, PeerConnection};
+use tsremote_protocol::datagram::{Datagram, DatagramChannel};
+use tsremote_protocol::message::{
+    ErrorMessage, Heartbeat, HeartbeatResponse, SessionClose, Text, truncate_reason,
+};
+use tsremote_protocol::types::CloseReason;
+use tsremote_protocol::{ErrorCode, Frame, Message, close_code};
+
+use crate::entry::{Command, Entry};
+use crate::error::{FailureKind, SessionError};
+use crate::event::SessionEvent;
+
+/// Time allowed for the final frames to reach the peer.
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Payload size of the datagram probes.
+const PROBE_SIZE: usize = 64;
+
+/// Microseconds on a process-wide monotonic clock.
+fn monotonic_micros() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// How a session loop ended.
+#[derive(Debug)]
+pub(crate) enum LoopExit {
+    /// This device closed the session.
+    Local(CloseReason),
+    /// The peer closed the session.
+    Peer(CloseReason, String),
+    /// The connection failed or the peer misbehaved.
+    Failed(SessionError),
+}
+
+pub(crate) struct LoopContext<'a> {
+    pub connection: &'a PeerConnection,
+    pub writer: FrameWriter,
+    pub reader: FrameReader,
+    pub session_id: SessionId,
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
+    pub entry: &'a Arc<Entry>,
+    pub events: &'a broadcast::Sender<SessionEvent>,
+    pub commands: &'a mut mpsc::Receiver<Command>,
+}
+
+/// Aborts a task when dropped, so helper tasks never outlive the loop.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn publish(entry: &Entry, events: &broadcast::Sender<SessionEvent>) {
+    let _ = events.send(SessionEvent::Updated {
+        session: entry.snapshot(),
+    });
+}
+
+/// Serves the session until it ends, then closes the connection.
+pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
+    let LoopContext {
+        connection,
+        mut writer,
+        mut reader,
+        session_id,
+        heartbeat_interval,
+        heartbeat_timeout,
+        entry,
+        events,
+        commands,
+    } = ctx;
+
+    // Frame reads are not cancellation safe, so a dedicated task performs them.
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Frame, NetworkError>>(64);
+    let _reader_task = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let result = reader.recv().await;
+            let ended = result.is_err();
+            if frame_tx.send(result).await.is_err() || ended {
+                break;
+            }
+        }
+    }));
+
+    // Datagram probes: echo the peer's probes, report echoes of our own.
+    let (probe_tx, mut probe_rx) = mpsc::channel::<u32>(64);
+    let datagram_connection = connection.clone();
+    let _datagram_task = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            match datagram_connection.read_datagram().await {
+                Ok(datagram) => match datagram.channel {
+                    DatagramChannel::Probe => {
+                        let _ = datagram_connection.send_datagram(&datagram.reply());
+                    }
+                    DatagramChannel::ProbeReply => {
+                        let _ = probe_tx.try_send(datagram.sequence);
+                    }
+                },
+                // A malformed datagram is dropped; datagrams are unreliable anyway.
+                Err(NetworkError::Protocol(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }));
+
+    let mut ticker = tokio::time::interval(heartbeat_interval);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_received = Instant::now();
+    let mut heartbeat_seq = 0u64;
+    let mut probe_seq = 0u32;
+
+    let exit = loop {
+        tokio::select! {
+            command = commands.recv() => match command {
+                // Every handle to the session is gone.
+                None => break LoopExit::Local(CloseReason::USER),
+                Some(Command::Close { reason, message }) => {
+                    let close = Message::SessionClose(SessionClose {
+                        reason,
+                        message: truncate_reason(message),
+                    });
+                    let _ = writer.send(session_id, &close).await;
+                    break LoopExit::Local(reason);
+                }
+                Some(Command::SendText { text, reply }) => {
+                    let seq = entry.with(|s| s.next_text_seq);
+                    let message = Message::Text(Text { seq, text });
+                    match writer.send(session_id, &message).await {
+                        Ok(()) => {
+                            entry.with(|s| {
+                                s.next_text_seq += 1;
+                                s.info.texts_sent += 1;
+                            });
+                            let _ = reply.send(Ok(seq));
+                        }
+                        // An invalid message (too long) is the caller's
+                        // problem; the session itself is fine.
+                        Err(NetworkError::Protocol(e)) => {
+                            let _ = reply.send(Err(SessionError::new(
+                                FailureKind::InvalidRequest,
+                                e.to_string(),
+                            )));
+                        }
+                        Err(e) => {
+                            let error = SessionError::from(e);
+                            let _ = reply.send(Err(error.clone()));
+                            break LoopExit::Failed(error);
+                        }
+                    }
+                }
+            },
+
+            frame = frame_rx.recv() => {
+                let frame = match frame {
+                    Some(Ok(frame)) => frame,
+                    Some(Err(NetworkError::StreamFinished)) | None => {
+                        break LoopExit::Failed(SessionError::new(
+                            FailureKind::Network,
+                            "the remote device ended the connection",
+                        ));
+                    }
+                    Some(Err(e)) => break LoopExit::Failed(e.into()),
+                };
+                if frame.header.session_id != session_id {
+                    break LoopExit::Failed(SessionError::protocol(
+                        "received a frame for a different session",
+                    ));
+                }
+                last_received = Instant::now();
+                match frame.message {
+                    Message::Heartbeat(Heartbeat { seq, timestamp_micros }) => {
+                        let response = Message::HeartbeatResponse(HeartbeatResponse {
+                            seq,
+                            echo_timestamp_micros: timestamp_micros,
+                        });
+                        if let Err(e) = writer.send(session_id, &response).await {
+                            break LoopExit::Failed(e.into());
+                        }
+                    }
+                    Message::HeartbeatResponse(HeartbeatResponse { seq, echo_timestamp_micros }) => {
+                        // Only answers to heartbeats we actually sent count.
+                        if seq != 0 && seq <= heartbeat_seq {
+                            let rtt = monotonic_micros().saturating_sub(echo_timestamp_micros);
+                            entry.with(|s| {
+                                s.info.rtt.record(rtt);
+                                s.info.heartbeats_acked += 1;
+                            });
+                        }
+                    }
+                    Message::Text(Text { seq, text }) => {
+                        let fresh = entry.with(|s| {
+                            if seq <= s.last_rx_text_seq {
+                                return None;
+                            }
+                            s.last_rx_text_seq = seq;
+                            s.info.texts_received += 1;
+                            Some((s.info.peer_device_id, s.info.peer_name.clone()))
+                        });
+                        if let Some((peer_device_id, peer_name)) = fresh {
+                            let _ = events.send(SessionEvent::Text {
+                                local_id: entry.local_id,
+                                session_id,
+                                peer_device_id,
+                                peer_name,
+                                seq,
+                                text,
+                                received_at_unix_ms: unix_now_millis(),
+                            });
+                        }
+                    }
+                    Message::SessionClose(SessionClose { reason, message }) => {
+                        break LoopExit::Peer(reason, message);
+                    }
+                    Message::Error(error) if error.fatal => {
+                        break LoopExit::Failed(SessionError::from_peer(&error));
+                    }
+                    Message::Error(error) => {
+                        tracing::warn!(code = %error.code, message = %error.message, "peer reported an error");
+                    }
+                    other => {
+                        break LoopExit::Failed(SessionError::protocol(format!(
+                            "{} is not valid inside a session",
+                            other.name()
+                        )));
+                    }
+                }
+            },
+
+            Some(_sequence) = probe_rx.recv() => {
+                entry.with(|s| s.info.probes_acked += 1);
+            },
+
+            _ = ticker.tick() => {
+                if last_received.elapsed() > heartbeat_timeout {
+                    break LoopExit::Failed(SessionError::new(
+                        FailureKind::Timeout,
+                        format!(
+                            "no answer from the remote device for {} ms",
+                            last_received.elapsed().as_millis()
+                        ),
+                    ));
+                }
+                heartbeat_seq += 1;
+                let heartbeat = Message::Heartbeat(Heartbeat {
+                    seq: heartbeat_seq,
+                    timestamp_micros: monotonic_micros(),
+                });
+                if let Err(e) = writer.send(session_id, &heartbeat).await {
+                    break LoopExit::Failed(e.into());
+                }
+                let probe_sent = connection.max_datagram_size().is_some() && {
+                    probe_seq = probe_seq.wrapping_add(1);
+                    let probe = Datagram::probe(probe_seq, monotonic_micros(), PROBE_SIZE);
+                    connection.send_datagram(&probe).is_ok()
+                };
+                let quic_rtt = connection.rtt().as_micros() as u64;
+                entry.with(|s| {
+                    s.info.heartbeats_sent += 1;
+                    s.info.quic_rtt_micros = quic_rtt;
+                    if probe_sent {
+                        s.info.probes_sent += 1;
+                    }
+                });
+                publish(entry, events);
+            },
+        }
+    };
+
+    match &exit {
+        LoopExit::Local(reason) => {
+            writer.finish(FLUSH_TIMEOUT).await;
+            let code = match *reason {
+                CloseReason::SHUTDOWN => close_code::SHUTDOWN,
+                CloseReason::REVOKED => close_code::UNAUTHORIZED,
+                CloseReason::REPLACED => close_code::REPLACED,
+                _ => close_code::NORMAL,
+            };
+            connection.close(code, reason.name());
+        }
+        LoopExit::Peer(..) => connection.close(close_code::NORMAL, "closed by peer"),
+        LoopExit::Failed(error) => match error.kind {
+            FailureKind::Protocol => {
+                let report = Message::Error(ErrorMessage::fatal(
+                    ErrorCode::PROTOCOL_VIOLATION,
+                    error.message.clone(),
+                ));
+                let _ = writer.send(session_id, &report).await;
+                writer.finish(FLUSH_TIMEOUT).await;
+                connection.close(close_code::PROTOCOL_ERROR, "protocol violation");
+            }
+            FailureKind::Timeout => connection.close(close_code::TIMEOUT, "heartbeat timeout"),
+            _ => connection.close(close_code::NORMAL, "session ended"),
+        },
+    }
+    exit
+}

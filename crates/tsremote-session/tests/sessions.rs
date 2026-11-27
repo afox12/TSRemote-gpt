@@ -1,0 +1,1254 @@
+//! Integration tests of the session layer over real QUIC connections on the
+//! loopback interface.
+//!
+//! Network outages are produced with a small UDP relay that can be told to
+//! drop every packet. This exercises the real detection, reconnect and resume
+//! code, but it is still one machine: it does not replace the two-machine
+//! tests over Tailscale described in `docs/testing.md`.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use tokio::net::UdpSocket;
+use tsremote_core::config::{NetworkConfig, SessionConfig};
+use tsremote_core::{DeviceId, SessionId};
+use tsremote_network::{Connector, Listener, NetworkError};
+use tsremote_protocol::message::{SessionPurpose, Text};
+use tsremote_protocol::types::CloseReason;
+use tsremote_protocol::{Message, Permissions, close_code};
+use tsremote_security::{
+    DeviceIdentity, PairingCode, PairingManager, PairingSecret, TrustStore, TrustedDevice,
+};
+use tsremote_session::{
+    ConnectRequest, Direction, FailureKind, NoNodeVerification, NodeInfo, NodeVerifier,
+    SessionEvent, SessionInfo, SessionManager, SessionSettings, SessionState,
+};
+
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+fn settings(name: &str) -> SessionSettings {
+    SessionSettings {
+        device_name: name.to_owned(),
+        network: NetworkConfig {
+            connect_timeout_ms: 1_000,
+            idle_timeout_ms: 3_000,
+            keep_alive_interval_ms: 500,
+            auth_timeout_ms: 2_000,
+            ..NetworkConfig::default()
+        },
+        session: SessionConfig {
+            heartbeat_interval_ms: 100,
+            heartbeat_timeout_ms: 600,
+            resume_ttl_ms: 6_000,
+            reconnect_initial_delay_ms: 100,
+            reconnect_max_delay_ms: 300,
+            reconnect_max_attempts: 0,
+        },
+        require_tailscale_identity: false,
+    }
+}
+
+/// One TS Remote device: identity, trust store, pairing and a listener.
+struct Node {
+    identity: Arc<DeviceIdentity>,
+    trust: Arc<TrustStore>,
+    pairing: Arc<PairingManager>,
+    manager: SessionManager,
+    listener: Arc<Listener>,
+    addr: SocketAddr,
+    events: Arc<Mutex<Vec<SessionEvent>>>,
+}
+
+impl Node {
+    fn start(name: &str) -> Self {
+        Self::start_with(settings(name), Arc::new(NoNodeVerification))
+    }
+
+    fn start_with(settings: SessionSettings, verifier: Arc<dyn NodeVerifier>) -> Self {
+        let identity = Arc::new(DeviceIdentity::generate().unwrap());
+        let trust = Arc::new(TrustStore::in_memory());
+        let pairing = Arc::new(PairingManager::new());
+        let manager = SessionManager::new(
+            identity.clone(),
+            trust.clone(),
+            pairing.clone(),
+            verifier,
+            settings.clone(),
+        );
+        let listener = Arc::new(
+            Listener::bind(SocketAddr::new(LOOPBACK, 0), &identity, &settings.network).unwrap(),
+        );
+        let addr = listener.local_addr();
+        {
+            let (listener, manager) = (listener.clone(), manager.clone());
+            tokio::spawn(async move {
+                while let Some(incoming) = listener.accept().await {
+                    manager.accept(incoming);
+                }
+            });
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (events, mut rx) = (events.clone(), manager.subscribe());
+            tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(event) => events.lock().unwrap().push(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        Self {
+            identity,
+            trust,
+            pairing,
+            manager,
+            listener,
+            addr,
+            events,
+        }
+    }
+
+    fn id(&self) -> DeviceId {
+        self.identity.device_id()
+    }
+
+    fn start_pairing(&self) -> PairingCode {
+        self.pairing.start(Duration::from_secs(60), 3, 8)
+    }
+
+    fn request(&self, remote: SocketAddr, expected: Option<DeviceId>) -> ConnectRequest {
+        ConnectRequest {
+            expected_device: expected,
+            ..ConnectRequest::new(remote, LOOPBACK)
+        }
+    }
+
+    /// Pairs this device (as the connecting side) with `server`.
+    async fn pair_with(&self, server: &Node) -> SessionInfo {
+        let code = server.start_pairing();
+        let request = ConnectRequest {
+            pairing_code: Some(code),
+            ..self.request(server.addr, None)
+        };
+        self.manager
+            .connect(request)
+            .await
+            .expect("pairing succeeds")
+    }
+
+    fn texts(&self) -> Vec<(DeviceId, u64, String)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Text {
+                    peer_device_id,
+                    seq,
+                    text,
+                    ..
+                } => Some((*peer_device_id, *seq, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn rejections(&self) -> Vec<FailureKind> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Rejected { reason, .. } => Some(reason.kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The reason the session `local_id` was closed with, if it was.
+    fn closed_reason(&self, local_id: u64) -> Option<FailureKind> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                SessionEvent::Updated { session } if session.local_id == local_id => {
+                    match &session.state {
+                        SessionState::Closed { reason } => Some(reason.kind),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+    }
+}
+
+/// Polls `condition` until it holds or `timeout` elapses.
+async fn wait_for(what: &str, timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(8);
+
+/// A UDP relay in front of a server address that can drop all traffic.
+struct Relay {
+    addr: SocketAddr,
+    blocked: Arc<AtomicBool>,
+}
+
+impl Relay {
+    async fn start(server: SocketAddr) -> Self {
+        let front = Arc::new(UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap());
+        let addr = front.local_addr().unwrap();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let flag = blocked.clone();
+        tokio::spawn(async move {
+            let mut upstreams: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+            let mut buf = vec![0u8; 65_536];
+            loop {
+                let Ok((len, client)) = front.recv_from(&mut buf).await else {
+                    continue;
+                };
+                if flag.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let upstream = match upstreams.get(&client) {
+                    Some(socket) => socket.clone(),
+                    None => {
+                        let socket =
+                            Arc::new(UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap());
+                        socket.connect(server).await.unwrap();
+                        upstreams.insert(client, socket.clone());
+                        let (front, flag, back) = (front.clone(), flag.clone(), socket.clone());
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 65_536];
+                            loop {
+                                let Ok(len) = back.recv(&mut buf).await else {
+                                    continue;
+                                };
+                                if !flag.load(Ordering::SeqCst) {
+                                    let _ = front.send_to(&buf[..len], client).await;
+                                }
+                            }
+                        });
+                        socket
+                    }
+                };
+                let _ = upstream.send(&buf[..len]).await;
+            }
+        });
+        Self { addr, blocked }
+    }
+
+    fn block(&self) {
+        self.blocked.store(true, Ordering::SeqCst);
+    }
+
+    fn unblock(&self) {
+        self.blocked.store(false, Ordering::SeqCst);
+    }
+}
+
+// --------------------------------------------------------------------- //
+// Pairing and authentication
+// --------------------------------------------------------------------- //
+
+#[tokio::test]
+async fn pairing_creates_trust_on_both_sides_and_an_active_session() {
+    let a = Node::start("accepting");
+    let b = Node::start("connecting");
+    let session = b.pair_with(&a).await;
+
+    assert!(session.state.is_active());
+    assert_eq!(session.direction, Direction::Outgoing);
+    assert_eq!(session.peer_device_id, a.id());
+    assert_eq!(session.peer_name, "accepting");
+    assert!(!session.session_id.is_zero());
+    assert!(!session.resumed);
+
+    // The accepting device lets the connecting device open sessions ...
+    let at_a = a.trust.get(&b.id()).expect("a trusts b");
+    assert_eq!(at_a.permissions, Permissions::INCOMING_SESSION);
+    assert_eq!(at_a.name, "connecting");
+    // ... but pairing grants nothing in the other direction.
+    let at_b = b.trust.get(&a.id()).expect("b knows a");
+    assert_eq!(at_b.permissions, Permissions::NONE);
+    assert_eq!(
+        at_a.secret, at_b.secret,
+        "both sides derived the same secret"
+    );
+
+    // The code is single use.
+    assert!(!a.pairing.is_active());
+
+    wait_for("the incoming session", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = &a.manager.sessions()[0];
+    assert_eq!(incoming.direction, Direction::Incoming);
+    assert_eq!(incoming.peer_device_id, b.id());
+    assert_eq!(incoming.session_id, session.session_id);
+    assert_eq!(incoming.permissions, Permissions::INCOMING_SESSION);
+
+    let paired = |node: &Node, direction| {
+        node.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::Paired { direction: d, .. } if *d == direction))
+    };
+    assert!(paired(&a, Direction::Incoming));
+    assert!(paired(&b, Direction::Outgoing));
+}
+
+#[tokio::test]
+async fn paired_devices_authenticate_without_a_code() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let first = b.pair_with(&a).await;
+    b.manager.close(first.local_id).await.unwrap();
+    wait_for("sessions to end", WAIT, || {
+        a.manager.sessions().is_empty() && b.manager.sessions().is_empty()
+    })
+    .await;
+
+    let second = b
+        .manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap();
+    assert!(second.state.is_active());
+    assert_ne!(second.session_id, first.session_id);
+    assert!(a.trust.get(&b.id()).unwrap().last_seen_unix > 0);
+}
+
+#[tokio::test]
+async fn a_device_that_was_never_paired_is_rejected() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+
+    // The connecting device itself refuses to talk to an unknown device.
+    let error = b
+        .manager
+        .connect(b.request(a.addr, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::NotPaired);
+
+    // A device that *claims* a pairing the accepting device does not have.
+    b.trust
+        .add(TrustedDevice {
+            device_id: a.id(),
+            name: "a".into(),
+            paired_at_unix: 1,
+            last_seen_unix: 0,
+            permissions: Permissions::NONE,
+            tailscale_node_id: None,
+            tailscale_name: None,
+            secret: PairingSecret::from_bytes([7; 32]),
+        })
+        .unwrap();
+    let error = b
+        .manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::NotPaired, "{error}");
+    wait_for("the rejection event", WAIT, || {
+        a.rejections().contains(&FailureKind::NotPaired)
+    })
+    .await;
+    assert!(a.manager.sessions().is_empty());
+    assert!(b.manager.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn a_wrong_pairing_secret_fails_authentication() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let session = b.pair_with(&a).await;
+    b.manager.close(session.local_id).await.unwrap();
+
+    // Corrupt the connecting side's copy of the secret.
+    let mut entry = b.trust.get(&a.id()).unwrap();
+    entry.secret = PairingSecret::from_bytes([0xEE; 32]);
+    b.trust.add(entry).unwrap();
+
+    let error = b
+        .manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::AuthFailed, "{error}");
+    wait_for("the rejection event", WAIT, || {
+        a.rejections().contains(&FailureKind::AuthFailed)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wrong_pairing_codes_are_counted_and_lock_the_code() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let real = a.start_pairing(); // 3 attempts
+    let wrong = || {
+        // A code that certainly differs from the real one.
+        let other = if real == PairingCode::parse("00000000").unwrap() {
+            "11111111"
+        } else {
+            "00000000"
+        };
+        ConnectRequest {
+            pairing_code: Some(PairingCode::parse(other).unwrap()),
+            ..b.request(a.addr, None)
+        }
+    };
+
+    for remaining in [2u32, 1] {
+        let error = b.manager.connect(wrong()).await.unwrap_err();
+        assert_eq!(error.kind, FailureKind::PairingFailed, "{error}");
+        wait_for("the attempt to be counted", WAIT, || {
+            a.pairing
+                .status()
+                .is_some_and(|s| s.attempts_left == remaining)
+        })
+        .await;
+    }
+    // Third wrong attempt uses up the code.
+    let error = b.manager.connect(wrong()).await.unwrap_err();
+    assert_eq!(error.kind, FailureKind::PairingFailed);
+    wait_for("the code to be invalidated", WAIT, || {
+        !a.pairing.is_active()
+    })
+    .await;
+
+    // Even the correct code is useless now.
+    let request = ConnectRequest {
+        pairing_code: Some(real),
+        ..b.request(a.addr, None)
+    };
+    let error = b.manager.connect(request).await.unwrap_err();
+    assert_eq!(error.kind, FailureKind::PairingUnavailable, "{error}");
+    assert!(a.trust.is_empty() && b.trust.is_empty());
+}
+
+#[tokio::test]
+async fn pairing_without_an_active_code_is_refused() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let request = ConnectRequest {
+        pairing_code: Some(PairingCode::parse("12345678").unwrap()),
+        ..b.request(a.addr, None)
+    };
+    let error = b.manager.connect(request).await.unwrap_err();
+    assert_eq!(error.kind, FailureKind::PairingUnavailable);
+    assert!(a.trust.is_empty());
+}
+
+#[tokio::test]
+async fn connecting_to_a_different_device_than_expected_fails() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let someone_else = DeviceIdentity::generate().unwrap().device_id();
+    let error = b
+        .manager
+        .connect(b.request(a.addr, Some(someone_else)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::IdentityMismatch, "{error}");
+}
+
+// --------------------------------------------------------------------- //
+// Authorization and revocation
+// --------------------------------------------------------------------- //
+
+#[tokio::test]
+async fn revoking_a_device_ends_its_session_and_blocks_reconnects() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let session = b.pair_with(&a).await;
+    wait_for("the incoming session", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+
+    assert!(a.trust.revoke(&b.id()).unwrap().is_some());
+    assert_eq!(
+        a.manager
+            .disconnect_device(b.id(), CloseReason::REVOKED)
+            .await,
+        1
+    );
+
+    wait_for("the session to end on both sides", WAIT, || {
+        a.manager.sessions().is_empty() && b.manager.sessions().is_empty()
+    })
+    .await;
+    // The connecting side learns why and does not try to reconnect.
+    assert_eq!(
+        b.closed_reason(session.local_id),
+        Some(FailureKind::Revoked)
+    );
+
+    let error = b
+        .manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::NotPaired, "{error}");
+}
+
+#[tokio::test]
+async fn a_paired_device_without_permission_cannot_open_a_session() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let session = b.pair_with(&a).await;
+    b.manager.close(session.local_id).await.unwrap();
+    wait_for("sessions to end", WAIT, || a.manager.sessions().is_empty()).await;
+
+    assert!(a.trust.set_permissions(&b.id(), Permissions::NONE).unwrap());
+    let error = b
+        .manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::PermissionDenied, "{error}");
+    assert!(a.manager.sessions().is_empty());
+
+    // Pairing in one direction does not allow the reverse direction either:
+    // `a` holds b's secret but b never granted it anything.
+    let error = a
+        .manager
+        .connect(a.request(b.addr, Some(b.id())))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::PermissionDenied, "{error}");
+}
+
+struct MapVerifier(Mutex<HashMap<IpAddr, Result<Option<NodeInfo>, String>>>);
+
+#[async_trait]
+impl NodeVerifier for MapVerifier {
+    async fn verify(&self, addr: IpAddr) -> Result<Option<NodeInfo>, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&addr)
+            .cloned()
+            .unwrap_or(Ok(None))
+    }
+}
+
+#[tokio::test]
+async fn the_tailscale_node_of_a_connection_is_verified() {
+    let node = |id: &str| NodeInfo {
+        stable_id: id.into(),
+        name: format!("node-{id}"),
+    };
+    let verifier = Arc::new(MapVerifier(Mutex::new(HashMap::new())));
+    let mut strict = settings("a");
+    strict.require_tailscale_identity = true;
+    let a = Node::start_with(strict, verifier.clone());
+    let b = Node::start("b");
+    let pair_request = |code| ConnectRequest {
+        pairing_code: Some(code),
+        ..b.request(a.addr, None)
+    };
+
+    // 1. The source address belongs to no tailnet node: refused before pairing.
+    let error = b
+        .manager
+        .connect(pair_request(a.start_pairing()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::TailscaleIdentity, "{error}");
+    assert!(a.trust.is_empty());
+    assert_eq!(
+        a.pairing.status().unwrap().attempts_left,
+        3,
+        "no pairing attempt was consumed"
+    );
+
+    // 2. Tailscale cannot be asked at all: refused as well (fail closed).
+    verifier
+        .0
+        .lock()
+        .unwrap()
+        .insert(LOOPBACK, Err("tailscale is stopped".into()));
+    let error = b
+        .manager
+        .connect(pair_request(a.start_pairing()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::TailscaleIdentity, "{error}");
+
+    // 3. A known node may pair; the pairing is bound to that node.
+    verifier
+        .0
+        .lock()
+        .unwrap()
+        .insert(LOOPBACK, Ok(Some(node("n1"))));
+    let session = b
+        .manager
+        .connect(pair_request(a.start_pairing()))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.trust.get(&b.id()).unwrap().tailscale_node_id.as_deref(),
+        Some("n1")
+    );
+    wait_for("the incoming session", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+    assert_eq!(
+        a.manager.sessions()[0].tailscale_node_id.as_deref(),
+        Some("n1")
+    );
+    b.manager.close(session.local_id).await.unwrap();
+    wait_for("sessions to end", WAIT, || a.manager.sessions().is_empty()).await;
+
+    // 4. The same device key arriving from another node is refused.
+    verifier
+        .0
+        .lock()
+        .unwrap()
+        .insert(LOOPBACK, Ok(Some(node("n2"))));
+    let error = b
+        .manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::TailscaleIdentity, "{error}");
+
+    // 5. Back on the original node it works again.
+    verifier
+        .0
+        .lock()
+        .unwrap()
+        .insert(LOOPBACK, Ok(Some(node("n1"))));
+    b.manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap();
+}
+
+// --------------------------------------------------------------------- //
+// Messages, heartbeats, statistics
+// --------------------------------------------------------------------- //
+
+#[tokio::test]
+async fn text_messages_flow_in_both_directions() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let outgoing = b.pair_with(&a).await;
+    wait_for("the incoming session", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = a.manager.sessions()[0].clone();
+
+    assert_eq!(
+        b.manager
+            .send_text(outgoing.local_id, "hello from b".into())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        b.manager
+            .send_text(outgoing.local_id, "second".into())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        a.manager
+            .send_text(incoming.local_id, "hello from a, 你好".into())
+            .await
+            .unwrap(),
+        1
+    );
+
+    wait_for("texts to arrive", WAIT, || {
+        a.texts().len() == 2 && b.texts().len() == 1
+    })
+    .await;
+    assert_eq!(
+        a.texts(),
+        [
+            (b.id(), 1, "hello from b".to_owned()),
+            (b.id(), 2, "second".to_owned())
+        ]
+    );
+    assert_eq!(b.texts(), [(a.id(), 1, "hello from a, 你好".to_owned())]);
+
+    let info = b.manager.session(outgoing.local_id).unwrap();
+    assert_eq!((info.texts_sent, info.texts_received), (2, 1));
+
+    // Oversized and misaddressed messages are refused locally.
+    let error = b
+        .manager
+        .send_text(outgoing.local_id, "x".repeat(20_000))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::InvalidRequest);
+    let error = b.manager.send_text(9_999, "x".into()).await.unwrap_err();
+    assert_eq!(error.kind, FailureKind::InvalidRequest);
+    assert!(
+        b.manager
+            .session(outgoing.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+}
+
+#[tokio::test]
+async fn heartbeats_measure_round_trip_time_on_both_sides() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let outgoing = b.pair_with(&a).await;
+    wait_for("round-trip samples", WAIT, || {
+        let out = b.manager.session(outgoing.local_id).unwrap();
+        let inc = a.manager.sessions().first().cloned();
+        out.rtt.samples >= 3
+            && out.probes_acked >= 2
+            && inc.is_some_and(|i| i.rtt.samples >= 3 && i.probes_acked >= 2)
+    })
+    .await;
+
+    for info in [
+        b.manager.session(outgoing.local_id).unwrap(),
+        a.manager.sessions()[0].clone(),
+    ] {
+        let rtt = info.rtt;
+        let (last, min, max, avg) = (
+            rtt.last_micros.unwrap(),
+            rtt.min_micros.unwrap(),
+            rtt.max_micros.unwrap(),
+            rtt.avg_micros.unwrap(),
+        );
+        assert!(
+            min <= last && last <= max && min <= avg && avg <= max,
+            "{rtt:?}"
+        );
+        assert!(
+            max < 2_000_000,
+            "loopback round trips take far less than 2 s: {rtt:?}"
+        );
+        assert!(info.heartbeats_acked <= info.heartbeats_sent);
+        assert!(info.probes_acked <= info.probes_sent);
+        assert!(info.quic_rtt_micros > 0);
+    }
+}
+
+#[tokio::test]
+async fn sessions_of_different_devices_are_isolated() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let c = Node::start("c");
+    let from_b = b.pair_with(&a).await;
+    let from_c = c.pair_with(&a).await;
+    wait_for("both incoming sessions", WAIT, || {
+        a.manager.sessions().len() == 2
+    })
+    .await;
+    assert_ne!(from_b.session_id, from_c.session_id);
+
+    b.manager
+        .send_text(from_b.local_id, "from b".into())
+        .await
+        .unwrap();
+    c.manager
+        .send_text(from_c.local_id, "from c".into())
+        .await
+        .unwrap();
+    wait_for("both texts", WAIT, || a.texts().len() == 2).await;
+    let mut texts = a.texts();
+    texts.sort_by_key(|t| t.2.clone());
+    // Each text is attributed to the device whose key authenticated the connection.
+    assert_eq!(
+        texts,
+        [
+            (b.id(), 1, "from b".to_owned()),
+            (c.id(), 1, "from c".to_owned())
+        ]
+    );
+
+    // A reply on b's session reaches b only.
+    let to_b = a
+        .manager
+        .sessions()
+        .into_iter()
+        .find(|s| s.peer_device_id == b.id())
+        .unwrap();
+    a.manager
+        .send_text(to_b.local_id, "only for b".into())
+        .await
+        .unwrap();
+    wait_for("the reply", WAIT, || b.texts().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(c.texts().is_empty());
+
+    // Ending b's session leaves c's untouched.
+    b.manager.close(from_b.local_id).await.unwrap();
+    wait_for("b's session to end", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+    assert_eq!(a.manager.sessions()[0].peer_device_id, c.id());
+    assert!(
+        c.manager
+            .session(from_c.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+    c.manager
+        .send_text(from_c.local_id, "still here".into())
+        .await
+        .unwrap();
+    wait_for("c's text", WAIT, || a.texts().len() == 3).await;
+}
+
+#[tokio::test]
+async fn the_number_of_incoming_sessions_is_limited() {
+    let mut limited = settings("a");
+    limited.network.max_connections = 1;
+    let a = Node::start_with(limited, Arc::new(NoNodeVerification));
+    let b = Node::start("b");
+    let c = Node::start("c");
+    b.pair_with(&a).await;
+    let request = ConnectRequest {
+        pairing_code: Some(a.start_pairing()),
+        ..c.request(a.addr, None)
+    };
+    let error = c.manager.connect(request).await.unwrap_err();
+    assert_eq!(error.kind, FailureKind::LimitReached, "{error}");
+    assert_eq!(a.manager.sessions().len(), 1);
+}
+
+#[tokio::test]
+async fn a_probe_session_ends_without_reconnecting() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let first = b.pair_with(&a).await;
+    b.manager.close(first.local_id).await.unwrap();
+
+    let request = ConnectRequest {
+        purpose: SessionPurpose::PROBE,
+        auto_reconnect: false,
+        heartbeat_interval: Some(Duration::from_millis(50)),
+        ..b.request(a.addr, Some(a.id()))
+    };
+    let probe = b.manager.connect(request).await.unwrap();
+    assert_eq!(probe.purpose, "probe");
+    wait_for("probe samples", WAIT, || {
+        b.manager
+            .session(probe.local_id)
+            .is_some_and(|s| s.rtt.samples >= 5)
+    })
+    .await;
+    b.manager.close(probe.local_id).await.unwrap();
+    wait_for("the probe to end", WAIT, || {
+        b.manager.sessions().is_empty() && a.manager.sessions().is_empty()
+    })
+    .await;
+}
+
+// --------------------------------------------------------------------- //
+// Connection loss, reconnect, resume
+// --------------------------------------------------------------------- //
+
+#[tokio::test]
+async fn an_outage_is_detected_and_the_session_resumes_afterwards() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let relay = Relay::start(a.addr).await;
+    let code = a.start_pairing();
+    let request = ConnectRequest {
+        pairing_code: Some(code),
+        ..b.request(relay.addr, None)
+    };
+    let session = b.manager.connect(request).await.unwrap();
+    wait_for("the incoming session", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming_id = a.manager.sessions()[0].local_id;
+    b.manager
+        .send_text(session.local_id, "before".into())
+        .await
+        .unwrap();
+    wait_for("the first text", WAIT, || a.texts().len() == 1).await;
+
+    // ---- the network disappears
+    relay.block();
+    let started = Instant::now();
+    wait_for("the connecting side to notice", WAIT, || {
+        matches!(
+            b.manager.session(session.local_id).unwrap().state,
+            SessionState::Reconnecting { .. }
+        )
+    })
+    .await;
+    wait_for("the accepting side to notice", WAIT, || {
+        matches!(
+            a.manager.session(incoming_id).unwrap().state,
+            SessionState::AwaitingPeer { .. }
+        )
+    })
+    .await;
+    // Detection is driven by the heartbeat timeout (600 ms), not by luck.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    // While disconnected, sending fails cleanly instead of hanging.
+    let error = b
+        .manager
+        .send_text(session.local_id, "lost".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::Network);
+    // Several reconnect attempts fail while the network is down.
+    wait_for("repeated reconnect attempts", WAIT, || {
+        matches!(
+            b.manager.session(session.local_id).unwrap().state,
+            SessionState::Reconnecting { attempt, .. } if attempt >= 2
+        )
+    })
+    .await;
+
+    // ---- the network comes back
+    relay.unblock();
+    wait_for("the session to resume", WAIT, || {
+        b.manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+            && a.manager
+                .session(incoming_id)
+                .is_some_and(|s| s.state.is_active())
+    })
+    .await;
+
+    let resumed = b.manager.session(session.local_id).unwrap();
+    assert!(resumed.resumed, "the same session continues");
+    assert_eq!(resumed.session_id, session.session_id);
+    assert_eq!(resumed.reconnects, 1);
+    // No duplicate session and no leaked entry on the accepting side.
+    assert_eq!(a.manager.sessions().len(), 1);
+    let incoming = a.manager.session(incoming_id).unwrap();
+    assert_eq!(incoming.session_id, session.session_id);
+    assert_eq!(incoming.reconnects, 1);
+    assert!(incoming.resumed);
+
+    // The session keeps working and message numbering continues.
+    assert_eq!(
+        b.manager
+            .send_text(session.local_id, "after".into())
+            .await
+            .unwrap(),
+        2
+    );
+    wait_for("the text after the outage", WAIT, || a.texts().len() == 2).await;
+    assert_eq!(a.texts()[1], (b.id(), 2, "after".to_owned()));
+    let samples = resumed.rtt.samples;
+    wait_for("heartbeats to continue", WAIT, || {
+        b.manager.session(session.local_id).unwrap().rtt.samples > samples
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_outage_longer_than_the_resume_window_starts_a_new_session() {
+    let mut short = settings("a");
+    short.session.resume_ttl_ms = 500;
+    let a = Node::start_with(short, Arc::new(NoNodeVerification));
+    let b = Node::start("b");
+    let relay = Relay::start(a.addr).await;
+    let request = ConnectRequest {
+        pairing_code: Some(a.start_pairing()),
+        ..b.request(relay.addr, None)
+    };
+    let session = b.manager.connect(request).await.unwrap();
+    wait_for("the incoming session", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+
+    relay.block();
+    // The accepting side gives the session up and frees it.
+    wait_for("the accepting side to clean up", WAIT, || {
+        a.manager.sessions().is_empty()
+    })
+    .await;
+    relay.unblock();
+
+    wait_for("a new session", WAIT, || {
+        b.manager
+            .session(session.local_id)
+            .is_some_and(|s| s.state.is_active())
+            && a.manager.sessions().len() == 1
+    })
+    .await;
+    let renewed = b.manager.session(session.local_id).unwrap();
+    assert!(!renewed.resumed);
+    assert_ne!(renewed.session_id, session.session_id);
+    assert_eq!(renewed.reconnects, 1);
+    assert_eq!(a.manager.sessions()[0].session_id, renewed.session_id);
+    // Re-authentication used the stored pairing; no pairing code was needed.
+    assert!(!a.pairing.is_active());
+}
+
+#[tokio::test]
+async fn closing_a_session_while_it_reconnects_stops_the_retries() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let relay = Relay::start(a.addr).await;
+    let request = ConnectRequest {
+        pairing_code: Some(a.start_pairing()),
+        ..b.request(relay.addr, None)
+    };
+    let session = b.manager.connect(request).await.unwrap();
+
+    relay.block();
+    wait_for("reconnecting", WAIT, || {
+        matches!(
+            b.manager.session(session.local_id).unwrap().state,
+            SessionState::Reconnecting { .. }
+        )
+    })
+    .await;
+    b.manager.close(session.local_id).await.unwrap();
+    wait_for("the session to be removed", WAIT, || {
+        b.manager.sessions().is_empty()
+    })
+    .await;
+    assert_eq!(
+        b.closed_reason(session.local_id),
+        Some(FailureKind::ClosedByUser)
+    );
+
+    // Nothing reconnects after the network returns.
+    relay.unblock();
+    wait_for(
+        "the accepting side to give up",
+        Duration::from_secs(10),
+        || a.manager.sessions().is_empty(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(a.manager.sessions().is_empty() && b.manager.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn reconnect_attempts_can_be_limited() {
+    let a = Node::start("a");
+    let mut limited = settings("b");
+    limited.session.reconnect_max_attempts = 2;
+    let b = Node::start_with(limited, Arc::new(NoNodeVerification));
+    let relay = Relay::start(a.addr).await;
+    let request = ConnectRequest {
+        pairing_code: Some(a.start_pairing()),
+        ..b.request(relay.addr, None)
+    };
+    let session = b.manager.connect(request).await.unwrap();
+
+    relay.block();
+    wait_for(
+        "the session to be given up",
+        Duration::from_secs(15),
+        || b.manager.sessions().is_empty(),
+    )
+    .await;
+    let reason = b.closed_reason(session.local_id).unwrap();
+    assert!(
+        matches!(reason, FailureKind::Timeout | FailureKind::Network),
+        "{reason:?}"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_closes_sessions_and_refuses_new_ones() {
+    let a = Node::start("a");
+    let b = Node::start("b");
+    let mut no_retry = b.request(a.addr, None);
+    no_retry.pairing_code = Some(a.start_pairing());
+    no_retry.auto_reconnect = false;
+    let session = b.manager.connect(no_retry).await.unwrap();
+    wait_for("the incoming session", WAIT, || {
+        a.manager.sessions().len() == 1
+    })
+    .await;
+
+    a.manager.shutdown(Duration::from_secs(2)).await;
+    assert!(a.manager.sessions().is_empty());
+    wait_for("the peer to be told", WAIT, || {
+        b.manager.sessions().is_empty()
+    })
+    .await;
+    assert_eq!(
+        b.closed_reason(session.local_id),
+        Some(FailureKind::ShuttingDown)
+    );
+
+    // New connections are turned away, incoming and outgoing.
+    let error = b
+        .manager
+        .connect(b.request(a.addr, Some(a.id())))
+        .await
+        .unwrap_err();
+    assert!(
+        error.is_retryable() || error.kind == FailureKind::ClosedByPeer,
+        "{error:?}"
+    );
+    let error = a
+        .manager
+        .connect(a.request(b.addr, Some(b.id())))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::ShuttingDown);
+    a.listener.close(close_code::SHUTDOWN, "shutdown");
+}
+
+// --------------------------------------------------------------------- //
+// Misbehaving peers (raw QUIC clients)
+// --------------------------------------------------------------------- //
+
+#[tokio::test]
+async fn a_peer_that_skips_the_handshake_is_rejected() {
+    let a = Node::start("a");
+    let raw = DeviceIdentity::generate().unwrap();
+    let connector = Connector::bind(LOOPBACK, &settings("raw").network).unwrap();
+    let connection = connector.connect(&raw, a.addr, Some(a.id())).await.unwrap();
+    let (mut tx, mut rx) = connection.open_control().await.unwrap();
+
+    // A session message before any hello.
+    tx.send(
+        SessionId::ZERO,
+        &Message::Text(Text {
+            seq: 1,
+            text: "let me in".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    match rx.recv().await.unwrap().message {
+        Message::Error(error) => {
+            assert!(error.fatal);
+            assert_eq!(error.code, tsremote_protocol::ErrorCode::UNEXPECTED_MESSAGE);
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+    let closed = tokio::time::timeout(WAIT, connection.closed())
+        .await
+        .unwrap();
+    assert_eq!(
+        closed.peer_close_code(),
+        Some(close_code::PROTOCOL_ERROR),
+        "{closed:?}"
+    );
+    wait_for("the rejection event", WAIT, || {
+        a.rejections().contains(&FailureKind::Protocol)
+    })
+    .await;
+    assert!(a.manager.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn garbage_instead_of_a_handshake_is_rejected() {
+    let a = Node::start("a");
+    let raw = DeviceIdentity::generate().unwrap();
+    let connector = Connector::bind(LOOPBACK, &settings("raw").network).unwrap();
+    let connection = connector.connect(&raw, a.addr, Some(a.id())).await.unwrap();
+    let (mut tx, _rx) = connection.open_control().await.unwrap();
+    tx.write_raw(&[0x5A; 200]).await.unwrap();
+    let closed = tokio::time::timeout(WAIT, connection.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            closed,
+            NetworkError::ClosedByPeer { .. } | NetworkError::ClosedLocally
+        ),
+        "{closed:?}"
+    );
+    wait_for("the rejection event", WAIT, || {
+        a.rejections().contains(&FailureKind::Protocol)
+    })
+    .await;
+    assert!(a.manager.sessions().is_empty());
+}
+
+#[tokio::test]
+async fn a_silent_peer_is_disconnected_after_the_authentication_deadline() {
+    let mut quick = settings("a");
+    quick.network.auth_timeout_ms = 500;
+    let a = Node::start_with(quick, Arc::new(NoNodeVerification));
+    let raw = DeviceIdentity::generate().unwrap();
+    let connector = Connector::bind(LOOPBACK, &settings("raw").network).unwrap();
+    let connection = connector.connect(&raw, a.addr, Some(a.id())).await.unwrap();
+    // Connected at the TLS level, but never says a word.
+    let started = Instant::now();
+    let closed = tokio::time::timeout(WAIT, connection.closed())
+        .await
+        .unwrap();
+    assert_eq!(
+        closed.peer_close_code(),
+        Some(close_code::TIMEOUT),
+        "{closed:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    wait_for("the rejection event", WAIT, || {
+        a.rejections().contains(&FailureKind::Timeout)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pending_handshakes_are_limited() {
+    let mut tight = settings("a");
+    tight.network.max_unauthenticated = 2;
+    tight.network.auth_timeout_ms = 1_500;
+    let a = Node::start_with(tight, Arc::new(NoNodeVerification));
+    let raw = DeviceIdentity::generate().unwrap();
+    let net = settings("raw").network;
+
+    // Two silent connections occupy every pending slot.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let connector = Connector::bind(LOOPBACK, &net).unwrap();
+        let connection = connector.connect(&raw, a.addr, Some(a.id())).await.unwrap();
+        held.push((connector, connection));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The third is refused outright.
+    let connector = Connector::bind(LOOPBACK, &net).unwrap();
+    assert!(connector.connect(&raw, a.addr, Some(a.id())).await.is_err());
+
+    // Once the silent ones time out, the device serves peers again.
+    let b = Node::start("b");
+    wait_for("slots to free up", WAIT, || {
+        held.iter().all(|(_, c)| c.close_reason().is_some())
+    })
+    .await;
+    b.pair_with(&a).await;
+}

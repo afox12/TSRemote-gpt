@@ -1,0 +1,80 @@
+//! Per-session state shared between the manager and the session loop.
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use tokio::sync::{mpsc, oneshot};
+use tsremote_protocol::types::CloseReason;
+
+use crate::error::SessionError;
+use crate::event::{Direction, SessionInfo};
+
+/// Requests sent to the task that owns a session's connection.
+pub(crate) enum Command {
+    SendText {
+        text: String,
+        reply: oneshot::Sender<Result<u64, SessionError>>,
+    },
+    Close {
+        reason: CloseReason,
+        message: String,
+    },
+}
+
+/// Mutable state of a session. Guarded by one mutex so that related fields
+/// (control channel, epoch, resume token) always change together.
+pub(crate) struct EntryState {
+    pub info: SessionInfo,
+    /// Sequence number of the next text message to send.
+    pub next_text_seq: u64,
+    /// Highest text sequence number received so far (duplicate filter).
+    pub last_rx_text_seq: u64,
+    /// Channel to the task currently serving the session, if any.
+    pub control: Option<mpsc::Sender<Command>>,
+    /// Secret required to resume the session (acceptor side).
+    pub resume_token: [u8; 32],
+    /// Incremented each time the session moves to a new connection. A task
+    /// that still serves an older connection must not touch the session.
+    pub epoch: u64,
+    /// (Acceptor) when a disconnected session is given up.
+    pub detached_until: Option<Instant>,
+}
+
+/// One session in the manager's table.
+pub(crate) struct Entry {
+    pub local_id: u64,
+    pub direction: Direction,
+    state: Mutex<EntryState>,
+}
+
+impl Entry {
+    pub fn new(info: SessionInfo) -> Self {
+        Self {
+            local_id: info.local_id,
+            direction: info.direction,
+            state: Mutex::new(EntryState {
+                info,
+                next_text_seq: 1,
+                last_rx_text_seq: 0,
+                control: None,
+                resume_token: [0; 32],
+                epoch: 0,
+                detached_until: None,
+            }),
+        }
+    }
+
+    /// Runs `f` with exclusive access to the state. Never call into the
+    /// manager's table from inside `f` (lock order: table, then entry).
+    pub fn with<T>(&self, f: impl FnOnce(&mut EntryState) -> T) -> T {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut guard)
+    }
+
+    pub fn snapshot(&self) -> SessionInfo {
+        self.with(|state| state.info.clone())
+    }
+}
