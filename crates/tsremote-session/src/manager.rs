@@ -13,10 +13,12 @@ use tsremote_core::config::{NetworkConfig, SessionConfig};
 use tsremote_core::timeutil::unix_now_secs;
 use tsremote_core::{DeviceId, SessionId};
 use tsremote_network::{Connector, IncomingConnection, PeerConnection};
+use tsremote_protocol::input::InputEvent;
 use tsremote_protocol::limits::MAX_TEXT_BYTES;
 use tsremote_protocol::message::{
     ErrorMessage, ResumeRequest, SessionAccept, SessionCreate, SessionPurpose,
 };
+use tsremote_protocol::message::{InputEvents, VideoPacket, VideoRequest, VideoStop};
 use tsremote_protocol::types::CloseReason;
 use tsremote_protocol::{ErrorCode, Message, Permissions, close_code};
 use tsremote_security::secret::constant_time_eq;
@@ -675,6 +677,9 @@ impl Inner {
                             Some(Command::SendText { reply, .. }) => {
                                 let _ = reply.send(Err(not_connected()));
                             }
+                            Some(Command::Send { reply, .. }) => {
+                                let _ = reply.send(Err(not_connected()));
+                            }
                         },
                     }
                 }
@@ -812,6 +817,9 @@ impl Inner {
                     command = commands.recv() => match command {
                         None | Some(Command::Close { .. }) => break true,
                         Some(Command::SendText { reply, .. }) => {
+                            let _ = reply.send(Err(not_connected()));
+                        }
+                        Some(Command::Send { reply, .. }) => {
                             let _ = reply.send(Err(not_connected()));
                         }
                     },
@@ -965,6 +973,68 @@ impl SessionManager {
             .await
             .map_err(|_| not_connected())?;
         answer.await.unwrap_or_else(|_| Err(not_connected()))
+    }
+
+    async fn send_control(&self, local_id: u64, message: Message) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        let Some(control) = entry.with(|state| state.control.clone()) else {
+            return Err(not_connected());
+        };
+        let (reply, answer) = oneshot::channel();
+        control
+            .send(Command::Send {
+                message: Box::new(message),
+                reply,
+            })
+            .await
+            .map_err(|_| not_connected())?;
+        answer.await.unwrap_or_else(|_| Err(not_connected()))
+    }
+
+    /// Asks the peer to share its screen (or changes a running stream; with
+    /// `keyframe` set the next picture decodes on its own).
+    pub async fn request_video(
+        &self,
+        local_id: u64,
+        request: VideoRequest,
+    ) -> Result<(), SessionError> {
+        self.send_control(local_id, Message::VideoRequest(request))
+            .await
+    }
+
+    /// Ends screen sharing on the session, from either side.
+    pub async fn stop_video(&self, local_id: u64) -> Result<(), SessionError> {
+        self.send_control(local_id, Message::VideoStop(VideoStop {}))
+            .await
+    }
+
+    /// Sends keyboard and mouse events to the peer.
+    pub async fn send_input(
+        &self,
+        local_id: u64,
+        events: Vec<InputEvent>,
+    ) -> Result<(), SessionError> {
+        self.send_control(local_id, Message::InputEvents(InputEvents { events }))
+            .await
+    }
+
+    /// Where to put pictures of this device's screen for the peer of the
+    /// session. `None` while the session has no connection. Sending waits
+    /// when the network is slower than the pictures arrive.
+    pub fn video_sender(&self, local_id: u64) -> Option<mpsc::Sender<VideoPacket>> {
+        self.entry(local_id)
+            .ok()?
+            .with(|state| state.video_out.clone())
+    }
+
+    /// Pictures of the peer's screen. A receiver that falls behind loses
+    /// pictures and should ask for a key frame.
+    pub fn subscribe_video(&self, local_id: u64) -> Option<broadcast::Receiver<Arc<VideoPacket>>> {
+        Some(
+            self.entry(local_id)
+                .ok()?
+                .with(|state| state.video_in.subscribe()),
+        )
     }
 
     /// Ends a session on behalf of the local user.

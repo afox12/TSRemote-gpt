@@ -5,6 +5,8 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use tsremote_core::{DeviceId, SessionId};
 use tsremote_protocol::Permissions;
+use tsremote_protocol::input::InputEvent;
+use tsremote_protocol::message::VideoRequest;
 
 use crate::error::SessionError;
 
@@ -147,6 +149,20 @@ pub enum SessionEvent {
         device_id: Option<DeviceId>,
         reason: SessionError,
     },
+    /// The peer asks to see this device's screen (already authorized).
+    VideoRequested {
+        local_id: u64,
+        request: VideoRequest,
+    },
+    /// Screen sharing on this session ended, in either direction.
+    VideoStopped { local_id: u64 },
+    /// Keyboard and mouse events from the peer (already authorized).
+    Input {
+        local_id: u64,
+        events: Vec<InputEvent>,
+    },
+    /// The peer reported a problem that does not end the session.
+    Notice { local_id: u64, message: String },
 }
 
 #[cfg(test)]

@@ -17,7 +17,8 @@ use tokio::net::UdpSocket;
 use tsremote_core::config::{NetworkConfig, SessionConfig};
 use tsremote_core::{DeviceId, SessionId};
 use tsremote_network::{Connector, Listener, NetworkError};
-use tsremote_protocol::message::{SessionPurpose, Text};
+use tsremote_protocol::input::InputEvent;
+use tsremote_protocol::message::{SessionPurpose, Text, VideoPacket, VideoRequest};
 use tsremote_protocol::types::CloseReason;
 use tsremote_protocol::{Message, Permissions, close_code};
 use tsremote_security::{
@@ -280,7 +281,7 @@ async fn pairing_creates_trust_on_both_sides_and_an_active_session() {
 
     // The accepting device lets the connecting device open sessions ...
     let at_a = a.trust.get(&b.id()).expect("a trusts b");
-    assert_eq!(at_a.permissions, Permissions::INCOMING_SESSION);
+    assert_eq!(at_a.permissions, Permissions::granted_by_pairing());
     assert_eq!(at_a.name, "connecting");
     // ... but pairing grants nothing in the other direction.
     let at_b = b.trust.get(&a.id()).expect("b knows a");
@@ -301,7 +302,7 @@ async fn pairing_creates_trust_on_both_sides_and_an_active_session() {
     assert_eq!(incoming.direction, Direction::Incoming);
     assert_eq!(incoming.peer_device_id, b.id());
     assert_eq!(incoming.session_id, session.session_id);
-    assert_eq!(incoming.permissions, Permissions::INCOMING_SESSION);
+    assert_eq!(incoming.permissions, Permissions::granted_by_pairing());
 
     let paired = |node: &Node, direction| {
         node.events
@@ -1251,4 +1252,222 @@ async fn pending_handshakes_are_limited() {
     })
     .await;
     b.pair_with(&a).await;
+}
+
+// --------------------------------------------------------------------- //
+// Screen sharing and input
+// --------------------------------------------------------------------- //
+
+fn picture(n: u8, keyframe: bool) -> VideoPacket {
+    VideoPacket {
+        width: 640,
+        height: 360,
+        timestamp_us: u64::from(n) * 33_333,
+        keyframe,
+        data: vec![n; 20_000 + usize::from(n) * 1000],
+    }
+}
+
+fn video_request() -> VideoRequest {
+    VideoRequest {
+        display: 0,
+        max_width: 1920,
+        fps: 30,
+        bitrate_kbps: 4000,
+        keyframe: true,
+    }
+}
+
+impl Node {
+    fn has_event(&self, check: impl Fn(&SessionEvent) -> bool) -> bool {
+        self.events.lock().unwrap().iter().any(check)
+    }
+}
+
+#[tokio::test]
+async fn pictures_and_input_flow_between_paired_devices() {
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let session = viewer.pair_with(&host).await;
+    assert!(
+        session
+            .permissions
+            .contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT)
+    );
+    wait_for("the incoming session", WAIT, || {
+        host.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+
+    // The viewer asks; the host application learns about it.
+    let mut pictures = viewer.manager.subscribe_video(session.local_id).unwrap();
+    viewer
+        .manager
+        .request_video(session.local_id, video_request())
+        .await
+        .unwrap();
+    wait_for("the request to arrive", WAIT, || {
+        host.has_event(|e| {
+            matches!(e, SessionEvent::VideoRequested { local_id, request }
+            if *local_id == incoming && *request == video_request())
+        })
+    })
+    .await;
+
+    // The host application sends pictures; they arrive complete and in order,
+    // while heartbeats keep flowing on the control stream.
+    let sender = host
+        .manager
+        .video_sender(incoming)
+        .expect("the session is connected");
+    for n in 0..12u8 {
+        sender.send(picture(n, n == 0)).await.unwrap();
+    }
+    for n in 0..12u8 {
+        let got = tokio::time::timeout(WAIT, pictures.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*got, picture(n, n == 0), "picture {n}");
+    }
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+
+    // Input goes the other way.
+    let input = vec![
+        InputEvent::MouseMove { x: 100, y: 200 },
+        InputEvent::Key {
+            vk: 0x41,
+            down: true,
+        },
+        InputEvent::Text {
+            text: "你好".into(),
+        },
+    ];
+    viewer
+        .manager
+        .send_input(session.local_id, input.clone())
+        .await
+        .unwrap();
+    wait_for("the input to arrive", WAIT, || {
+        host.has_event(|e| {
+            matches!(e, SessionEvent::Input { local_id, events }
+            if *local_id == incoming && *events == input)
+        })
+    })
+    .await;
+
+    // Malformed input is refused locally and does not end the session.
+    let error = viewer
+        .manager
+        .send_input(
+            session.local_id,
+            vec![InputEvent::Key { vk: 0, down: true }],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::InvalidRequest);
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+
+    // Stopping is announced to the host.
+    viewer.manager.stop_video(session.local_id).await.unwrap();
+    wait_for("the stop to arrive", WAIT, || {
+        host.has_event(
+            |e| matches!(e, SessionEvent::VideoStopped { local_id } if *local_id == incoming),
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn screen_and_input_need_their_own_permissions() {
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let first = viewer.pair_with(&host).await;
+    viewer.manager.close(first.local_id).await.unwrap();
+    wait_for("sessions to end", WAIT, || {
+        host.manager.sessions().is_empty()
+    })
+    .await;
+
+    // The device may still connect, but neither see nor control.
+    assert!(
+        host.trust
+            .set_permissions(&viewer.id(), Permissions::INCOMING_SESSION)
+            .unwrap()
+    );
+    let session = viewer
+        .manager
+        .connect(viewer.request(host.addr, Some(host.id())))
+        .await
+        .unwrap();
+    assert!(!session.permissions.contains(Permissions::VIEW_SCREEN));
+    wait_for("the incoming session", WAIT, || {
+        host.manager.sessions().len() == 1
+    })
+    .await;
+
+    viewer
+        .manager
+        .request_video(session.local_id, video_request())
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .send_input(session.local_id, vec![InputEvent::MouseMove { x: 1, y: 1 }])
+        .await
+        .unwrap();
+    // The viewer is told that sharing was refused.
+    wait_for("the refusal", WAIT, || {
+        viewer.has_event(|e| matches!(e, SessionEvent::Notice { message, .. } if message.contains("view its screen")))
+            && viewer.has_event(|e| matches!(e, SessionEvent::VideoStopped { local_id } if *local_id == session.local_id))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The host application never saw a request or an input event.
+    assert!(!host.has_event(|e| matches!(
+        e,
+        SessionEvent::VideoRequested { .. } | SessionEvent::Input { .. }
+    )));
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+
+    // A controlled device cannot push pictures or input to its controller.
+    let incoming = host.manager.sessions()[0].local_id;
+    host.manager
+        .request_video(incoming, video_request())
+        .await
+        .unwrap();
+    host.manager
+        .send_input(incoming, vec![InputEvent::MouseMove { x: 1, y: 1 }])
+        .await
+        .unwrap();
+    wait_for("the refusal for the reverse direction", WAIT, || {
+        host.has_event(|e| matches!(e, SessionEvent::Notice { .. }))
+    })
+    .await;
+    assert!(!viewer.has_event(|e| matches!(
+        e,
+        SessionEvent::VideoRequested { .. } | SessionEvent::Input { .. }
+    )));
 }

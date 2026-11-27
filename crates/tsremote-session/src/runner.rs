@@ -1,5 +1,9 @@
 //! The loop serving one session on one connection: heartbeats, round-trip
-//! time, liveness, text messages and orderly shutdown.
+//! time, liveness, text messages, screen sharing, input and orderly shutdown.
+//!
+//! Pictures travel on a QUIC stream of their own, opened by the device
+//! that shares its screen, so that a large picture never delays control
+//! messages or heartbeats.
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -11,14 +15,15 @@ use tsremote_core::timeutil::unix_now_millis;
 use tsremote_network::{FrameReader, FrameWriter, NetworkError, PeerConnection};
 use tsremote_protocol::datagram::{Datagram, DatagramChannel};
 use tsremote_protocol::message::{
-    ErrorMessage, Heartbeat, HeartbeatResponse, SessionClose, Text, truncate_reason,
+    ErrorMessage, Heartbeat, HeartbeatResponse, InputEvents, SessionClose, Text, VideoPacket,
+    VideoStop, truncate_reason,
 };
 use tsremote_protocol::types::CloseReason;
-use tsremote_protocol::{ErrorCode, Frame, Message, close_code};
+use tsremote_protocol::{ErrorCode, Frame, Message, Permissions, close_code};
 
 use crate::entry::{Command, Entry};
 use crate::error::{FailureKind, SessionError};
-use crate::event::SessionEvent;
+use crate::event::{Direction, SessionEvent};
 
 /// Time allowed for the final frames to reach the peer.
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(750);
@@ -117,6 +122,57 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
         }
     }));
 
+    // What the peer may do here (incoming) decides which requests are honoured.
+    let incoming = entry.direction == Direction::Incoming;
+    let permissions = entry.with(|s| s.info.permissions);
+
+    // Outgoing pictures: the application feeds this channel; the stream is
+    // opened when the first picture arrives. `send` on the channel waits
+    // while the network is slower than the encoder, which slows the capture.
+    let (video_tx, mut video_rx) = mpsc::channel::<VideoPacket>(2);
+    entry.with(|s| s.video_out = Some(video_tx));
+    let video_connection = connection.clone();
+    let _video_writer = AbortOnDrop(tokio::spawn(async move {
+        let Some(first) = video_rx.recv().await else {
+            return;
+        };
+        let Ok((mut stream, _)) = video_connection.open_control().await else {
+            return;
+        };
+        let mut next = Some(first);
+        while let Some(packet) = next {
+            if stream
+                .send(session_id, &Message::VideoPacket(packet))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            next = video_rx.recv().await;
+        }
+    }));
+
+    // Incoming pictures: only a device that asked for them accepts them.
+    let video_in = entry.with(|s| s.video_in.clone());
+    let reader_connection = connection.clone();
+    let _video_reader = AbortOnDrop(tokio::spawn(async move {
+        while let Ok((_, mut stream)) = reader_connection.accept_control().await {
+            if incoming {
+                // The controlled device never receives pictures.
+                stream.stop(close_code::PROTOCOL_ERROR);
+                continue;
+            }
+            while let Ok(frame) = stream.recv().await {
+                match frame.message {
+                    Message::VideoPacket(packet) if frame.header.session_id == session_id => {
+                        let _ = video_in.send(Arc::new(packet));
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }));
+
     let mut ticker = tokio::time::interval(heartbeat_interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_received = Instant::now();
@@ -135,6 +191,24 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     });
                     let _ = writer.send(session_id, &close).await;
                     break LoopExit::Local(reason);
+                }
+                Some(Command::Send { message, reply }) => {
+                    match writer.send(session_id, &message).await {
+                        Ok(()) => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(NetworkError::Protocol(e)) => {
+                            let _ = reply.send(Err(SessionError::new(
+                                FailureKind::InvalidRequest,
+                                e.to_string(),
+                            )));
+                        }
+                        Err(e) => {
+                            let error = SessionError::from(e);
+                            let _ = reply.send(Err(error.clone()));
+                            break LoopExit::Failed(error);
+                        }
+                    }
                 }
                 Some(Command::SendText { text, reply }) => {
                     let seq = entry.with(|s| s.next_text_seq);
@@ -230,6 +304,45 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     }
                     Message::Error(error) => {
                         tracing::warn!(code = %error.code, message = %error.message, "peer reported an error");
+                        let _ = events.send(SessionEvent::Notice {
+                            local_id: entry.local_id,
+                            message: error.message,
+                        });
+                    }
+                    Message::VideoRequest(request) => {
+                        if incoming && permissions.contains(Permissions::VIEW_SCREEN) {
+                            let _ = events.send(SessionEvent::VideoRequested {
+                                local_id: entry.local_id,
+                                request,
+                            });
+                        } else {
+                            let refusal = Message::Error(ErrorMessage::non_fatal(
+                                ErrorCode::PERMISSION_DENIED,
+                                "this device does not allow you to view its screen",
+                            ));
+                            let stop = Message::VideoStop(VideoStop {});
+                            if writer.send(session_id, &refusal).await.is_err()
+                                || writer.send(session_id, &stop).await.is_err()
+                            {
+                                break LoopExit::Failed(SessionError::new(
+                                    FailureKind::Network,
+                                    "the connection was lost",
+                                ));
+                            }
+                        }
+                    }
+                    Message::VideoStop(_) => {
+                        let _ = events.send(SessionEvent::VideoStopped { local_id: entry.local_id });
+                    }
+                    Message::InputEvents(InputEvents { events: input }) => {
+                        // Input from a device without the permission is dropped
+                        // silently: it may simply not know yet.
+                        if incoming && permissions.contains(Permissions::CONTROL_INPUT) {
+                            let _ = events.send(SessionEvent::Input {
+                                local_id: entry.local_id,
+                                events: input,
+                            });
+                        }
                     }
                     other => {
                         break LoopExit::Failed(SessionError::protocol(format!(
@@ -279,6 +392,11 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
             },
         }
     };
+
+    entry.with(|s| s.video_out = None);
+    let _ = events.send(SessionEvent::VideoStopped {
+        local_id: entry.local_id,
+    });
 
     match &exit {
         LoopExit::Local(reason) => {

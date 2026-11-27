@@ -1,9 +1,11 @@
 //! Per-session state shared between the manager and the session loop.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tsremote_protocol::Message;
+use tsremote_protocol::message::VideoPacket;
 use tsremote_protocol::types::CloseReason;
 
 use crate::error::SessionError;
@@ -14,6 +16,11 @@ pub(crate) enum Command {
     SendText {
         text: String,
         reply: oneshot::Sender<Result<u64, SessionError>>,
+    },
+    /// Sends a control message (video request, input events, ...).
+    Send {
+        message: Box<Message>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
     },
     Close {
         reason: CloseReason,
@@ -38,6 +45,11 @@ pub(crate) struct EntryState {
     pub epoch: u64,
     /// (Acceptor) when a disconnected session is given up.
     pub detached_until: Option<Instant>,
+    /// Where the application puts pictures of this device's screen for the
+    /// peer; present while a connection serves the session.
+    pub video_out: Option<mpsc::Sender<VideoPacket>>,
+    /// Pictures of the peer's screen, for whoever displays them.
+    pub video_in: broadcast::Sender<Arc<VideoPacket>>,
 }
 
 /// One session in the manager's table.
@@ -60,6 +72,8 @@ impl Entry {
                 resume_token: [0; 32],
                 epoch: 0,
                 detached_until: None,
+                video_out: None,
+                video_in: broadcast::channel(48).0,
             }),
         }
     }
