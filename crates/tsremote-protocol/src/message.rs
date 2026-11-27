@@ -1,0 +1,643 @@
+//! TSRP messages.
+//!
+//! Message bodies are encoded with `postcard`. The layouts of `ClientHello`
+//! and `ServerHello` are frozen for protocol major version 1 because they are
+//! exchanged before a version has been negotiated; anything added to them
+//! later must travel in the extension block.
+
+use serde::{Deserialize, Serialize};
+use tsremote_core::{DeviceId, SessionId};
+
+use crate::error::ProtocolError;
+use crate::limits::{
+    MAX_CONTROL_PAYLOAD, MAX_DEVICE_NAME_BYTES, MAX_DEVICE_NAME_CHARS, MAX_HANDSHAKE_PAYLOAD,
+    MAX_PLATFORM_BYTES, MAX_REASON_BYTES, MAX_SMALL_PAYLOAD, MAX_SPAKE_MESSAGE_BYTES,
+    MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES,
+};
+use crate::types::{Capabilities, CloseReason, ErrorCode, Permissions};
+use crate::version::Version;
+
+/// Length of nonces, proofs, confirmations and resume tokens.
+pub const TOKEN_LEN: usize = 32;
+
+/// Assigned message types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum MessageType {
+    ClientHello = 0x0001,
+    ServerHello = 0x0002,
+    AuthRequest = 0x0010,
+    AuthResponse = 0x0011,
+    PairRequest = 0x0020,
+    PairResponse = 0x0021,
+    PairConfirm = 0x0022,
+    PairComplete = 0x0023,
+    SessionCreate = 0x0030,
+    SessionAccept = 0x0031,
+    SessionClose = 0x0032,
+    Heartbeat = 0x0040,
+    HeartbeatResponse = 0x0041,
+    Text = 0x0050,
+    Error = 0x00FF,
+}
+
+/// Message types reserved for later versions. They are recognised so that a
+/// peer sending them gets a precise error, but they are not implemented.
+pub mod reserved {
+    pub const VIDEO_CONFIG: u16 = 0x0100;
+    pub const VIDEO_PACKET: u16 = 0x0101;
+    pub const INPUT_EVENT: u16 = 0x0110;
+    pub const AUDIO_PACKET: u16 = 0x0120;
+    pub const CLIPBOARD_DATA: u16 = 0x0130;
+    pub const FILE_TRANSFER: u16 = 0x0140;
+
+    /// All reserved type numbers with their names.
+    pub const ALL: [(u16, &str); 6] = [
+        (VIDEO_CONFIG, "VideoConfig"),
+        (VIDEO_PACKET, "VideoPacket"),
+        (INPUT_EVENT, "InputEvent"),
+        (AUDIO_PACKET, "AudioPacket"),
+        (CLIPBOARD_DATA, "ClipboardData"),
+        (FILE_TRANSFER, "FileTransfer"),
+    ];
+
+    pub fn is_reserved(raw: u16) -> bool {
+        ALL.iter().any(|(code, _)| *code == raw)
+    }
+}
+
+impl MessageType {
+    /// Every implemented message type.
+    pub const ALL: [MessageType; 15] = [
+        MessageType::ClientHello,
+        MessageType::ServerHello,
+        MessageType::AuthRequest,
+        MessageType::AuthResponse,
+        MessageType::PairRequest,
+        MessageType::PairResponse,
+        MessageType::PairConfirm,
+        MessageType::PairComplete,
+        MessageType::SessionCreate,
+        MessageType::SessionAccept,
+        MessageType::SessionClose,
+        MessageType::Heartbeat,
+        MessageType::HeartbeatResponse,
+        MessageType::Text,
+        MessageType::Error,
+    ];
+
+    pub const fn code(self) -> u16 {
+        self as u16
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            MessageType::ClientHello => "ClientHello",
+            MessageType::ServerHello => "ServerHello",
+            MessageType::AuthRequest => "AuthRequest",
+            MessageType::AuthResponse => "AuthResponse",
+            MessageType::PairRequest => "PairRequest",
+            MessageType::PairResponse => "PairResponse",
+            MessageType::PairConfirm => "PairConfirm",
+            MessageType::PairComplete => "PairComplete",
+            MessageType::SessionCreate => "SessionCreate",
+            MessageType::SessionAccept => "SessionAccept",
+            MessageType::SessionClose => "SessionClose",
+            MessageType::Heartbeat => "Heartbeat",
+            MessageType::HeartbeatResponse => "HeartbeatResponse",
+            MessageType::Text => "Text",
+            MessageType::Error => "Error",
+        }
+    }
+
+    /// Largest body (without extension block) accepted for this type.
+    pub const fn max_body_len(self) -> u32 {
+        match self {
+            MessageType::Heartbeat | MessageType::HeartbeatResponse => MAX_SMALL_PAYLOAD,
+            MessageType::Text => MAX_CONTROL_PAYLOAD,
+            _ => MAX_HANDSHAKE_PAYLOAD,
+        }
+    }
+}
+
+impl TryFrom<u16> for MessageType {
+    type Error = ProtocolError;
+
+    fn try_from(raw: u16) -> Result<Self, ProtocolError> {
+        if let Some(ty) = MessageType::ALL.iter().find(|ty| ty.code() == raw) {
+            return Ok(*ty);
+        }
+        if reserved::is_reserved(raw) {
+            return Err(ProtocolError::ReservedMessageType(raw));
+        }
+        Err(ProtocolError::UnknownMessageType(raw))
+    }
+}
+
+/// First message on the control stream, sent by the connecting device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientHello {
+    pub min_version: Version,
+    pub max_version: Version,
+    /// Must equal the identity proven by the TLS client certificate.
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub app_version: String,
+    pub platform: String,
+    pub capabilities: Capabilities,
+    /// Fresh random value, mixed into the authentication transcript.
+    pub nonce: [u8; TOKEN_LEN],
+}
+
+/// Answer to [`ClientHello`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerHello {
+    /// Version selected for the rest of the connection.
+    pub version: Version,
+    /// Must equal the identity proven by the TLS server certificate.
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub app_version: String,
+    pub platform: String,
+    pub capabilities: Capabilities,
+    pub nonce: [u8; TOKEN_LEN],
+    /// Whether the accepting device has the connecting device in its trust
+    /// store. Informational: it tells the client whether to authenticate or
+    /// to pair, and is never used as an authorization decision.
+    pub paired: bool,
+    /// Whether a pairing code is currently active on the accepting device.
+    pub pairing_available: bool,
+}
+
+/// Proof that the connecting device holds the pairing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRequest {
+    pub proof: [u8; TOKEN_LEN],
+}
+
+/// Proof that the accepting device holds the pairing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthResponse {
+    pub proof: [u8; TOKEN_LEN],
+    /// Permissions the accepting device grants the connecting device.
+    pub granted: Permissions,
+}
+
+/// Starts pairing: the connecting device's SPAKE2 message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub spake_message: Vec<u8>,
+}
+
+/// The accepting device's SPAKE2 message and its key confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairResponse {
+    pub spake_message: Vec<u8>,
+    pub confirmation: [u8; TOKEN_LEN],
+}
+
+/// The connecting device's key confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairConfirm {
+    pub confirmation: [u8; TOKEN_LEN],
+}
+
+/// Pairing succeeded and was stored by the accepting device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairComplete {
+    /// Permissions the accepting device granted the connecting device.
+    pub granted: Permissions,
+}
+
+/// What a session is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionPurpose(pub u8);
+
+impl SessionPurpose {
+    /// A long-lived session opened by a user.
+    pub const INTERACTIVE: SessionPurpose = SessionPurpose(1);
+    /// A short diagnostic session (`tsremote ping`).
+    pub const PROBE: SessionPurpose = SessionPurpose(2);
+
+    pub fn name(self) -> &'static str {
+        match self.0 {
+            1 => "interactive",
+            2 => "probe",
+            _ => "unknown",
+        }
+    }
+}
+
+/// Identifies a session to continue after a connection loss.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRequest {
+    pub session_id: SessionId,
+    pub token: [u8; TOKEN_LEN],
+}
+
+/// Requests a new session or the resumption of an existing one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCreate {
+    pub purpose: SessionPurpose,
+    pub resume: Option<ResumeRequest>,
+}
+
+/// The session exists. Its id is carried in the frame header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAccept {
+    /// Secret needed to resume the session; rotated on every resume.
+    pub resume_token: [u8; TOKEN_LEN],
+    /// `true` when an existing session was continued.
+    pub resumed: bool,
+    pub heartbeat_interval_ms: u32,
+    pub heartbeat_timeout_ms: u32,
+    /// How long the accepting device keeps the session after a disconnect.
+    pub resume_ttl_ms: u32,
+    pub permissions: Permissions,
+}
+
+/// Ends the session. No further frames follow on the control stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionClose {
+    pub reason: CloseReason,
+    pub message: String,
+}
+
+/// Liveness and round-trip probe. Sent by both peers independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub seq: u64,
+    /// Sender's monotonic clock in microseconds; opaque to the receiver.
+    pub timestamp_micros: u64,
+}
+
+/// Echo of a [`Heartbeat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    pub seq: u64,
+    pub echo_timestamp_micros: u64,
+}
+
+/// A text message, in either direction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Text {
+    /// Per-direction counter starting at 1; survives session resumption.
+    pub seq: u64,
+    pub text: String,
+}
+
+/// Reports a failure. When `fatal` is set the sender closes the connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorMessage {
+    pub code: ErrorCode,
+    pub message: String,
+    pub fatal: bool,
+}
+
+impl ErrorMessage {
+    pub fn fatal(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: truncate_reason(message.into()),
+            fatal: true,
+        }
+    }
+
+    pub fn non_fatal(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: truncate_reason(message.into()),
+            fatal: false,
+        }
+    }
+}
+
+/// Makes an arbitrary text acceptable as a reason: control characters become
+/// spaces and the text is cut at a character boundary below the size limit.
+pub fn truncate_reason(text: String) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_REASON_BYTES));
+    for ch in text.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if out.len() + ch.len_utf8() > MAX_REASON_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Any TSRP message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    ClientHello(ClientHello),
+    ServerHello(ServerHello),
+    AuthRequest(AuthRequest),
+    AuthResponse(AuthResponse),
+    PairRequest(PairRequest),
+    PairResponse(PairResponse),
+    PairConfirm(PairConfirm),
+    PairComplete(PairComplete),
+    SessionCreate(SessionCreate),
+    SessionAccept(SessionAccept),
+    SessionClose(SessionClose),
+    Heartbeat(Heartbeat),
+    HeartbeatResponse(HeartbeatResponse),
+    Text(Text),
+    Error(ErrorMessage),
+}
+
+fn check_len(field: &'static str, len: usize, max: usize) -> Result<(), ProtocolError> {
+    if len > max {
+        return Err(ProtocolError::FieldTooLong { field, len, max });
+    }
+    Ok(())
+}
+
+/// A short single-line label: bounded, non-empty, no control characters.
+fn check_label(
+    field: &'static str,
+    value: &str,
+    max_bytes: usize,
+    max_chars: usize,
+) -> Result<(), ProtocolError> {
+    check_len(field, value.len(), max_bytes)?;
+    if value.trim().is_empty() {
+        return Err(ProtocolError::InvalidField {
+            field,
+            reason: "must not be empty",
+        });
+    }
+    if value.chars().count() > max_chars {
+        return Err(ProtocolError::FieldTooLong {
+            field,
+            len: value.chars().count(),
+            max: max_chars,
+        });
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ProtocolError::InvalidField {
+            field,
+            reason: "must not contain control characters",
+        });
+    }
+    Ok(())
+}
+
+/// A reason text: bounded, may be empty, no control characters.
+fn check_reason(field: &'static str, value: &str) -> Result<(), ProtocolError> {
+    check_len(field, value.len(), MAX_REASON_BYTES)?;
+    if value.chars().any(char::is_control) {
+        return Err(ProtocolError::InvalidField {
+            field,
+            reason: "must not contain control characters",
+        });
+    }
+    Ok(())
+}
+
+fn check_spake(field: &'static str, value: &[u8]) -> Result<(), ProtocolError> {
+    check_len(field, value.len(), MAX_SPAKE_MESSAGE_BYTES)?;
+    if value.is_empty() {
+        return Err(ProtocolError::InvalidField {
+            field,
+            reason: "must not be empty",
+        });
+    }
+    Ok(())
+}
+
+fn check_peer_info(
+    device_id: &DeviceId,
+    device_name: &str,
+    app_version: &str,
+    platform: &str,
+) -> Result<(), ProtocolError> {
+    if device_id.is_zero() {
+        return Err(ProtocolError::InvalidField {
+            field: "device_id",
+            reason: "must not be zero",
+        });
+    }
+    check_label(
+        "device_name",
+        device_name,
+        MAX_DEVICE_NAME_BYTES,
+        MAX_DEVICE_NAME_CHARS,
+    )?;
+    check_label(
+        "app_version",
+        app_version,
+        MAX_VERSION_STRING_BYTES,
+        MAX_VERSION_STRING_BYTES,
+    )?;
+    check_label("platform", platform, MAX_PLATFORM_BYTES, MAX_PLATFORM_BYTES)
+}
+
+fn encode_body<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
+    postcard::to_stdvec(value).map_err(|e| ProtocolError::Encode(e.to_string()))
+}
+
+fn decode_body<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, ProtocolError> {
+    let (value, rest) = postcard::take_from_bytes::<T>(bytes)
+        .map_err(|e| ProtocolError::Malformed(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(ProtocolError::TrailingBytes(rest.len()));
+    }
+    Ok(value)
+}
+
+impl Message {
+    pub fn message_type(&self) -> MessageType {
+        match self {
+            Message::ClientHello(_) => MessageType::ClientHello,
+            Message::ServerHello(_) => MessageType::ServerHello,
+            Message::AuthRequest(_) => MessageType::AuthRequest,
+            Message::AuthResponse(_) => MessageType::AuthResponse,
+            Message::PairRequest(_) => MessageType::PairRequest,
+            Message::PairResponse(_) => MessageType::PairResponse,
+            Message::PairConfirm(_) => MessageType::PairConfirm,
+            Message::PairComplete(_) => MessageType::PairComplete,
+            Message::SessionCreate(_) => MessageType::SessionCreate,
+            Message::SessionAccept(_) => MessageType::SessionAccept,
+            Message::SessionClose(_) => MessageType::SessionClose,
+            Message::Heartbeat(_) => MessageType::Heartbeat,
+            Message::HeartbeatResponse(_) => MessageType::HeartbeatResponse,
+            Message::Text(_) => MessageType::Text,
+            Message::Error(_) => MessageType::Error,
+        }
+    }
+
+    /// Name of the message type, for logs.
+    pub fn name(&self) -> &'static str {
+        self.message_type().name()
+    }
+
+    /// Checks every field against the protocol limits. Applied to outgoing
+    /// messages before encoding and to incoming messages after decoding.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Message::ClientHello(m) => {
+                if m.min_version > m.max_version {
+                    return Err(ProtocolError::InvalidField {
+                        field: "min_version",
+                        reason: "must not exceed max_version",
+                    });
+                }
+                check_peer_info(&m.device_id, &m.device_name, &m.app_version, &m.platform)
+            }
+            Message::ServerHello(m) => {
+                check_peer_info(&m.device_id, &m.device_name, &m.app_version, &m.platform)
+            }
+            Message::PairRequest(m) => check_spake("spake_message", &m.spake_message),
+            Message::PairResponse(m) => check_spake("spake_message", &m.spake_message),
+            Message::SessionCreate(m) => match &m.resume {
+                Some(resume) if resume.session_id.is_zero() => Err(ProtocolError::InvalidField {
+                    field: "resume.session_id",
+                    reason: "must not be zero",
+                }),
+                _ => Ok(()),
+            },
+            Message::SessionAccept(m) => {
+                if m.heartbeat_interval_ms == 0 || m.heartbeat_timeout_ms <= m.heartbeat_interval_ms
+                {
+                    return Err(ProtocolError::InvalidField {
+                        field: "heartbeat_timeout_ms",
+                        reason: "must be larger than a non-zero heartbeat_interval_ms",
+                    });
+                }
+                Ok(())
+            }
+            Message::SessionClose(m) => check_reason("message", &m.message),
+            Message::Text(m) => {
+                check_len("text", m.text.len(), MAX_TEXT_BYTES)?;
+                if m.seq == 0 {
+                    return Err(ProtocolError::InvalidField {
+                        field: "seq",
+                        reason: "must start at 1",
+                    });
+                }
+                Ok(())
+            }
+            Message::Error(m) => check_reason("message", &m.message),
+            Message::AuthRequest(_)
+            | Message::AuthResponse(_)
+            | Message::PairConfirm(_)
+            | Message::PairComplete(_)
+            | Message::Heartbeat(_)
+            | Message::HeartbeatResponse(_) => Ok(()),
+        }
+    }
+
+    /// Serialises the body (without header) after validating it.
+    pub fn encode_body(&self) -> Result<Vec<u8>, ProtocolError> {
+        self.validate()?;
+        let body = match self {
+            Message::ClientHello(m) => encode_body(m),
+            Message::ServerHello(m) => encode_body(m),
+            Message::AuthRequest(m) => encode_body(m),
+            Message::AuthResponse(m) => encode_body(m),
+            Message::PairRequest(m) => encode_body(m),
+            Message::PairResponse(m) => encode_body(m),
+            Message::PairConfirm(m) => encode_body(m),
+            Message::PairComplete(m) => encode_body(m),
+            Message::SessionCreate(m) => encode_body(m),
+            Message::SessionAccept(m) => encode_body(m),
+            Message::SessionClose(m) => encode_body(m),
+            Message::Heartbeat(m) => encode_body(m),
+            Message::HeartbeatResponse(m) => encode_body(m),
+            Message::Text(m) => encode_body(m),
+            Message::Error(m) => encode_body(m),
+        }?;
+        let max = self.message_type().max_body_len();
+        if body.len() as u64 > u64::from(max) {
+            return Err(ProtocolError::PayloadTooLarge {
+                len: body.len() as u64,
+                max: max.into(),
+            });
+        }
+        Ok(body)
+    }
+
+    /// Parses and validates a body of the given type.
+    pub fn decode_body(ty: MessageType, body: &[u8]) -> Result<Self, ProtocolError> {
+        let max = ty.max_body_len();
+        if body.len() as u64 > u64::from(max) {
+            return Err(ProtocolError::PayloadTooLarge {
+                len: body.len() as u64,
+                max: max.into(),
+            });
+        }
+        let message = match ty {
+            MessageType::ClientHello => Message::ClientHello(decode_body(body)?),
+            MessageType::ServerHello => Message::ServerHello(decode_body(body)?),
+            MessageType::AuthRequest => Message::AuthRequest(decode_body(body)?),
+            MessageType::AuthResponse => Message::AuthResponse(decode_body(body)?),
+            MessageType::PairRequest => Message::PairRequest(decode_body(body)?),
+            MessageType::PairResponse => Message::PairResponse(decode_body(body)?),
+            MessageType::PairConfirm => Message::PairConfirm(decode_body(body)?),
+            MessageType::PairComplete => Message::PairComplete(decode_body(body)?),
+            MessageType::SessionCreate => Message::SessionCreate(decode_body(body)?),
+            MessageType::SessionAccept => Message::SessionAccept(decode_body(body)?),
+            MessageType::SessionClose => Message::SessionClose(decode_body(body)?),
+            MessageType::Heartbeat => Message::Heartbeat(decode_body(body)?),
+            MessageType::HeartbeatResponse => Message::HeartbeatResponse(decode_body(body)?),
+            MessageType::Text => Message::Text(decode_body(body)?),
+            MessageType::Error => Message::Error(decode_body(body)?),
+        };
+        message.validate()?;
+        Ok(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_codes_are_unique_and_resolve() {
+        let mut seen = std::collections::HashSet::new();
+        for ty in MessageType::ALL {
+            assert!(seen.insert(ty.code()), "duplicate code {:#06x}", ty.code());
+            assert_eq!(MessageType::try_from(ty.code()).unwrap(), ty);
+            assert!(!reserved::is_reserved(ty.code()));
+        }
+    }
+
+    #[test]
+    fn reserved_and_unknown_types_are_distinguished() {
+        for (code, _) in reserved::ALL {
+            assert_eq!(
+                MessageType::try_from(code),
+                Err(ProtocolError::ReservedMessageType(code))
+            );
+        }
+        assert_eq!(
+            MessageType::try_from(0x7777),
+            Err(ProtocolError::UnknownMessageType(0x7777))
+        );
+        assert_eq!(
+            MessageType::try_from(0),
+            Err(ProtocolError::UnknownMessageType(0))
+        );
+    }
+
+    #[test]
+    fn reason_truncation_respects_char_boundaries() {
+        let long = "é".repeat(MAX_REASON_BYTES);
+        let cut = truncate_reason(long);
+        assert!(cut.len() <= MAX_REASON_BYTES);
+        assert!(cut.chars().all(|c| c == 'é'));
+        assert_eq!(truncate_reason("a\nb\u{0}c".into()), "a b c");
+    }
+
+    #[test]
+    fn error_constructors_produce_valid_messages() {
+        let msg = Message::Error(ErrorMessage::fatal(
+            ErrorCode::INTERNAL,
+            "x\r\n".repeat(1000),
+        ));
+        msg.validate().unwrap();
+        msg.encode_body().unwrap();
+    }
+}
