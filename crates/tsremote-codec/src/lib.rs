@@ -1,1 +1,593 @@
-//! Video encoding and decoding. Planned for V0.2.
+//! H.264 encoding and decoding with Media Foundation.
+//!
+//! Both directions use the codecs that ship with Windows (the Microsoft
+//! H.264 encoder and decoder transforms), configured for low latency: one
+//! picture in, one picture out, no B-frames.
+//!
+//! * [`H264Encoder`] takes NV12 pictures and produces an Annex B byte stream
+//!   (start codes; SPS and PPS precede every key frame).
+//! * [`H264Decoder`] takes that stream and produces NV12 pictures.
+//! * [`convert`] converts between BGRA / RGBA and NV12 and shrinks pictures.
+//!
+//! An encoder or decoder must be used on the thread that created it.
+//!
+//! Hardware encoders (NVENC, Quick Sync, AMF through their Media Foundation
+//! transforms) are not used yet; they are asynchronous transforms and need
+//! a different driving loop.
+
+#[cfg(not(windows))]
+compile_error!("TS Remote targets Windows 10/11 only");
+
+pub mod convert;
+
+use std::mem::ManuallyDrop;
+use std::sync::OnceLock;
+
+use windows::Win32::Media::MediaFoundation::{
+    CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFMediaBuffer,
+    IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFStartup,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_LowDelayVBR, eAVEncH264VProfile_Base,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface};
+
+/// Why encoding or decoding failed.
+#[derive(Debug, thiserror::Error)]
+pub enum CodecError {
+    /// Media Foundation or the H.264 codec is not available on this system
+    /// (for example Windows "N" editions without the Media Feature Pack).
+    #[error("the Windows H.264 codec is not available: {0}")]
+    Unavailable(String),
+    /// A parameter is outside what the codec supports.
+    #[error("invalid codec parameter: {0}")]
+    Invalid(String),
+    /// A Media Foundation call failed.
+    #[error("{context}: {source}")]
+    MediaFoundation {
+        context: &'static str,
+        #[source]
+        source: windows::core::Error,
+    },
+}
+
+fn mf(context: &'static str) -> impl FnOnce(windows::core::Error) -> CodecError {
+    move |source| CodecError::MediaFoundation { context, source }
+}
+
+type Result<T> = std::result::Result<T, CodecError>;
+
+/// Initialises COM for the calling thread and Media Foundation for the
+/// process. Media Foundation stays initialised until the process exits.
+fn startup() -> Result<()> {
+    // SAFETY: no preconditions. A thread that already uses another COM
+    // apartment keeps it; that is fine for these in-process transforms.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    static STARTED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    STARTED
+        // SAFETY: no preconditions.
+        .get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.map_err(|e| e.to_string()))
+        .clone()
+        .map_err(CodecError::Unavailable)
+}
+
+fn pack(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+fn video_type(subtype: &GUID, width: u32, height: u32, fps: u32) -> Result<IMFMediaType> {
+    // SAFETY: plain COM calls; the GUID pointers refer to live constants.
+    unsafe {
+        let media_type = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
+        media_type
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(mf("MF_MT_MAJOR_TYPE"))?;
+        media_type
+            .SetGUID(&MF_MT_SUBTYPE, subtype)
+            .map_err(mf("MF_MT_SUBTYPE"))?;
+        media_type
+            .SetUINT64(&MF_MT_FRAME_SIZE, pack(width, height))
+            .map_err(mf("MF_MT_FRAME_SIZE"))?;
+        media_type
+            .SetUINT64(&MF_MT_FRAME_RATE, pack(fps, 1))
+            .map_err(mf("MF_MT_FRAME_RATE"))?;
+        media_type
+            .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))
+            .map_err(mf("MF_MT_PIXEL_ASPECT_RATIO"))?;
+        media_type
+            .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+            .map_err(mf("MF_MT_INTERLACE_MODE"))?;
+        Ok(media_type)
+    }
+}
+
+fn create_transform(clsid: &GUID, what: &str) -> Result<IMFTransform> {
+    // SAFETY: plain COM activation of an in-process transform.
+    unsafe { CoCreateInstance(clsid, None, CLSCTX_INPROC_SERVER) }
+        .map_err(|e| CodecError::Unavailable(format!("{what}: {e}")))
+}
+
+/// Sets a codec property; codecs may reject optional properties.
+fn set_property(api: &Option<ICodecAPI>, property: &GUID, value: VARIANT, name: &str) {
+    if let Some(api) = api {
+        // SAFETY: both pointers refer to live values for the call.
+        if let Err(e) = unsafe { api.SetValue(property, &value) } {
+            tracing::debug!(property = name, error = %e, "codec property not accepted");
+        }
+    }
+}
+
+/// Wraps `data` in a media sample with the given time (100 ns units).
+fn make_sample(data: &[u8], time_hns: i64, duration_hns: i64) -> Result<IMFSample> {
+    let len =
+        u32::try_from(data.len()).map_err(|_| CodecError::Invalid("picture too large".into()))?;
+    // SAFETY: the buffer is locked before its memory is written and holds
+    // at least `len` bytes.
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(len).map_err(mf("MFCreateMemoryBuffer"))?;
+        let mut ptr = std::ptr::null_mut();
+        buffer
+            .Lock(&mut ptr, None, None)
+            .map_err(mf("IMFMediaBuffer::Lock"))?;
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        buffer.Unlock().map_err(mf("IMFMediaBuffer::Unlock"))?;
+        buffer
+            .SetCurrentLength(len)
+            .map_err(mf("SetCurrentLength"))?;
+        let sample = MFCreateSample().map_err(mf("MFCreateSample"))?;
+        sample
+            .AddBuffer(&buffer)
+            .map_err(mf("IMFSample::AddBuffer"))?;
+        sample
+            .SetSampleTime(time_hns)
+            .map_err(mf("SetSampleTime"))?;
+        sample
+            .SetSampleDuration(duration_hns)
+            .map_err(mf("SetSampleDuration"))?;
+        Ok(sample)
+    }
+}
+
+/// Copies the bytes of a sample.
+fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
+    // SAFETY: the buffer is locked while its memory is read; `len` bytes
+    // are valid as reported by the lock.
+    unsafe {
+        let buffer: IMFMediaBuffer = sample
+            .ConvertToContiguousBuffer()
+            .map_err(mf("ConvertToContiguousBuffer"))?;
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0u32;
+        buffer
+            .Lock(&mut ptr, None, Some(&mut len))
+            .map_err(mf("IMFMediaBuffer::Lock"))?;
+        let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+        buffer.Unlock().map_err(mf("IMFMediaBuffer::Unlock"))?;
+        Ok(data)
+    }
+}
+
+enum Output {
+    Sample(IMFSample),
+    NeedMoreInput,
+    StreamChange,
+}
+
+/// Pulls one output sample from a transform.
+fn process_output(transform: &IMFTransform) -> Result<Output> {
+    // SAFETY: the output structure owns the sample for the duration of the
+    // call and is taken apart again afterwards, whatever the result.
+    unsafe {
+        let info = transform
+            .GetOutputStreamInfo(0)
+            .map_err(mf("GetOutputStreamInfo"))?;
+        let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+        let sample = if provides {
+            None
+        } else {
+            let sample = MFCreateSample().map_err(mf("MFCreateSample"))?;
+            let buffer = MFCreateMemoryBuffer(info.cbSize.max(64 * 1024))
+                .map_err(mf("MFCreateMemoryBuffer"))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(mf("IMFSample::AddBuffer"))?;
+            Some(sample)
+        };
+        let mut output = MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(sample),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        };
+        let mut status = 0u32;
+        let result = transform.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status);
+        let sample = ManuallyDrop::take(&mut output.pSample);
+        drop(ManuallyDrop::take(&mut output.pEvents));
+        match result {
+            Ok(()) => sample
+                .map(Output::Sample)
+                .ok_or_else(|| CodecError::Unavailable("the codec returned no sample".to_owned())),
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(Output::NeedMoreInput),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => Ok(Output::StreamChange),
+            Err(e) => Err(mf("IMFTransform::ProcessOutput")(e)),
+        }
+    }
+}
+
+fn begin_streaming(transform: &IMFTransform) {
+    // SAFETY: plain COM calls. Transforms may ignore these notifications.
+    unsafe {
+        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    }
+}
+
+/// Whether an Annex B stream contains an IDR picture (NAL unit type 5).
+pub fn contains_keyframe(annex_b: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < annex_b.len() {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 && annex_b[i + 2] == 1 {
+            if annex_b[i + 3] & 0x1f == 5 {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Parameters of an encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderConfig {
+    /// Picture size; both must be even and at least 64.
+    pub width: u32,
+    pub height: u32,
+    /// Nominal frame rate.
+    pub fps: u32,
+    /// Target bit rate in bits per second.
+    pub bitrate: u32,
+}
+
+/// One encoded picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedFrame {
+    /// Annex B byte stream of this picture.
+    pub data: Vec<u8>,
+    /// The picture can be decoded without earlier pictures.
+    pub keyframe: bool,
+    /// Presentation time passed to [`H264Encoder::encode`], in microseconds.
+    pub timestamp_us: u64,
+}
+
+/// H.264 encoder (Microsoft software encoder, low-latency mode).
+pub struct H264Encoder {
+    transform: IMFTransform,
+    api: Option<ICodecAPI>,
+    config: EncoderConfig,
+}
+
+impl H264Encoder {
+    pub fn new(config: EncoderConfig) -> Result<Self> {
+        if config.width < 64
+            || config.height < 64
+            || config.width % 2 != 0
+            || config.height % 2 != 0
+        {
+            return Err(CodecError::Invalid(format!(
+                "picture size {}x{} must be even and at least 64x64",
+                config.width, config.height
+            )));
+        }
+        if !(1..=120).contains(&config.fps) || config.bitrate < 50_000 {
+            return Err(CodecError::Invalid(
+                "frame rate or bit rate out of range".to_owned(),
+            ));
+        }
+        startup()?;
+        let transform = create_transform(&CLSID_MSH264EncoderMFT, "H.264 encoder")?;
+        let api: Option<ICodecAPI> = transform.cast().ok();
+        set_property(
+            &api,
+            &CODECAPI_AVLowLatencyMode,
+            VARIANT::from(true),
+            "low latency",
+        );
+        set_property(
+            &api,
+            &CODECAPI_AVEncCommonRateControlMode,
+            VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
+            "rate control",
+        );
+        set_property(
+            &api,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            VARIANT::from(config.bitrate),
+            "bit rate",
+        );
+        // Key frames are produced on request; a long interval is the fallback.
+        set_property(
+            &api,
+            &CODECAPI_AVEncMPVGOPSize,
+            VARIANT::from(config.fps * 10),
+            "GOP size",
+        );
+
+        let output = video_type(&MFVideoFormat_H264, config.width, config.height, config.fps)?;
+        // SAFETY: plain COM calls on valid interfaces.
+        unsafe {
+            output
+                .SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate)
+                .map_err(mf("MF_MT_AVG_BITRATE"))?;
+            output
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)
+                .map_err(mf("MF_MT_MPEG2_PROFILE"))?;
+            transform.SetOutputType(0, &output, 0).map_err(|e| {
+                CodecError::Invalid(format!(
+                    "the encoder does not accept {}x{} at {} fps: {e}",
+                    config.width, config.height, config.fps
+                ))
+            })?;
+            let input = video_type(&MFVideoFormat_NV12, config.width, config.height, config.fps)?;
+            transform
+                .SetInputType(0, &input, 0)
+                .map_err(mf("encoder SetInputType"))?;
+        }
+        begin_streaming(&transform);
+        Ok(Self {
+            transform,
+            api,
+            config,
+        })
+    }
+
+    pub fn config(&self) -> EncoderConfig {
+        self.config
+    }
+
+    /// Changes the target bit rate while encoding.
+    pub fn set_bitrate(&mut self, bitrate: u32) {
+        self.config.bitrate = bitrate;
+        set_property(
+            &self.api,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            VARIANT::from(bitrate),
+            "bit rate",
+        );
+    }
+
+    /// Encodes one NV12 picture of the configured size.
+    ///
+    /// `force_keyframe` makes this picture decodable on its own (used when
+    /// a viewer joins or reports a loss). Usually exactly one encoded frame
+    /// is returned.
+    pub fn encode(
+        &mut self,
+        nv12: &[u8],
+        timestamp_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedFrame>> {
+        let expected = convert::nv12_len(self.config.width, self.config.height);
+        if nv12.len() != expected {
+            return Err(CodecError::Invalid(format!(
+                "NV12 picture has {} bytes, expected {expected}",
+                nv12.len()
+            )));
+        }
+        if force_keyframe {
+            set_property(
+                &self.api,
+                &CODECAPI_AVEncVideoForceKeyFrame,
+                VARIANT::from(1u32),
+                "force key frame",
+            );
+        }
+        let duration = 10_000_000 / i64::from(self.config.fps);
+        let sample = make_sample(nv12, (timestamp_us * 10) as i64, duration)?;
+        // SAFETY: plain COM call with a valid sample.
+        unsafe { self.transform.ProcessInput(0, &sample, 0) }
+            .map_err(mf("encoder ProcessInput"))?;
+
+        let mut frames = Vec::new();
+        loop {
+            match process_output(&self.transform)? {
+                Output::Sample(sample) => {
+                    let data = sample_bytes(&sample)?;
+                    // SAFETY: plain COM call.
+                    let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+                    frames.push(EncodedFrame {
+                        keyframe: contains_keyframe(&data),
+                        data,
+                        timestamp_us: (time.max(0) / 10) as u64,
+                    });
+                }
+                Output::NeedMoreInput => break,
+                // The encoder's output format is fixed by this type.
+                Output::StreamChange => {
+                    return Err(CodecError::Unavailable(
+                        "unexpected encoder format change".into(),
+                    ));
+                }
+            }
+        }
+        Ok(frames)
+    }
+}
+
+/// One decoded picture in NV12.
+pub struct DecodedFrame {
+    /// Size of the coded picture, which may exceed the visible size (H.264
+    /// codes multiples of 16). The visible picture is the top-left part.
+    pub coded_width: u32,
+    pub coded_height: u32,
+    /// Length of one row in `data`.
+    pub stride: usize,
+    /// Luma plane (`stride * coded_height` bytes) followed by the UV plane.
+    pub data: Vec<u8>,
+    pub timestamp_us: u64,
+}
+
+impl DecodedFrame {
+    /// Offset of the UV plane in `data`.
+    pub fn uv_offset(&self) -> usize {
+        self.stride * self.coded_height as usize
+    }
+
+    /// Converts the top-left `width` x `height` pixels to RGBA.
+    pub fn to_rgba(&self, width: u32, height: u32, out: &mut Vec<u8>) {
+        let width = width.min(self.coded_width);
+        let height = height.min(self.coded_height);
+        convert::nv12_to_rgba(
+            &self.data,
+            self.stride,
+            self.uv_offset(),
+            width,
+            height,
+            out,
+        );
+    }
+}
+
+/// H.264 decoder (Microsoft software decoder, low-latency mode).
+pub struct H264Decoder {
+    transform: IMFTransform,
+    coded_width: u32,
+    coded_height: u32,
+    stride: usize,
+}
+
+impl H264Decoder {
+    pub fn new() -> Result<Self> {
+        startup()?;
+        let transform = create_transform(&CLSID_MSH264DecoderMFT, "H.264 decoder")?;
+        // SAFETY: plain COM calls on valid interfaces.
+        unsafe {
+            if let Ok(attributes) = transform.GetAttributes() {
+                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+            let api: Option<ICodecAPI> = transform.cast().ok();
+            set_property(
+                &api,
+                &CODECAPI_AVLowLatencyMode,
+                VARIANT::from(true),
+                "low latency",
+            );
+
+            let input = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
+            input
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(mf("MF_MT_MAJOR_TYPE"))?;
+            input
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .map_err(mf("MF_MT_SUBTYPE"))?;
+            transform
+                .SetInputType(0, &input, 0)
+                .map_err(mf("decoder SetInputType"))?;
+        }
+        let mut decoder = Self {
+            transform,
+            coded_width: 0,
+            coded_height: 0,
+            stride: 0,
+        };
+        decoder.select_output_type()?;
+        begin_streaming(&decoder.transform);
+        Ok(decoder)
+    }
+
+    /// Chooses NV12 among the output formats the decoder offers and records
+    /// the picture geometry. Called again whenever the stream format changes.
+    fn select_output_type(&mut self) -> Result<()> {
+        // SAFETY: plain COM calls on valid interfaces.
+        unsafe {
+            for index in 0..64 {
+                let Ok(candidate) = self.transform.GetOutputAvailableType(0, index) else {
+                    break;
+                };
+                if candidate.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_NV12) {
+                    continue;
+                }
+                self.transform
+                    .SetOutputType(0, &candidate, 0)
+                    .map_err(mf("decoder SetOutputType"))?;
+                if let Ok(size) = candidate.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    self.coded_width = (size >> 32) as u32;
+                    self.coded_height = size as u32;
+                }
+                let stride = candidate
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .map(|s| s as i32)
+                    .unwrap_or(0);
+                self.stride = if stride > 0 {
+                    stride as usize
+                } else {
+                    self.coded_width as usize
+                };
+                return Ok(());
+            }
+        }
+        Err(CodecError::Unavailable(
+            "the decoder offers no NV12 output".to_owned(),
+        ))
+    }
+
+    /// Feeds one encoded picture (Annex B) and returns the pictures that
+    /// became available. With a low-latency stream that is usually one.
+    pub fn decode(&mut self, annex_b: &[u8], timestamp_us: u64) -> Result<Vec<DecodedFrame>> {
+        let sample = make_sample(annex_b, (timestamp_us * 10) as i64, 0)?;
+        let mut frames = Vec::new();
+        // SAFETY: plain COM call with a valid sample.
+        match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+            Ok(()) => {}
+            // The decoder wants its output drained first; retry afterwards.
+            Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                self.drain(&mut frames)?;
+                // SAFETY: as above.
+                unsafe { self.transform.ProcessInput(0, &sample, 0) }
+                    .map_err(mf("decoder ProcessInput"))?;
+            }
+            Err(e) => return Err(mf("decoder ProcessInput")(e)),
+        }
+        self.drain(&mut frames)?;
+        Ok(frames)
+    }
+
+    fn drain(&mut self, frames: &mut Vec<DecodedFrame>) -> Result<()> {
+        loop {
+            match process_output(&self.transform)? {
+                Output::Sample(sample) => {
+                    let data = sample_bytes(&sample)?;
+                    let needed = self.stride * self.coded_height as usize * 3 / 2;
+                    if self.stride == 0 || data.len() < needed {
+                        return Err(CodecError::Unavailable(format!(
+                            "decoded picture has {} bytes, expected at least {needed}",
+                            data.len()
+                        )));
+                    }
+                    // SAFETY: plain COM call.
+                    let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+                    frames.push(DecodedFrame {
+                        coded_width: self.coded_width,
+                        coded_height: self.coded_height,
+                        stride: self.stride,
+                        data,
+                        timestamp_us: (time.max(0) / 10) as u64,
+                    });
+                }
+                Output::NeedMoreInput => return Ok(()),
+                Output::StreamChange => self.select_output_type()?,
+            }
+        }
+    }
+}
