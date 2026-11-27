@@ -1,0 +1,39 @@
+[package]
+name = "tsremote-service"
+description = "TS Remote background service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+name = "tsremote_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tsremote-service"
+path = "src/main.rs"
+
+[dependencies]
+tsremote-core = { workspace = true }
+tsremote-protocol = { workspace = true }
+tsremote-network = { workspace = true }
+tsremote-tailscale = { workspace = true }
+tsremote-security = { workspace = true }
+tsremote-session = { workspace = true }
+tsremote-platform = { workspace = true }
+tsremote-ipc = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+async-trait = { workspace = true }
+windows-service = { workspace = true }
+
+[lints]
+workspace = true

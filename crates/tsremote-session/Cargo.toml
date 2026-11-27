@@ -1,0 +1,25 @@
+[package]
+name = "tsremote-session"
+description = "Session management: handshake, authorization, heartbeat, reconnect."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+tsremote-core = { workspace = true }
+tsremote-protocol = { workspace = true }
+tsremote-network = { workspace = true }
+tsremote-security = { workspace = true }
+tsremote-tailscale = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+
+[lints]
+workspace = true

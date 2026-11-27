@@ -1,0 +1,25 @@
+[package]
+name = "tsremote-agent"
+description = "TS Remote per-user desktop agent."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tsremote-agent"
+path = "src/main.rs"
+
+[dependencies]
+tsremote-core = { workspace = true }
+tsremote-platform = { workspace = true }
+tsremote-ipc = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+
+[lints]
+workspace = true

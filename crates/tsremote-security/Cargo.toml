@@ -1,0 +1,26 @@
+[package]
+name = "tsremote-security"
+description = "Device identity, TLS verification, pairing and trust management."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+tsremote-core = { workspace = true }
+tsremote-platform = { workspace = true }
+ring = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+spake2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+tracing = { workspace = true }
+hex = { workspace = true }
+
+[lints]
+workspace = true

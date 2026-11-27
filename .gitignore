@@ -1,0 +1,52 @@
+# ---- build output ----------------------------------------------------------
+/target/
+**/target/
+*.pdb
+*.msi
+*.wixpdb
+*.wixobj
+/dist/
+
+# ---- editor / OS -----------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---- local agent / tool state ----------------------------------------------
+.claude/
+.codex/
+
+# ---- logs ------------------------------------------------------------------
+*.log
+/logs/
+**/logs/
+
+# ---- local configuration (never commit machine-specific settings) ----------
+/config.toml
+/configs/local*.toml
+*.local.toml
+.env
+.env.*
+
+# ---- secrets: device identity, pairing material, trust stores --------------
+*.key
+*.pem
+*.p12
+*.pfx
+*.der
+*.dpapi
+identity*.bin
+trusted_devices*
+pairing*.bin
+/data/
+**/tsremote-data/
+**/instances/
+
+# ---- raw local test captures (may contain private device information) ------
+/docs/test-results/raw/
+/docs/test-results/**/*.private.*

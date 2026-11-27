@@ -1,0 +1,15 @@
+TS Remote
+Copyright (c) 2026 TS Remote contributors. All rights reserved.
+
+This repository is private. No license is granted to copy, modify, or
+distribute this software, in source or binary form, except by the copyright
+holder.
+
+Third-party components used by this project are distributed under their own
+licenses; see docs/THIRD_PARTY_LICENSES.md.
+
+NOTE: This is a conservative default chosen while the final licensing decision
+is still open. The project is an independent implementation and contains no
+code copied from GPL-licensed projects (see docs/THIRD_PARTY_LICENSES.md,
+section "Reference projects"), so the copyright holder remains free to choose
+any license later.

@@ -1,0 +1,26 @@
+[package]
+name = "tsremote-gui"
+description = "TS Remote graphical user interface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tsremote-gui"
+path = "src/main.rs"
+
+[dependencies]
+tsremote-core = { workspace = true }
+tsremote-tailscale = { workspace = true }
+tsremote-platform = { workspace = true }
+tsremote-ipc = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+eframe = { workspace = true }
+
+[lints]
+workspace = true

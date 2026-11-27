@@ -1,0 +1,59 @@
+# TS Remote default configuration.
+#
+# Every key is optional; the values below are the built-in defaults.
+# Machine-wide (service) configuration:  %ProgramData%\TSRemote\config.toml
+# Per-user (console/dev) configuration:  %LOCALAPPDATA%\TSRemote\config.toml
+
+[general]
+# Name announced to peers. Empty = use the computer name.
+device_name = ""
+
+[network]
+# QUIC UDP port.
+port = 49321
+# "tailscale": listen on this machine's Tailscale address only (production).
+# "loopback":  listen on 127.0.0.1 only (development / automated tests).
+# There is intentionally no option to listen on all interfaces.
+bind = "tailscale"
+connect_timeout_ms = 10000
+idle_timeout_ms = 20000
+keep_alive_interval_ms = 5000
+max_connections = 16
+max_unauthenticated = 8
+auth_timeout_ms = 30000
+bind_retry_interval_ms = 5000
+
+[session]
+heartbeat_interval_ms = 2000
+heartbeat_timeout_ms = 10000
+# How long a disconnected session can be resumed by the same device.
+resume_ttl_ms = 60000
+reconnect_initial_delay_ms = 500
+reconnect_max_delay_ms = 30000
+# 0 = keep trying until the user disconnects.
+reconnect_max_attempts = 0
+
+[security]
+pairing_code_ttl_secs = 300
+pairing_max_attempts = 5
+pairing_code_digits = 8
+# Require every peer to be a known node of the local tailnet, and a paired
+# device to keep connecting from the Tailscale node it was paired with.
+require_tailscale_identity = true
+
+[tailscale]
+# Path of tailscale.exe. Empty = auto-detect (PATH, then Program Files).
+cli_path = ""
+command_timeout_ms = 8000
+status_cache_ms = 2000
+
+[logging]
+# trace | debug | info | warn | error
+level = "info"
+# Daily log files kept per component.
+max_files = 14
+
+[agent]
+# Let the service start the desktop agent in the interactive session.
+auto_start = true
+restart_delay_ms = 3000
