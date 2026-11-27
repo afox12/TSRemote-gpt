@@ -4,7 +4,7 @@ members = [
     "apps/tsremote-gui",
     "apps/tsremote-service",
     "apps/tsremote-agent",
-    "apps/tsremote-cli",
+    "apps/tsremote",
     "crates/tsremote-core",
     "crates/tsremote-protocol",
     "crates/tsremote-network",
@@ -40,6 +40,8 @@ tsremote-session = { path = "crates/tsremote-session" }
 tsremote-platform = { path = "crates/tsremote-platform" }
 tsremote-ipc = { path = "crates/tsremote-ipc" }
 tsremote-service = { path = "apps/tsremote-service" }
+tsremote-agent = { path = "apps/tsremote-agent" }
+tsremote-gui = { path = "apps/tsremote-gui" }
 
 # ---- async runtime / transport --------------------------------------------
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal"] }
@@ -82,11 +84,14 @@ windows = { version = "0.62", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Environment",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

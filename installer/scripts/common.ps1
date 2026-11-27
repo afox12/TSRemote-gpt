@@ -4,7 +4,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $script:ServiceName = 'TSRemoteService'
-$script:Binaries = @('tsremote.exe', 'tsremote-service.exe', 'tsremote-agent.exe', 'tsremote-gui.exe')
+$script:Program = 'tsremote.exe'
 $script:DefaultInstallDir = Join-Path $env:ProgramFiles 'TS Remote'
 
 function Test-Administrator {
@@ -51,11 +51,11 @@ function Resolve-SourceDir {
     $candidates += (Join-Path $repo 'target\x86_64-pc-windows-msvc\release')
     $candidates += (Join-Path $repo 'target\release')
     foreach ($dir in $candidates) {
-        if (Test-Path -LiteralPath (Join-Path $dir 'tsremote-service.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $dir $script:Program)) {
             return (Resolve-Path -LiteralPath $dir).Path
         }
     }
-    throw ("The TS Remote binaries were not found. Build them first " +
+    throw ("tsremote.exe was not found. Build it first " +
         "(installer\scripts\build.ps1) or pass -Source <directory>.")
 }
 
@@ -63,13 +63,17 @@ function Get-TsRemoteService {
     return Get-Service -Name $script:ServiceName -ErrorAction SilentlyContinue
 }
 
-# Path of the installed command line tool, from the service registration.
-function Get-InstalledCli {
+# Path of the installed program, from the service registration
+# ("C:\...\tsremote.exe" service run).
+function Get-InstalledProgram {
     $service = Get-CimInstance Win32_Service -Filter "Name='$($script:ServiceName)'" -ErrorAction SilentlyContinue
     if (-not $service) { return $null }
     $path = $service.PathName.Trim()
-    if ($path.StartsWith('"')) { $path = $path.Substring(1, $path.IndexOf('"', 1) - 1) }
-    $cli = Join-Path (Split-Path -Parent $path) 'tsremote.exe'
-    if (Test-Path -LiteralPath $cli) { return $cli }
+    if ($path.StartsWith('"')) {
+        $path = $path.Substring(1, $path.IndexOf('"', 1) - 1)
+    } elseif ($path -match '^(.*?\.exe)\s') {
+        $path = $Matches[1]
+    }
+    if (Test-Path -LiteralPath $path) { return $path }
     return $null
 }

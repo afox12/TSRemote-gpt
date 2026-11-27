@@ -19,12 +19,12 @@ pub const SERVICE_DESCRIPTION: &str = "Peer-to-peer remote control over Tailscal
 /// Semantic version of this build (from `Cargo.toml`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// File names of the executables that make up the product.
+/// File name of the product.
 pub mod exe {
-    pub const SERVICE: &str = "tsremote-service.exe";
-    pub const AGENT: &str = "tsremote-agent.exe";
-    pub const GUI: &str = "tsremote-gui.exe";
-    pub const CLI: &str = "tsremote.exe";
+    /// The only program: window, command line tool, Windows service and
+    /// desktop agent. The role is chosen by the arguments (none: window;
+    /// `service run`, `service console`, `agent`, or a command).
+    pub const MAIN: &str = "tsremote.exe";
 }
 
 /// `"TS Remote 0.1.0"`.

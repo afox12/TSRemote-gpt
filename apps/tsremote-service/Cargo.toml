@@ -1,6 +1,6 @@
 [package]
 name = "tsremote-service"
-description = "TS Remote background service."
+description = "TS Remote background service (library; started through tsremote.exe)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,6 @@ publish.workspace = true
 [lib]
 name = "tsremote_service"
 path = "src/lib.rs"
-
-[[bin]]
-name = "tsremote-service"
-path = "src/main.rs"
 
 [dependencies]
 tsremote-core = { workspace = true }

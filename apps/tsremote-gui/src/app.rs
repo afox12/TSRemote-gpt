@@ -33,6 +33,10 @@ pub struct App {
     message: String,
     /// Device waiting for a second click on "Revoke".
     confirm_revoke: Option<String>,
+    /// Add the firewall rule when installing the service.
+    install_firewall: bool,
+    /// Waiting for a second click on "Uninstall".
+    confirm_uninstall: bool,
 }
 
 fn millis(micros: Option<u64>) -> String {
@@ -84,10 +88,12 @@ impl App {
             selected_session: None,
             message: String::new(),
             confirm_revoke: None,
+            install_firewall: true,
+            confirm_uninstall: false,
         }
     }
 
-    fn header(&self, ui: &mut egui::Ui, status: &StatusInfo) {
+    fn header(&mut self, ui: &mut egui::Ui, status: &StatusInfo) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("TS Remote");
             ui.label(format!("v{}", status.app_version));
@@ -101,8 +107,39 @@ impl App {
                 "Device id (compare when pairing):\n{}",
                 status.fingerprint
             ));
-            if status.mode != "service" {
-                ui.label(RichText::new(format!("{} mode", status.mode)).color(AMBER));
+            if status.mode == "service" {
+                ui.label(RichText::new("Windows service").color(GREEN))
+                    .on_hover_text("TS Remote starts with Windows and runs while nobody is logged on.");
+                if self.confirm_uninstall {
+                    if ui
+                        .small_button(RichText::new("Really uninstall").color(RED))
+                        .clicked()
+                    {
+                        self.backend.send(Command::UninstallService);
+                        self.confirm_uninstall = false;
+                    }
+                    if ui.small_button("Keep").clicked() {
+                        self.confirm_uninstall = false;
+                    }
+                } else if ui.small_button("Uninstall...").clicked() {
+                    self.confirm_uninstall = true;
+                }
+            } else {
+                ui.label(RichText::new("running for this user only").color(AMBER))
+                    .on_hover_text(
+                        "TS Remote stops at logoff. Install it as a Windows service to keep this computer reachable.",
+                    );
+                if ui.small_button("Stop").clicked() {
+                    self.backend.send(Command::StopUserService);
+                }
+                if ui
+                    .small_button("Install as service...")
+                    .on_hover_text("Windows asks for administrator rights. Adds a firewall rule for Tailscale addresses.")
+                    .clicked()
+                {
+                    self.backend.send(Command::StopUserService);
+                    self.backend.send(Command::InstallService { firewall: true });
+                }
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -568,14 +605,40 @@ impl eframe::App for App {
             if !connected || status.is_none() {
                 ui.add_space(30.0);
                 ui.vertical_centered(|ui| {
-                    ui.heading("The TS Remote service is not running");
+                    ui.heading("TS Remote is not running on this computer");
                     ui.add_space(8.0);
-                    ui.label(error.unwrap_or_else(|| "Connecting...".to_owned()));
-                    ui.add_space(12.0);
-                    ui.label("Start the installed service from an elevated prompt:");
-                    ui.monospace("tsremote service start");
-                    ui.label("or run it for the current user only:");
-                    ui.monospace("tsremote-service console");
+                    ui.weak(error.unwrap_or_else(|| "Connecting...".to_owned()));
+                    ui.add_space(16.0);
+                    if ui
+                        .add_sized([320.0, 34.0], egui::Button::new("Start TS Remote"))
+                        .on_hover_text(
+                            "Runs in the background for the current user. No administrator rights needed.",
+                        )
+                        .clicked()
+                    {
+                        self.backend.send(Command::StartUserService);
+                    }
+                    ui.add_space(14.0);
+                    ui.label(
+                        "To keep this computer reachable after a restart and while nobody is logged on:",
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.install_firewall,
+                        "Allow incoming connections in Windows Firewall (Tailscale addresses only)",
+                    );
+                    if ui
+                        .add_sized(
+                            [320.0, 30.0],
+                            egui::Button::new("Install as Windows service..."),
+                        )
+                        .on_hover_text("Windows asks for administrator rights.")
+                        .clicked()
+                    {
+                        self.backend.send(Command::InstallService {
+                            firewall: self.install_firewall,
+                        });
+                    }
                     ui.add_space(12.0);
                     if ui.button("Try again").clicked() {
                         self.backend.send(Command::Refresh);

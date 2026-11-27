@@ -3,15 +3,12 @@
     Removes TS Remote from this computer.
 
 .DESCRIPTION
-    Stops and removes the Windows service, removes the firewall rule and the
-    PATH entry created by install.ps1, and deletes the installed programs.
+    Stops and removes the Windows service and its firewall rule
+    (`tsremote.exe service uninstall`) and deletes the installed program.
 
     The device identity and the list of paired devices in
     %ProgramData%\TSRemote are kept unless -RemoveData is given, so that a
     later re-installation keeps its pairings.
-
-.PARAMETER InstallDir
-    Installation directory. Detected from the service registration.
 
 .PARAMETER RemoveData
     Also deletes %ProgramData%\TSRemote. The device then gets a new identity
@@ -23,7 +20,6 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$InstallDir,
     [switch]$RemoveData,
     [switch]$Force
 )
@@ -32,53 +28,35 @@ param(
 
 try {
     Assert-Administrator 'Removing TS Remote'
+    $installDir = $script:DefaultInstallDir
+    $exe = Get-InstalledProgram
+    if (-not $exe) { $exe = Join-Path $installDir $script:Program }
 
-    $installedCli = Get-InstalledCli
-    if (-not $InstallDir) {
-        $InstallDir = if ($installedCli) { Split-Path -Parent $installedCli } else { $script:DefaultInstallDir }
-    }
-
-    $service = Get-TsRemoteService
-    if ($service) {
-        if ($service.Status -ne 'Stopped') {
-            Write-Host 'Stopping the service...'
-            Stop-Service -Name $script:ServiceName -Force
-            $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-        }
-        if ($installedCli) {
-            Invoke-Checked $installedCli @('service', 'uninstall')
+    if (Get-TsRemoteService) {
+        if (Test-Path -LiteralPath $exe) {
+            $process = Start-Process -FilePath $exe -ArgumentList @('service', 'uninstall') -Wait -PassThru -WindowStyle Hidden
+            if ($process.ExitCode -ne 0) {
+                throw "'tsremote.exe service uninstall' failed with exit code $($process.ExitCode)."
+            }
         } else {
-            Invoke-Checked (Join-Path $env:SystemRoot 'System32\sc.exe') @('delete', $script:ServiceName)
+            Stop-Service -Name $script:ServiceName -Force -ErrorAction SilentlyContinue
+            & (Join-Path $env:SystemRoot 'System32\sc.exe') delete $script:ServiceName | Out-Null
         }
     } else {
         Write-Host 'The service is not installed.'
     }
 
-    Get-Process -Name 'tsremote-gui', 'tsremote-agent', 'tsremote-service' -ErrorAction SilentlyContinue |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name 'tsremote' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
 
-    Get-NetFirewallRule -DisplayName 'TS Remote (QUIC, Tailscale interface)' -ErrorAction SilentlyContinue |
-        Remove-NetFirewallRule
-
-    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-    $entries = $machinePath -split ';' | Where-Object { $_ -and ($_ -ne $InstallDir) }
-    if (($entries -join ';') -ne $machinePath) {
-        [Environment]::SetEnvironmentVariable('Path', ($entries -join ';'), 'Machine')
-    }
-
-    # Only delete a directory that really is a TS Remote installation.
-    if (Test-Path -LiteralPath $InstallDir) {
-        if (Test-Path -LiteralPath (Join-Path $InstallDir 'tsremote-service.exe')) {
-            foreach ($name in ($script:Binaries + 'default.toml')) {
-                Remove-Item -LiteralPath (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
-            }
-            if (-not (Get-ChildItem -LiteralPath $InstallDir -Force)) {
-                Remove-Item -LiteralPath $InstallDir -Force
-            } else {
-                Write-Host "Kept $InstallDir because it contains other files."
-            }
+    # Only delete from a directory that really is a TS Remote installation.
+    $installed = Join-Path $installDir $script:Program
+    if (Test-Path -LiteralPath $installed) {
+        Remove-Item -LiteralPath $installed -Force
+        if (-not (Get-ChildItem -LiteralPath $installDir -Force)) {
+            Remove-Item -LiteralPath $installDir -Force
         } else {
-            Write-Host "Skipped ${InstallDir}: it does not look like a TS Remote installation."
+            Write-Host "Kept $installDir because it contains other files."
         }
     }
 

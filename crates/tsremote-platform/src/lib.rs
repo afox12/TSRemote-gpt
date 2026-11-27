@@ -15,8 +15,10 @@
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
+pub mod console;
 pub mod display;
 pub mod dpapi;
+pub mod elevate;
 pub mod error;
 pub mod fs_security;
 pub mod pipe;

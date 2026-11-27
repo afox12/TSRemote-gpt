@@ -14,39 +14,59 @@ planned but not built are listed under [Not implemented yet](#not-implemented-ye
 TS Remote never runs its own signalling, STUN or TURN servers and never asks
 for a port to be forwarded on a router.
 
-## Processes
+## One program, three processes
+
+The product is a single file, `tsremote.exe`. Its arguments choose the role:
+
+| Started as | Role |
+|---|---|
+| `tsremote.exe` (double-click) | **window** |
+| `tsremote.exe service run` (by Windows) or `service console` (by a person or the window) | **service** |
+| `tsremote.exe agent` (by the service) | **desktop agent** |
+| `tsremote.exe <command>` | **command line tool** |
+
+One file does not mean one process. Windows runs services in session 0,
+which is isolated from every desktop, so the part that will capture the
+screen and inject input has to be a separate process in the user's session.
 
 ```text
-                       user session (e.g. session 1)                 session 0
- ┌───────────────┐   ┌───────────────┐                     ┌──────────────────────────┐
- │ tsremote-gui  │   │ tsremote (CLI)│                     │     tsremote-service     │
- └───────┬───────┘   └───────┬───────┘                     │  identity, trust store   │
-         │   control pipe (JSON lines)                     │  QUIC listener, sessions │
-         └───────────┬───────┴────────────────────────────►│  Tailscale observation   │
-                                                           │  agent supervision       │
- ┌───────────────┐         agent pipe (JSON lines)         │                          │
- │ tsremote-agent│◄───────────────────────────────────────►│                          │
- │ (user's token)│   started by the service with           └────────────┬─────────────┘
- └───────────────┘   CreateProcessAsUser                                │ QUIC / UDP 49321
-                                                                        ▼ on the Tailscale address
-                                                                 other TS Remote devices
+        user session (e.g. session 1)                              session 0
+ ┌──────────────────┐  ┌──────────────────┐              ┌──────────────────────────┐
+ │ tsremote (window)│  │ tsremote <cmd>   │              │   tsremote service run   │
+ └────────┬─────────┘  └────────┬─────────┘              │  identity, trust store   │
+          │   control pipe (JSON lines)                  │  QUIC listener, sessions │
+          └──────────┬──────────┴───────────────────────►│  Tailscale observation   │
+                                                         │  agent supervision       │
+ ┌──────────────────┐       agent pipe (JSON lines)      │                          │
+ │ tsremote agent   │◄──────────────────────────────────►│                          │
+ │ (user's token)   │  started by the service with       └────────────┬─────────────┘
+ └──────────────────┘  CreateProcessAsUser                            │ QUIC / UDP 49321
+                                                                      ▼ on the Tailscale address
+                                                               other TS Remote devices
 ```
 
-* **Service** (`tsremote-service.exe`) owns everything that must work without
-  a logged-on user. It runs as LocalSystem in session 0, which Windows isolates
-  from every desktop, so it never touches a screen, keyboard or clipboard.
-* **Agent** (`tsremote-agent.exe`) is an ordinary process of the logged-on
-  user. The service starts it in the console session with that user's token
-  and re-evaluates it on logon, logoff and console changes. In V0.1 the agent
-  attaches, identifies itself, reports the desktop geometry and follows the
-  service's activity; capture and input will be added to this process.
-* **GUI** and **CLI** are clients of the service. Closing them does not end a
-  session.
+* **Service** owns everything that must work without a logged-on user. As an
+  installed service it runs as LocalSystem; it never touches a screen,
+  keyboard or clipboard.
+* **Agent** is an ordinary process of the logged-on user. The service starts
+  it in the console session with that user's token and re-evaluates it on
+  logon, logoff and console changes. Service and agent verify each other:
+  the service accepts exactly the process it started, the agent checks that
+  the pipe is served by the same program file.
+* **Window** and **command line tool** are clients of the service. Closing
+  them does not end a session.
 
-The service can also run in **console mode** (`tsremote-service console`) as a
-normal process of the current user with per-user data. It is the same daemon;
-only the data location, the pipe access policy and the way the agent is
-started differ. Console mode needs no installation.
+The service also runs in **console mode** (`tsremote service console`, or the
+"Start TS Remote" button of the window) as a normal process of the current
+user with per-user data. It is the same daemon; only the data location, the
+pipe access policy and the way the agent is started differ. Console mode
+needs no installation and no administrator rights.
+
+`tsremote.exe` is built for the Windows GUI subsystem so that a double-click
+does not flash a console. Used from a terminal it attaches to that terminal
+for output; an interactive shell does not wait for it, so the prompt returns
+before the output is complete (scripts that capture output or use
+`Start-Process -Wait` are unaffected).
 
 Only one agent (console session) is supported. The pipe protocol and the
 supervisor are written so that more sessions can be added.
@@ -54,14 +74,13 @@ supervisor are written so that more sessions can be added.
 ## Crates
 
 ```text
-apps/tsremote-gui ─────┐
-apps/tsremote-cli ─────┼─► tsremote-ipc ─► tsremote-session ─► tsremote-network ─► tsremote-security
-apps/tsremote-agent ───┘        │                │                    │                   │
-apps/tsremote-service ──────────┴────────────────┴──► tsremote-tailscale                  │
-                                                                                          ▼
-              tsremote-protocol ◄──────────────(all of the above)──────────────── tsremote-platform
-                      │                                                                   │
-                      └──────────────────────► tsremote-core ◄────────────────────────────┘
+apps/tsremote (the executable)
+   ├─► tsremote-gui      (window)        ─┐
+   ├─► tsremote-agent    (desktop agent) ─┼─► tsremote-ipc ─► tsremote-session ─► tsremote-network ─► tsremote-security
+   └─► tsremote-service  (daemon)        ─┘        │                │                    │                   │
+                                                   └────────────────┴──► tsremote-tailscale                  ▼
+              tsremote-protocol ◄──────────────(all of the above)─────────────────────────── tsremote-platform
+                      └──────────────────────► tsremote-core ◄─────────────────────────────────────────┘
 ```
 
 | Crate | Responsibility | `unsafe` |

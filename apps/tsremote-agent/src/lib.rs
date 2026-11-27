@@ -1,9 +1,12 @@
-//! `tsremote-agent.exe` - the TS Remote desktop agent.
+//! The TS Remote desktop agent.
 //!
 //! The agent runs in the interactive session of the logged-on user, with
 //! that user's rights. It is started by the TS Remote service (which lives in
 //! the isolated session 0 and cannot reach any desktop) and talks to it over
 //! a named pipe.
+//!
+//! This crate is a library. The process is `tsremote.exe agent`: the same
+//! file that hosts the service, started by it in another session.
 //!
 //! In V0.1 the agent proves the architecture: it connects, identifies itself,
 //! reports the desktop it can see and stays in sync with the service. Screen
@@ -15,11 +18,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
-use clap::Parser;
 use tokio::net::windows::named_pipe::NamedPipeClient;
 use tsremote_core::logging::{self, LogOptions};
-use tsremote_core::paths::{agent_pipe_name, instance_from_env};
-use tsremote_core::version::exe;
+use tsremote_core::paths::agent_pipe_name;
 use tsremote_core::{AppPaths, DataScope};
 use tsremote_ipc::IPC_VERSION;
 use tsremote_ipc::agent::{AgentMessage, ServiceMessage};
@@ -41,22 +42,15 @@ const SERVICE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 /// Exit code used when the service refuses the agent.
 const EXIT_REJECTED: u8 = 2;
 
-#[derive(Parser)]
-#[command(
-    name = "tsremote-agent",
-    version,
-    about = "TS Remote desktop agent (started by the service)"
-)]
-struct Args {
-    /// Instance of the service to attach to.
-    #[arg(long)]
-    instance: Option<String>,
+/// Options of `tsremote agent`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct AgentArgs {
     /// Directory for the agent's log (set by a console-mode service).
     #[arg(long)]
-    log_dir: Option<PathBuf>,
+    pub log_dir: Option<PathBuf>,
     /// Process id of the console-mode service that started this agent.
     #[arg(long)]
-    server_pid: Option<u32>,
+    pub server_pid: Option<u32>,
 }
 
 fn desktop_view() -> DesktopView {
@@ -93,16 +87,14 @@ fn verify_server(pipe: &NamedPipeClient, expected_pid: Option<u32>) -> anyhow::R
             );
         }
     }
+    // Service and agent are the same file started in different roles.
     let image = process_image_path(pid).context("cannot inspect the pipe server")?;
-    let service_exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|dir| dir.join(exe::SERVICE)))
-        .context("cannot locate the service executable")?;
+    let own = std::env::current_exe().context("cannot locate this executable")?;
     ensure!(
-        same_file(&image, &service_exe),
+        same_file(&image, &own),
         "the pipe is served by {}, not by {}",
         image.display(),
-        service_exe.display()
+        own.display()
     );
     Ok(())
 }
@@ -120,7 +112,7 @@ async fn connect(name: &str) -> anyhow::Result<NamedPipeClient> {
     }
 }
 
-async fn run(args: Args, instance: Option<String>) -> anyhow::Result<ExitCode> {
+async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<ExitCode> {
     let pipe_name = agent_pipe_name(instance.as_deref());
     let pipe = connect(&pipe_name).await?;
     verify_server(&pipe, args.server_pid)?;
@@ -202,21 +194,10 @@ async fn run(args: Args, instance: Option<String>) -> anyhow::Result<ExitCode> {
     }
 }
 
-fn main() -> ExitCode {
-    let args = Args::parse();
-    let instance = match args
-        .instance
-        .clone()
-        .map(Ok)
-        .or_else(|| instance_from_env().transpose())
-    {
-        Some(Ok(instance)) => Some(instance),
-        Some(Err(e)) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-        None => None,
-    };
+/// Runs the agent until the service tells it to exit or goes away.
+///
+/// `instance` selects the service instance to attach to.
+pub fn run(args: AgentArgs, instance: Option<String>) -> ExitCode {
     let log_dir = args.log_dir.clone().or_else(|| {
         AppPaths::resolve(DataScope::User, instance.as_deref())
             .ok()
@@ -241,7 +222,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(args, instance)) {
+    match runtime.block_on(serve(args, instance)) {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("agent failed: {e:#}");

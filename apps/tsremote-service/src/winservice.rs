@@ -33,6 +33,25 @@ pub fn run_dispatcher() -> windows_service::Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
+/// Runs as the Windows service (`tsremote service run`) and explains the
+/// failure when the process was not started by Windows.
+pub fn run_as_service() -> anyhow::Result<()> {
+    match run_dispatcher() {
+        Ok(()) => Ok(()),
+        Err(windows_service::Error::Winapi(e))
+            if e.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) =>
+        {
+            Err(anyhow::anyhow!(
+                "`tsremote service run` is the entry point of the TS Remote Windows service; \
+                 Windows starts it, not a person.\n  \
+                 - install and start the service:  tsremote service install   (elevated prompt)\n  \
+                 - run it without installing:      tsremote service console"
+            ))
+        }
+        Err(e) => Err(anyhow::anyhow!("the service dispatcher failed: {e:?}")),
+    }
+}
+
 enum Control {
     Stop,
     SessionChange,

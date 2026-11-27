@@ -55,7 +55,8 @@ pub struct DaemonOptions {
     /// Replaces the Tailscale CLI back end. Used by tests that need a
     /// deterministic tailnet; the product never sets it.
     pub tailscale: Option<Arc<dyn TailscaleProvider>>,
-    /// Agent executable; defaults to `tsremote-agent.exe` next to this one.
+    /// Executable started with the `agent` sub-command as the desktop agent;
+    /// defaults to `tsremote.exe` in the directory of this program.
     pub agent_exe: Option<PathBuf>,
 }
 

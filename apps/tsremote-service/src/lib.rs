@@ -5,6 +5,10 @@
 //! and all sessions. It never touches a desktop itself (it runs in session 0);
 //! work that needs one is delegated to the desktop agent it supervises.
 //!
+//! This crate is a library. The process is `tsremote.exe`, which hosts the
+//! daemon when it is started with `service run` (by Windows) or with
+//! `service console` (by a person).
+//!
 //! The same daemon runs in two ways:
 //!
 //! * as a Windows service started by the service control manager
@@ -14,6 +18,7 @@
 //!   rights and is what development and the automated tests use.
 
 mod agent_host;
+pub mod console;
 mod control;
 pub mod daemon;
 mod listener;

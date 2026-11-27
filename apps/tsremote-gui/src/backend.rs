@@ -47,6 +47,16 @@ pub enum Command {
     },
     StartPairing,
     CancelPairing,
+    /// Start the service as a background process of the current user.
+    StartUserService,
+    /// Stop a service that runs for the current user only.
+    StopUserService,
+    /// Install the Windows service (asks for administrator rights).
+    InstallService {
+        firewall: bool,
+    },
+    /// Remove the Windows service (asks for administrator rights).
+    UninstallService,
     Revoke {
         device: String,
     },
@@ -222,6 +232,58 @@ fn describe_event(event: &Event, states: &mut HashMap<u64, String>) -> Option<St
     }
 }
 
+/// Carries out a command that does not go through the service. Returns the
+/// command back when it is not a local one.
+fn run_local(
+    model: &Shared,
+    repaint: &Repaint,
+    instance: &Option<String>,
+    command: Command,
+) -> Option<Command> {
+    type Job = Box<dyn FnOnce() -> Result<String, String> + Send>;
+    let (label, job): (&str, Job) = match command {
+        Command::StartUserService => {
+            let instance = instance.clone();
+            (
+                "Starting TS Remote...",
+                Box::new(move || crate::local::start_user_service(instance.as_deref())),
+            )
+        }
+        Command::InstallService { firewall } => (
+            "Waiting for administrator approval...",
+            Box::new(move || crate::local::install_service(firewall)),
+        ),
+        Command::UninstallService => (
+            "Waiting for administrator approval...",
+            Box::new(crate::local::uninstall_service),
+        ),
+        other => return Some(other),
+    };
+    let label = label.to_owned();
+    lock(model).busy.push(label.clone());
+    repaint();
+    let (model, repaint) = (model.clone(), repaint.clone());
+    // The UAC prompt blocks, so this must not run on the runtime thread.
+    std::thread::spawn(move || {
+        let result = job();
+        let mut guard = lock(&model);
+        guard.busy.retain(|b| *b != label);
+        let notice = match result {
+            Ok(text) => Notice { ok: true, text },
+            Err(text) => Notice { ok: false, text },
+        };
+        guard.log(format!(
+            "{} {}",
+            if notice.ok { "ok:" } else { "failed:" },
+            notice.text
+        ));
+        guard.notice = Some(notice);
+        drop(guard);
+        repaint();
+    });
+    None
+}
+
 async fn refresh(client: &ControlClient, model: &Shared, full: bool) -> Result<(), ClientError> {
     if let Response::Sessions(sessions) =
         client.call(Request::ListSessions, REQUEST_TIMEOUT).await?
@@ -303,6 +365,15 @@ async fn execute(client: Arc<ControlClient>, model: Shared, repaint: Repaint, co
             },
             CONNECT_TIMEOUT,
         ),
+        Command::StopUserService => (
+            "Stopping TS Remote...".to_owned(),
+            Request::Shutdown,
+            REQUEST_TIMEOUT,
+        ),
+        // Local commands are handled before they get here.
+        Command::StartUserService | Command::InstallService { .. } | Command::UninstallService => {
+            return;
+        }
         Command::StartPairing => (
             "Enabling pairing...".to_owned(),
             Request::StartPairing,
@@ -434,12 +505,14 @@ async fn run(
                         command = commands.recv() => match command {
                             None => return,
                             Some(Command::Refresh) => break,
-                            Some(_) => {
-                                lock(&model).notice = Some(Notice {
-                                    ok: false,
-                                    text: "The TS Remote service is not running.".to_owned(),
-                                });
-                                repaint();
+                            Some(command) => {
+                                if run_local(&model, &repaint, &instance, command).is_some() {
+                                    lock(&model).notice = Some(Notice {
+                                        ok: false,
+                                        text: "TS Remote is not running on this computer.".to_owned(),
+                                    });
+                                    repaint();
+                                }
                             }
                         },
                     }
@@ -485,7 +558,9 @@ async fn run(
                 command = commands.recv() => match command {
                     None => return,
                     Some(command) => {
-                        tokio::spawn(execute(client.clone(), model.clone(), repaint.clone(), command));
+                        if let Some(command) = run_local(&model, &repaint, &instance, command) {
+                            tokio::spawn(execute(client.clone(), model.clone(), repaint.clone(), command));
+                        }
                     }
                 },
             }

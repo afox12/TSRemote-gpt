@@ -1,6 +1,6 @@
 [package]
-name = "tsremote-cli"
-description = "TS Remote command line and diagnostics tool."
+name = "tsremote"
+description = "tsremote.exe: window, command line tool, service and desktop agent in one file."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,9 @@ tsremote-platform = { workspace = true }
 tsremote-ipc = { workspace = true }
 tsremote-protocol = { workspace = true }
 tsremote-session = { workspace = true }
+tsremote-service = { workspace = true }
+tsremote-agent = { workspace = true }
+tsremote-gui = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

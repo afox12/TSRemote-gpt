@@ -135,7 +135,7 @@ one session per side; messages work again.
 | Reboot | service starts automatically; after logon the agent connects |
 | Log off and log on | agent stops and is started again in the new session |
 | `tsremote service stop` / `start` | clean stop and start; sessions closed with "shutting down" |
-| Kill `tsremote-agent.exe` | the service starts a new one |
+| Kill the `tsremote.exe agent` process | the service starts a new one |
 | `installer\scripts\uninstall.ps1` | service and programs removed, data kept |
 
 ## Results

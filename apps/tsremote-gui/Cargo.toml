@@ -1,6 +1,6 @@
 [package]
 name = "tsremote-gui"
-description = "TS Remote graphical user interface."
+description = "TS Remote window (library; shown by tsremote.exe)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,14 @@ authors.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
-[[bin]]
-name = "tsremote-gui"
-path = "src/main.rs"
+[lib]
+name = "tsremote_gui"
+path = "src/lib.rs"
 
 [dependencies]
 tsremote-core = { workspace = true }
 tsremote-ipc = { workspace = true }
+tsremote-platform = { workspace = true }
 tsremote-session = { workspace = true }
 tokio = { workspace = true }
 eframe = { workspace = true }

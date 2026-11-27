@@ -1,26 +1,27 @@
 # TS Remote
 
 Peer-to-peer remote control for Windows 10/11 over [Tailscale](https://tailscale.com)
-and QUIC, written in Rust.
+and QUIC, written in Rust. One program, `tsremote.exe`.
 
-> **Status: V0.1 (network foundation), not yet accepted.**
-> V0.1 connects, authenticates and keeps sessions alive between devices. It
-> does **not** show or control a remote screen yet - that is V0.2. The
-> two-machine acceptance tests of V0.1 are still pending; see
-> [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md).
+> **Status: work in progress.** Connecting, pairing and keeping sessions
+> alive between devices works. **Showing and controlling the remote screen
+> is not implemented yet.** Nothing has been tested between two real
+> computers so far. See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for
+> exactly what is done and what is verified.
 
 ## What it is
 
-* One program for both roles: every device can accept and open connections.
+* Open `tsremote.exe` and pick a device of your **tailnet** - devices are
+  found through Tailscale, not through an account at a vendor.
 * Tailscale does the networking: device discovery, WireGuard encryption, NAT
   traversal, direct connections with automatic fallback to DERP or a peer
   relay. No own server, no port forwarding.
 * TS Remote adds QUIC transport and its own device identity on top: devices
   have to be paired with a one-time code before they can connect.
-* A Windows service keeps the device reachable; a desktop agent in the user
-  session will handle screen and input.
+* The same program is window, background service, desktop agent and command
+  line tool.
 
-## What works in V0.1
+## What works today
 
 * Device list of the tailnet with online state and the path Tailscale uses
   (direct, DERP, peer relay).
@@ -29,11 +30,12 @@ and QUIC, written in Rust.
   allow, deny and revoke paired devices.
 * Sessions with heartbeat, round-trip time, loss probes, text messages in
   both directions, automatic reconnect and resume.
-* Windows service, desktop agent, graphical window, command line tool,
-  diagnostics.
+* Runs for the current user without installation, or as a Windows service.
 
-Not in V0.1: screen sharing, keyboard and mouse control, audio, clipboard,
-file transfer.
+## Planned (not implemented)
+
+Remote screen, keyboard and mouse control, audio, clipboard, file transfer,
+multiple monitors.
 
 ## Requirements
 
@@ -41,47 +43,28 @@ file transfer.
 * Tailscale installed, logged in and running on every device, all in the same
   tailnet.
 
-## Install
+## Start
 
-From an **elevated** PowerShell in the release folder (or in the repository
-after building):
+Double-click `tsremote.exe`.
 
-```powershell
-.\install.ps1 -AddFirewallRule
-```
+* **Start TS Remote** runs it in the background for the current user. No
+  administrator rights are needed; it stops at logoff.
+* **Install as Windows service...** keeps the computer reachable after a
+  restart and while nobody is logged on. Windows asks for administrator
+  rights. The program is copied to `%ProgramFiles%\TS Remote`; with the
+  checkbox set, one firewall rule allows inbound UDP for TS Remote from
+  Tailscale addresses only. Nothing else on the system is changed.
 
-This copies the programs to `%ProgramFiles%\TS Remote`, registers and starts
-the service `TSRemoteService`, and - with `-AddFirewallRule` - allows inbound
-UDP for the service from Tailscale addresses only. Nothing else is changed.
+## Pair and connect
 
-Remove with `.\uninstall.ps1` (pairings are kept; add `-RemoveData` to delete
-them).
+Pairing is needed once per direction. On the device that should accept
+connections choose **Allow pairing**; it shows an 8-digit code valid for
+5 minutes. On the other device choose the device in the list, **Pair...**,
+and type the code. From then on **Connect** is enough.
 
-### Try it without installing
+## Command line
 
-```powershell
-tsremote-service.exe console     # runs for the current user until Ctrl+C
-tsremote.exe status
-tsremote-gui.exe
-```
-
-## Use
-
-Pair two devices once. On the device that should accept connections:
-
-```powershell
-tsremote pair
-```
-
-It prints an 8-digit code, valid for 5 minutes. On the other device:
-
-```powershell
-tsremote devices
-tsremote connect <device> --pair <code>
-```
-
-From then on `tsremote connect <device>` is enough. Pairing is one-way: to
-connect in the other direction, pair again the other way round.
+Everything the window does is also available as `tsremote <command>`:
 
 | Command | Purpose |
 |---|---|
@@ -93,27 +76,31 @@ connect in the other direction, pair again the other way round.
 | `tsremote pair [--cancel]` | let another device pair with this one |
 | `tsremote trusted` / `revoke` / `allow` / `deny <device>` | manage paired devices |
 | `tsremote watch` | live events |
-| `tsremote service install\|uninstall\|start\|stop\|status` | Windows service (elevated) |
+| `tsremote service console` | run for the current user (what "Start TS Remote" does) |
+| `tsremote service install [--firewall]` / `uninstall` / `start` / `stop` / `status` | Windows service (elevated prompt) |
 | `tsremote diagnostics [--target <device>] [--redact]` | check every layer |
 
-The window (`tsremote-gui.exe`) offers the same functions.
+`tsremote.exe` is a window program, so an interactive PowerShell or cmd
+prompt does not wait for it: the prompt comes back before the output is
+finished. Pipe the output (`tsremote status | Out-String`) or use
+`Start-Process -Wait` in scripts.
 
 ## Troubleshooting
 
-Start with `tsremote diagnostics`; it names the failing layer.
+Start with `tsremote diagnostics | Out-String`; it names the failing layer.
 
 | Symptom | Likely cause |
 |---|---|
-| "the TS Remote service is not running" | `tsremote service start` (elevated), or run `tsremote-service console` |
+| "TS Remote is not running on this computer" | choose **Start TS Remote** in the window |
 | Listener "NOT listening" | Tailscale is stopped or logged out; the listener returns by itself when Tailscale runs |
-| "no answer from ...:49321" | TS Remote is not running on the other device, or its firewall blocks inbound UDP (`install.ps1 -AddFirewallRule`) |
-| "not paired" | pair first; after re-installing with `-RemoveData` pair again |
+| "no answer from ...:49321" | TS Remote is not running on the other device, or its firewall blocks inbound UDP (install with the firewall checkbox) |
+| "not paired" | pair first |
 | "tailscale_identity" | the device connects from a different Tailscale node than it was paired on; pair again |
 | Device shown offline | check `tailscale status` on that device |
-| `tailscale ping` shows DERP | Tailscale found no direct path; TS Remote still works, with higher latency |
+| Tailscale path shows DERP | Tailscale found no direct path; TS Remote still works, with higher latency |
 
 Logs: `%ProgramData%\TSRemote\logs` (service) or `%LOCALAPPDATA%\TSRemote\logs`
-(console mode).
+(current user).
 
 ## Build
 
@@ -134,4 +121,4 @@ See [docs/development.md](docs/development.md).
 
 ## License
 
-Private project; see [LICENSE](LICENSE). The binaries are unsigned.
+Private project; see [LICENSE](LICENSE). The program is unsigned.

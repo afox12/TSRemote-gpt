@@ -308,12 +308,16 @@ mod tests {
     #[test]
     fn command_line_assembly() {
         let line = build_command_line(
-            Path::new(r"C:\Program Files\TS Remote\tsremote-agent.exe"),
-            &["--instance".to_owned(), "dev 1".to_owned()],
+            Path::new(r"C:\Program Files\TS Remote\tsremote.exe"),
+            &[
+                "agent".to_owned(),
+                "--instance".to_owned(),
+                "dev 1".to_owned(),
+            ],
         );
         assert_eq!(
             line,
-            r#""C:\Program Files\TS Remote\tsremote-agent.exe" --instance "dev 1""#
+            r#""C:\Program Files\TS Remote\tsremote.exe" agent --instance "dev 1""#
         );
     }
 

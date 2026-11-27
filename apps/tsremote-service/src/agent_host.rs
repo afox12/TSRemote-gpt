@@ -5,6 +5,9 @@
 //! desktop. The agent is an ordinary process of the logged-on user; the
 //! service starts it with that user's token and accepts exactly that process
 //! on the agent pipe.
+//!
+//! Service and agent are the same file (`tsremote.exe`) started with
+//! different sub-commands. They remain two processes in two sessions.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,8 +41,11 @@ const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 /// `CREATE_NO_WINDOW`.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The executable that hosts the agent: `tsremote.exe` in the directory of
+/// the running program. For the product that is the running program itself,
+/// started a second time with the `agent` sub-command.
 pub(crate) fn default_agent_exe() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(exe::AGENT))
+    Some(std::env::current_exe().ok()?.parent()?.join(exe::MAIN))
 }
 
 /// Checks that the pipe client is the agent process this service started.
@@ -249,7 +255,7 @@ struct Started {
 }
 
 fn agent_arguments(shared: &Shared) -> Vec<String> {
-    let mut args = Vec::new();
+    let mut args = vec!["agent".to_owned()];
     if let Some(instance) = &shared.paths.instance {
         args.extend(["--instance".to_owned(), instance.clone()]);
     }
@@ -336,8 +342,8 @@ pub(crate) async fn supervise(
         let Some(agent_exe) = agent_exe.as_ref().filter(|path| path.is_file()) else {
             shared.set_agent(AgentView::Failed {
                 reason: format!(
-                    "{} was not found next to the service executable",
-                    exe::AGENT
+                    "{} was not found in the directory of the service",
+                    exe::MAIN
                 ),
             });
             if pause(&shared, &mut shutdown, Duration::from_secs(30)).await {

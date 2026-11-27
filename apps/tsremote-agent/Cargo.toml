@@ -1,6 +1,6 @@
 [package]
 name = "tsremote-agent"
-description = "TS Remote per-user desktop agent."
+description = "TS Remote per-user desktop agent (library; started through tsremote.exe)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,9 @@ authors.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
-[[bin]]
-name = "tsremote-agent"
-path = "src/main.rs"
+[lib]
+name = "tsremote_agent"
+path = "src/lib.rs"
 
 [dependencies]
 tsremote-core = { workspace = true }

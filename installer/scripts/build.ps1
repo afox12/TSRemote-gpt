@@ -6,6 +6,7 @@
     Runs the checks used for a stage build (format, clippy, tests), builds the
     release binaries for x86_64-pc-windows-msvc and copies them together with
     the scripts and the default configuration to dist\TSRemote-<version>-x64.
+    The product is a single program, tsremote.exe.
     A SHA256SUMS.txt file is written next to the binaries.
 
     Needs no administrator rights and changes nothing outside the repository.
@@ -54,7 +55,8 @@ try {
         if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
         New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-        $binaries = @('tsremote.exe', 'tsremote-service.exe', 'tsremote-agent.exe', 'tsremote-gui.exe')
+        # One program: window, command line tool, service and desktop agent.
+        $binaries = @('tsremote.exe')
         foreach ($name in $binaries) {
             Copy-Item -LiteralPath (Join-Path $outDir $name) -Destination $dist
         }

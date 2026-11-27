@@ -3,32 +3,26 @@
     Installs TS Remote on this computer.
 
 .DESCRIPTION
-    Copies the TS Remote programs to the installation directory, registers the
-    Windows service (LocalSystem, automatic start, restart on failure) and
-    starts it.
+    Thin wrapper around `tsremote.exe service install`, for people who prefer
+    a script. The same can be done from the window ("Install as Windows
+    service...") or by hand from an elevated prompt:
 
-    The script changes the following and nothing else:
-      * files in the installation directory (default: %ProgramFiles%\TS Remote);
-      * the Windows service "TSRemoteService";
-      * optionally (-AddFirewallRule) one inbound Windows Firewall rule;
-      * optionally (-AddToPath) the machine PATH.
+        tsremote.exe service install --firewall
 
-    It does not change Tailscale, does not disable any security feature and
-    does not open a port on a router.
+    That command copies tsremote.exe to %ProgramFiles%\TS Remote, registers
+    the Windows service "TSRemoteService" (LocalSystem, automatic start,
+    restart on failure), optionally adds one inbound Windows Firewall rule
+    limited to Tailscale addresses, and starts the service.
+
+    Nothing else is changed: no Tailscale setting, no security feature, no
+    router port.
 
 .PARAMETER Source
-    Directory containing the built programs. Detected automatically.
-
-.PARAMETER InstallDir
-    Installation directory.
+    Directory containing tsremote.exe. Detected automatically.
 
 .PARAMETER AddFirewallRule
-    Adds an inbound rule allowing UDP to tsremote-service.exe on the Tailscale
-    interface only. Without it, Windows Firewall may block connections from
-    other devices.
-
-.PARAMETER AddToPath
-    Adds the installation directory to the machine PATH.
+    Also allow inbound UDP for TS Remote from Tailscale addresses. Without
+    it, Windows Firewall may block connections from other devices.
 
 .PARAMETER NoStart
     Registers the service without starting it.
@@ -36,9 +30,7 @@
 [CmdletBinding()]
 param(
     [string]$Source,
-    [string]$InstallDir,
     [switch]$AddFirewallRule,
-    [switch]$AddToPath,
     [switch]$NoStart
 )
 
@@ -47,77 +39,23 @@ param(
 try {
     Assert-Windows64
     Assert-Administrator 'Installing TS Remote'
-    if (-not $InstallDir) { $InstallDir = $script:DefaultInstallDir }
-    $sourceDir = Resolve-SourceDir $Source
-    foreach ($name in $script:Binaries) {
-        if (-not (Test-Path -LiteralPath (Join-Path $sourceDir $name))) {
-            throw "$name is missing in $sourceDir."
-        }
-    }
-    Write-Host "Installing TS Remote from $sourceDir"
-    Write-Host "                     to   $InstallDir"
-
-    # A running service locks its executable; stop it before copying.
-    $existing = Get-TsRemoteService
-    if ($existing -and $existing.Status -ne 'Stopped') {
-        Write-Host 'Stopping the running service...'
-        Stop-Service -Name $script:ServiceName -Force
-        $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-    }
-    Get-Process -Name 'tsremote-gui', 'tsremote-agent' -ErrorAction SilentlyContinue |
-        Stop-Process -Force -ErrorAction SilentlyContinue
-
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    foreach ($name in $script:Binaries) {
-        Copy-Item -LiteralPath (Join-Path $sourceDir $name) -Destination $InstallDir -Force
-    }
-    $configSource = @(
-        (Join-Path $sourceDir 'default.toml'),
-        (Join-Path $PSScriptRoot '..\..\configs\default.toml')
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if ($configSource) {
-        Copy-Item -LiteralPath $configSource -Destination (Join-Path $InstallDir 'default.toml') -Force
-    }
-
-    $cli = Join-Path $InstallDir 'tsremote.exe'
+    $exe = Join-Path (Resolve-SourceDir $Source) $script:Program
     $arguments = @('service', 'install')
+    if ($AddFirewallRule) { $arguments += '--firewall' }
     if ($NoStart) { $arguments += '--no-start' }
-    Invoke-Checked $cli $arguments
-
-    if ($AddFirewallRule) {
-        $ruleName = 'TS Remote (QUIC, Tailscale interface)'
-        Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-        $rule = @{
-            DisplayName = $ruleName
-            Description = 'Inbound TS Remote connections from devices of the tailnet.'
-            Direction   = 'Inbound'
-            Action      = 'Allow'
-            Protocol    = 'UDP'
-            Program     = (Join-Path $InstallDir 'tsremote-service.exe')
-            # Tailscale addresses only: CGNAT range and the Tailscale IPv6 prefix.
-            RemoteAddress = @('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
-            Profile     = 'Any'
-        }
-        New-NetFirewallRule @rule | Out-Null
-        Write-Host "Added the firewall rule '$ruleName' (UDP, Tailscale addresses only)."
-    } else {
-        Write-Host 'No firewall rule was added. If other devices cannot connect, run this'
-        Write-Host 'script again with -AddFirewallRule.'
+    # Start-Process -Wait: tsremote.exe is a GUI-subsystem program, which a
+    # shell does not wait for by itself.
+    $process = Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+    if ($process.ExitCode -ne 0) {
+        throw "'tsremote.exe $($arguments -join ' ')' failed with exit code $($process.ExitCode)."
     }
-
-    if ($AddToPath) {
-        $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-        if (($machinePath -split ';') -notcontains $InstallDir) {
-            [Environment]::SetEnvironmentVariable('Path', "$machinePath;$InstallDir", 'Machine')
-            Write-Host 'Added the installation directory to the machine PATH (new terminals only).'
-        }
-    }
-
-    Write-Host ''
+    $installed = Join-Path $script:DefaultInstallDir $script:Program
     Write-Host 'TS Remote is installed.' -ForegroundColor Green
-    Write-Host "  Status:     `"$cli`" status"
-    Write-Host "  Window:     `"$(Join-Path $InstallDir 'tsremote-gui.exe')`""
-    Write-Host '  Data:       %ProgramData%\TSRemote (device identity, paired devices, logs)'
+    Write-Host "  Program:  $installed   (double-click to open the window)"
+    Write-Host '  Data:     %ProgramData%\TSRemote (device identity, paired devices, logs)'
+    if (-not $AddFirewallRule) {
+        Write-Host '  No firewall rule was added. If other devices cannot connect, run again with -AddFirewallRule.'
+    }
     exit 0
 }
 catch {

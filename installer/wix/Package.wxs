@@ -6,7 +6,7 @@
           (wraps: wix build -arch x64 -d SourceDir=... -d ProductVersion=... Package.wxs)
 
   What the package does
-    * installs the four programs to %ProgramFiles%\TS Remote;
+    * installs tsremote.exe (the only program) to %ProgramFiles%\TS Remote;
     * registers the Windows service TSRemoteService (LocalSystem, automatic
       start, restart on failure) and starts it;
     * adds a Start menu shortcut for the window.
@@ -52,9 +52,17 @@
     </StandardDirectory>
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
-      <!-- The service executable is the key path of the service component. -->
-      <Component Id="ServiceComponent" Guid="5C8E5E0B-0D5B-4A53-9E0B-2F1B7C1A9D41">
-        <File Id="ServiceExe" Source="$(var.SourceDir)\tsremote-service.exe" KeyPath="yes" />
+      <!-- One program: window, command line tool, service and desktop agent.
+           The service is the same file started with "service run". -->
+      <Component Id="ProgramComponent" Guid="5C8E5E0B-0D5B-4A53-9E0B-2F1B7C1A9D41">
+        <File Id="ProgramExe" Source="$(var.SourceDir)\tsremote.exe" KeyPath="yes">
+          <Shortcut Id="ProgramShortcut"
+                    Directory="ProgramMenuDir"
+                    Name="TS Remote"
+                    Description="TS Remote"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="yes" />
+        </File>
         <ServiceInstall Id="ServiceInstaller"
                         Name="TSRemoteService"
                         DisplayName="TS Remote Service"
@@ -63,6 +71,7 @@
                         Start="auto"
                         ErrorControl="normal"
                         Account="LocalSystem"
+                        Arguments="service run"
                         Vital="yes">
           <!-- Restart after a crash: twice quickly, then every 30 seconds. -->
           <ServiceConfig DelayedAutoStart="no" OnInstall="yes" OnReinstall="yes" />
@@ -78,25 +87,6 @@
                         Stop="both"
                         Remove="uninstall"
                         Wait="yes" />
-      </Component>
-
-      <Component Id="AgentComponent" Guid="A0B7D3B4-7B0F-4D6E-8C51-6B7D1F0C2E52">
-        <File Id="AgentExe" Source="$(var.SourceDir)\tsremote-agent.exe" KeyPath="yes" />
-      </Component>
-
-      <Component Id="CliComponent" Guid="E4E1B0C9-3A0B-4C29-A0E4-0C3F5E9D6B63">
-        <File Id="CliExe" Source="$(var.SourceDir)\tsremote.exe" KeyPath="yes" />
-      </Component>
-
-      <Component Id="GuiComponent" Guid="2B9F6D7A-4C1E-4E0C-B7A3-9D1E8F2A4C74">
-        <File Id="GuiExe" Source="$(var.SourceDir)\tsremote-gui.exe" KeyPath="yes">
-          <Shortcut Id="GuiShortcut"
-                    Directory="ProgramMenuDir"
-                    Name="TS Remote"
-                    Description="TS Remote"
-                    WorkingDirectory="INSTALLFOLDER"
-                    Advertise="yes" />
-        </File>
         <RemoveFolder Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" On="uninstall" />
       </Component>
 

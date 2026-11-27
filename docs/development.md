@@ -33,14 +33,14 @@ Release binaries are written to `target\x86_64-pc-windows-msvc\release`.
 
 ## Running without installing
 
-`tsremote-service console` runs the daemon as an ordinary process of the
+`tsremote service console` runs the daemon as an ordinary process of the
 current user. It needs no administrator rights, stores its data under
 `%LOCALAPPDATA%\TSRemote` and stops with Ctrl+C or `tsremote shutdown`.
 
 ```powershell
-target\debug\tsremote-service.exe console
+target\debug\tsremote.exe service console
 target\debug\tsremote.exe status
-target\debug\tsremote-gui.exe
+target\debug\tsremote.exe
 ```
 
 ### Two instances on one machine (loopback mode)
@@ -49,9 +49,9 @@ For developing the session logic without a second computer:
 
 ```powershell
 # terminal 1
-target\debug\tsremote-service.exe console --instance a --port 50101 --loopback
+target\debug\tsremote.exe --instance a service console --port 50101 --loopback
 # terminal 2
-target\debug\tsremote-service.exe console --instance b --port 50102 --loopback
+target\debug\tsremote.exe --instance b service console --port 50102 --loopback
 # terminal 3
 target\debug\tsremote.exe --instance a pair
 target\debug\tsremote.exe --instance b connect 127.0.0.1:50101 --pair <code> -m "hello"
@@ -66,7 +66,7 @@ development aid, not a network test.**
 ## Repository layout
 
 ```text
-apps/        the four executables
+apps/        tsremote (the executable) and the gui, service and agent libraries it hosts
 crates/      libraries (see docs/architecture.md)
 configs/     default.toml - must equal the built-in defaults (a test checks it)
 installer/   scripts/ (PowerShell) and wix/ (MSI definition)

@@ -1,8 +1,27 @@
-//! `tsremote.exe` - command line and diagnostics tool of TS Remote.
+//! `tsremote.exe` - TS Remote in one executable.
 //!
-//! The tool talks to the running TS Remote service over its control pipe.
-//! `service ...` manages the Windows service itself and `diagnostics` also
-//! works while the service is down.
+//! The same file plays every role, chosen by the arguments:
+//!
+//! * **window** (no arguments, e.g. a double-click): the user interface;
+//! * **command line tool** (`status`, `connect`, `pair`, ...): talks to the
+//!   running service over its control pipe;
+//! * **service** (`service run`, started by Windows, or `service console`,
+//!   started by a person or by the window): the background daemon;
+//! * **desktop agent** (`agent`, started by the service in the user's
+//!   session).
+//!
+//! Window, service and agent are still separate *processes* - Windows
+//! isolates services from every desktop - they just share one file.
+//!
+//! The program is built for the Windows GUI subsystem so that a double-click
+//! does not flash a console window. When it is used from a terminal it
+//! attaches to that terminal's console for its output. One consequence: an
+//! interactive shell does not wait for a GUI-subsystem program, so the prompt
+//! returns before the output is complete. Scripts are unaffected when they
+//! capture the output or wait explicitly (`tsremote status | Out-String`,
+//! `Start-Process -Wait`, `cmd /c start /wait`).
+
+#![windows_subsystem = "windows"]
 
 mod diagnostics;
 mod output;
@@ -31,14 +50,15 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
     about = "TS Remote - peer-to-peer remote control over Tailscale"
 )]
 struct Cli {
-    /// Talk to a named instance of the service (development).
+    /// Use a named instance of the service (development).
     #[arg(long, global = true)]
     instance: Option<String>,
     /// Print machine readable JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Without a command the window is opened.
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -100,9 +120,12 @@ enum Command {
     Deny { device: String },
     /// Print events of the service as they happen.
     Watch,
-    /// Manage the Windows service (needs an elevated prompt).
+    /// Manage or run the service (`install`, `start`, ... need an elevated prompt).
     #[command(subcommand)]
     Service(ServiceCommand),
+    /// Run as the desktop agent. Started by the service, not by hand.
+    #[command(hide = true)]
+    Agent(tsremote_agent::AgentArgs),
     /// Check every layer and print a report.
     Diagnostics {
         /// Also measure the path to this device.
@@ -118,17 +141,31 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ServiceCommand {
-    /// Register the service and start it.
+    /// Install TS Remote as a Windows service and start it: copies this
+    /// program to %ProgramFiles%\TS Remote and registers the copy.
     Install {
         /// Register only; do not start the service.
         #[arg(long)]
         no_start: bool,
+        /// Register this file where it is instead of copying it.
+        #[arg(long)]
+        in_place: bool,
+        /// Also allow inbound connections from Tailscale addresses in
+        /// Windows Firewall.
+        #[arg(long)]
+        firewall: bool,
     },
     /// Stop and remove the service.
     Uninstall,
     Start,
     Stop,
     Status,
+    /// Run the service as an ordinary process of the current user: no
+    /// installation, no administrator rights. Stops with Ctrl+C.
+    Console(tsremote_service::console::ConsoleArgs),
+    /// Entry point used by Windows to start the installed service.
+    #[command(hide = true)]
+    Run,
 }
 
 struct Context_ {
@@ -226,26 +263,35 @@ async fn watch(
     }
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
-    let instance = match cli.instance {
+fn resolve_instance(explicit: Option<String>) -> anyhow::Result<Option<String>> {
+    match explicit {
         Some(instance) => {
             validate_instance_name(&instance)?;
-            Some(instance)
+            Ok(Some(instance))
         }
-        None => instance_from_env()?,
-    };
-    let ctx = Context_ {
-        instance,
-        json: cli.json,
-    };
+        None => Ok(instance_from_env()?),
+    }
+}
 
-    match cli.command {
+async fn run(command: Command, ctx: Context_) -> anyhow::Result<()> {
+    match command {
+        // The long-running roles never reach this function (see `main`).
+        Command::Agent(_) => {
+            unreachable!("long-running roles are dispatched before the client runtime starts")
+        }
         Command::Service(command) => match command {
-            ServiceCommand::Install { no_start } => service_cmd::install(!no_start),
+            ServiceCommand::Install {
+                no_start,
+                in_place,
+                firewall,
+            } => service_cmd::install(!no_start, in_place, firewall),
             ServiceCommand::Uninstall => service_cmd::uninstall(),
             ServiceCommand::Start => service_cmd::start(),
             ServiceCommand::Stop => service_cmd::stop(),
             ServiceCommand::Status => service_cmd::status(),
+            ServiceCommand::Run | ServiceCommand::Console(_) => {
+                unreachable!("long-running roles are dispatched before the client runtime starts")
+            }
         },
         Command::Diagnostics { target, redact } => {
             let report = diagnostics::report(ctx.instance.as_deref(), target.as_deref()).await;
@@ -452,9 +498,50 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
+fn report_error(error: &anyhow::Error) -> ExitCode {
+    eprintln!("error: {error:#}");
+    ExitCode::FAILURE
+}
+
 fn main() -> ExitCode {
+    // Started with arguments: this is a command line use, so connect the
+    // output to the terminal that started the program (if there is one).
+    if std::env::args_os().len() > 1 {
+        tsremote_platform::console::attach_parent_console();
+    }
     let cli = Cli::parse();
     let json = cli.json;
+
+    // The Windows service entry point takes no options: the installed
+    // service is always the default instance with machine-wide data.
+    if matches!(cli.command, Some(Command::Service(ServiceCommand::Run))) {
+        return match tsremote_service::winservice::run_as_service() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => report_error(&e),
+        };
+    }
+    let instance = match resolve_instance(cli.instance) {
+        Ok(instance) => instance,
+        Err(e) => return report_error(&e),
+    };
+    // Roles that run for the life of the process set up their own runtime.
+    let command = match cli.command {
+        None => {
+            return match tsremote_gui::run(instance) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => report_error(&anyhow::anyhow!("cannot open the window: {e}")),
+            };
+        }
+        Some(Command::Service(ServiceCommand::Console(args))) => {
+            return match tsremote_service::console::run(args, instance) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => report_error(&e),
+            };
+        }
+        Some(Command::Agent(args)) => return tsremote_agent::run(args, instance),
+        Some(command) => command,
+    };
+
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -465,7 +552,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cli)) {
+    match runtime.block_on(run(command, Context_ { instance, json })) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let kind = error

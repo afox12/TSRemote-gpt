@@ -2845,6 +2845,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsremote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tsremote-agent",
+ "tsremote-core",
+ "tsremote-gui",
+ "tsremote-ipc",
+ "tsremote-platform",
+ "tsremote-protocol",
+ "tsremote-service",
+ "tsremote-session",
+ "tsremote-tailscale",
+]
+
+[[package]]
 name = "tsremote-agent"
 version = "0.1.0"
 dependencies = [
@@ -2864,24 +2885,6 @@ version = "0.1.0"
 [[package]]
 name = "tsremote-capture"
 version = "0.1.0"
-
-[[package]]
-name = "tsremote-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tsremote-core",
- "tsremote-ipc",
- "tsremote-platform",
- "tsremote-protocol",
- "tsremote-session",
- "tsremote-tailscale",
-]
 
 [[package]]
 name = "tsremote-codec"
@@ -2909,6 +2912,7 @@ dependencies = [
  "tokio",
  "tsremote-core",
  "tsremote-ipc",
+ "tsremote-platform",
  "tsremote-service",
  "tsremote-session",
 ]

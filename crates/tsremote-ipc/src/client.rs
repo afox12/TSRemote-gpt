@@ -19,7 +19,7 @@ pub enum ClientError {
     /// No service is listening on the pipe.
     #[error(
         "the TS Remote service is not running (no process is listening on {0}); start it with \
-         `tsremote service start`, or run `tsremote-service console` for a per-user instance"
+         `tsremote service start`, or run `tsremote service console` for a per-user instance"
     )]
     ServiceNotRunning(String),
     /// Windows denied access to the pipe.

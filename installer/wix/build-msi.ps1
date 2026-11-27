@@ -31,10 +31,8 @@ try {
         throw ("The WiX Toolset was not found. Install it with " +
             "'dotnet tool install --global wix' (needs the .NET SDK) and open a new terminal.")
     }
-    foreach ($name in 'tsremote.exe', 'tsremote-service.exe', 'tsremote-agent.exe', 'tsremote-gui.exe') {
-        if (-not (Test-Path -LiteralPath (Join-Path $SourceDir $name))) {
-            throw "$name is missing in $SourceDir. Run installer\scripts\build.ps1 first."
-        }
+    if (-not (Test-Path -LiteralPath (Join-Path $SourceDir 'tsremote.exe'))) {
+        throw "tsremote.exe is missing in $SourceDir. Run installer\scripts\build.ps1 first."
     }
 
     Push-Location $repo
