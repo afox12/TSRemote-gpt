@@ -36,6 +36,7 @@ Rust 1.100.0. Run as a normal (not elevated) user.
 | `static-checks.txt` | `cargo clippy -D warnings` and `cargo fmt --check` |
 | `real-tailscale-one-machine.txt` | the `#[ignore]`d tests against the real Tailscale of the machine: device discovery, whois, ping, listener reachable on the Tailscale address and not on 127.0.0.1 |
 | `release-console-real-tailscale.txt` | release build in console mode with real Tailscale: diagnostics report and device list |
+| `local-package.txt` | the locally built release package: checks run, binary hashes and sizes, verification of the extracted archive |
 | `loopback-two-instances-release.txt` | two service instances on one machine in loopback mode: refusal of an unpaired device, wrong code, pairing, messages both ways, RTT, ping, one-way permission, restart and reconnect, revoke, single instance |
 
 Limits of this run: one machine; connections between the two instances used

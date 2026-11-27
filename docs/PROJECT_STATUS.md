@@ -39,7 +39,8 @@ column. It never means more than those tests cover.
 | CLI | PASS (console mode) | 100% | 4 unit tests + manual runs of every command except elevated `service` commands |
 | Installer | PENDING_TEST | scripts 100%, MSI definition written | scripts: syntax checked, refuse cleanly without elevation, `build.ps1` run. **`install.ps1`/`uninstall.ps1` never run elevated; MSI never built** |
 | Capture / Codec / Input / Audio / Transfer | NOT_STARTED | 0% | empty placeholder crates (V0.2 / V1.0) |
-| GitHub / CI | see section 8 | | |
+| GitHub | PASS | 100% | private repository created, both branches pushed, history scanned for secrets |
+| CI (GitHub Actions) | BLOCKED | workflows written | no run has started (account budget); see ISSUE-011 |
 
 Automated tests: **277 passed, 0 failed**, plus 5 tests that need the real
 Tailscale of the machine (`#[ignore]` by default) - all 5 passed when run.
@@ -123,6 +124,7 @@ See `git log` for the per-module commits.
 | ISSUE-008 | Licenses | full license texts of the 239 dependencies are not shipped | overview generated | required before distributing binaries to others | generate with `cargo-about` before a public release |
 | ISSUE-009 | Security | no independent review; `spake2` crate is unaudited | documented in `security.md` | acceptable for personal use, stated openly | review before any wider distribution |
 | ISSUE-010 | Packaging | executables are unsigned, have no icon and no version resource; `assets/icons` is empty | - | cosmetic for V0.1 | add icon and version resource (V1.0 "complete installer") |
+| ISSUE-011 | CI | GitHub Actions cannot start jobs: the account has no Actions budget this month (billing message on both runs) | workflows pushed; both runs ended with 0 steps | not a code problem; the three workflow files are **unverified** until a run actually starts | when the budget is back: push without `[skip ci]` or `gh workflow run ci.yml --ref develop`, fix what the first real run shows |
 
 No test is failing.
 
@@ -138,6 +140,7 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 | Real Tailscale interface | `cargo test -p tsremote-tests --test network -- --ignored` | 2 passed: QUIC handshake on the Tailscale address; no answer on 127.0.0.1 |
 | Release build | `cargo build --workspace --release --target x86_64-pc-windows-msvc` | 4 executables (2.5 - 8.7 MB) |
 | Release, console mode, real Tailscale | `tsremote diagnostics`, `devices`, `connect` | listener on the Tailscale address, agent connected, 8 devices listed; connect to an unpaired peer refused with instructions; connect to a peer without TS Remote times out after 10 s |
+| Local package | `installer\scriptsuild.ps1 -Zip` | all checks passed, then `dist\TSRemote-0.1.0-x64.zip`; extracted copy verified (`sha256sum -c`, console-mode start). See `local-package.txt` |
 | Two instances, loopback | see `loopback-two-instances-release.txt` | pairing, wrong code, messages both ways, RTT, ping, one-way permission, restart + reconnect, revoke, single instance |
 
 | Question | Answer |
@@ -175,9 +178,12 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
    record it as PENDING with the reason.
 5. Fix whatever steps 1-4 reveal; re-run the automated tests.
 6. **User approval needed:** install WiX, build and test the MSI (ISSUE-004).
-7. When all of the above pass: merge `develop` into `main`, tag `v0.1.0`,
-   publish the draft release with notes and checksums.
-8. Only then: start V0.2 with the design of the video datagram sub-header.
+7. When GitHub Actions has budget again: let `ci.yml` and
+   `windows-build.yml` run once and fix what they show (ISSUE-011).
+8. When all of the above pass: merge `develop` into `main`, tag `v0.1.0`,
+   publish the release with notes and checksums (built locally if Actions
+   is still unavailable).
+9. Only then: start V0.2 with the design of the video datagram sub-header.
 
 ## 7. Report format
 
@@ -189,10 +195,15 @@ Each work session ends with: 1. what was completed, 2. new files,
 
 | Item | Value |
 |---|---|
-| Local repository | initialised 2026-11-27, branches `main` and `develop` |
-| Remote | PENDING - filled in after the first push |
-| Latest commit | see `git log -1` (this file is part of that commit) |
+| Remote | <https://github.com/afox12/TSRemote> (private), created 2026-11-28 |
+| Branches | `main` (default; skeleton, core, protocol, Tailscale) and `develop` (all V0.1 work), both pushed |
+| Latest commit | head of `develop`; see `git log -1` |
+| Sync | `develop` and `main` are in sync with `origin` after each work session |
 | Tags | none (V0.1 not accepted) |
-| Unpushed commits | PENDING |
-| Last CI run | PENDING - no run yet |
-| Release | none |
+| Release | none. Local package: `dist\TSRemote-0.1.0-x64.zip` (built by `installer\scriptsuild.ps1 -Zip`, not committed) |
+| Last CI run | **BLOCKED** - runs 46045090087 (CI) and 46045090067 (Windows build) on `develop` did not start: "recent account payments have failed or your spending limit needs to be increased". No job step ran, so they say nothing about the code |
+
+Until GitHub Actions is usable again, the checks of `ci.yml` are run locally
+by `installer\scriptsuild.ps1` (format, clippy, tests, release build).
+Commits pushed in the meantime carry `[skip ci]` to avoid runs that cannot
+start.

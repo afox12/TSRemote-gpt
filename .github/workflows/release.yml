@@ -43,10 +43,12 @@ jobs:
       - name: Write checksums
         shell: pwsh
         run: |
-          Get-ChildItem dist -Filter *.zip | ForEach-Object {
+          $lines = Get-ChildItem dist -Filter *.zip | ForEach-Object {
             $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
-            "$hash  $($_.Name)" | Out-File -Append -Encoding ascii dist/SHA256SUMS.txt
+            "$hash  $($_.Name)"
           }
+          # LF line endings, so that `sha256sum -c` accepts the file.
+          [IO.File]::WriteAllText("$PWD/dist/SHA256SUMS.txt", (($lines -join "`n") + "`n"))
           Get-Content dist/SHA256SUMS.txt
 
       - name: Create draft release

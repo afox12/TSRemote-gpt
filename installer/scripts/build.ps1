@@ -67,7 +67,8 @@ try {
             $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dist $name)).Hash.ToLower()
             "$hash  $name"
         }
-        Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Value $sums -Encoding ascii
+        # LF line endings, so that `sha256sum -c` accepts the file as well.
+        [IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), (($sums -join "`n") + "`n"))
 
         Write-Host ''
         Write-Host "Built TS Remote $version" -ForegroundColor Green

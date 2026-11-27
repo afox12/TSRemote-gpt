@@ -1,0 +1,25 @@
+# Local release package (2026-11-27T18:34:47Z)
+# > installer\scripts\build.ps1 -Zip
+> cargo fmt --all --check
+> cargo clippy --workspace --all-targets --locked -- -D warnings
+> cargo test --workspace --locked
+> cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
+tests: 277 passed, 0 failed, 5 ignored (need a running Tailscale; run separately, see real-tailscale-one-machine.txt)
+
+# dist\TSRemote-0.1.0-x64\SHA256SUMS.txt (release binaries, unsigned)
+09161108ccce5f3a9b2ab9b7983a26c07cd7c80d408d598689f55596c2750bd4  tsremote.exe
+dd5b5b27d6f13498b3b972c912bffdab2ffc85d2e757f924cdcfeb2a9778fc88  tsremote-service.exe
+2bdde17943aa77197be86a9e4982bd0dbe052ec044dd7acea19d28bef84eb358  tsremote-agent.exe
+c5c47f11b21174185d316b8157d6546635bc404c75f025455fe0b723f3d598af  tsremote-gui.exe
+
+# sizes in bytes
+tsremote.exe           2811904
+tsremote-service.exe   8694784
+tsremote-agent.exe     2497024
+tsremote-gui.exe       8602624
+
+# verification: archive extracted to an empty directory
+sha256sum -c SHA256SUMS.txt -> 4 x OK
+tsremote-service.exe console (from the extracted package, real Tailscale): listener on the Tailscale address, agent connected, 'tsremote diagnostics' -> no problems found
+
+# The archive itself is not committed (dist/ is ignored). Its hash changes with every build because of zip timestamps; the binary hashes above are the reference.
