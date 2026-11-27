@@ -42,6 +42,9 @@ tsremote-ipc = { path = "crates/tsremote-ipc" }
 tsremote-service = { path = "apps/tsremote-service" }
 tsremote-agent = { path = "apps/tsremote-agent" }
 tsremote-gui = { path = "apps/tsremote-gui" }
+tsremote-capture = { path = "crates/tsremote-capture" }
+tsremote-codec = { path = "crates/tsremote-codec" }
+tsremote-input = { path = "crates/tsremote-input" }
 
 # ---- async runtime / transport --------------------------------------------
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal"] }
@@ -80,6 +83,11 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "defa
 windows-service = "0.8"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

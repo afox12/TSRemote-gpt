@@ -2885,6 +2885,11 @@ version = "0.1.0"
 [[package]]
 name = "tsremote-capture"
 version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
+ "windows",
+]
 
 [[package]]
 name = "tsremote-codec"
