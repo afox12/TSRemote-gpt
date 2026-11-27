@@ -1,0 +1,621 @@
+//! The window of TS Remote.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+use tsremote_core::timeutil::format_unix_local;
+use tsremote_ipc::control::{AgentView, DeviceView, ListenerView, SessionView, StatusInfo};
+use tsremote_session::SessionState;
+
+use crate::backend::{Backend, Command};
+
+const GREEN: Color32 = Color32::from_rgb(64, 160, 88);
+const AMBER: Color32 = Color32::from_rgb(200, 140, 30);
+const RED: Color32 = Color32::from_rgb(210, 72, 72);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Devices,
+    Sessions,
+    Paired,
+    Log,
+}
+
+pub struct App {
+    backend: Backend,
+    tab: Tab,
+    /// Device (Tailscale node id) whose pairing form is open.
+    pair_target: Option<String>,
+    pair_code: String,
+    manual_target: String,
+    manual_code: String,
+    selected_session: Option<u64>,
+    message: String,
+    /// Device waiting for a second click on "Revoke".
+    confirm_revoke: Option<String>,
+}
+
+fn millis(micros: Option<u64>) -> String {
+    match micros {
+        Some(m) if m < 10_000 => format!("{:.2} ms", m as f64 / 1000.0),
+        Some(m) => format!("{:.1} ms", m as f64 / 1000.0),
+        None => "-".to_owned(),
+    }
+}
+
+fn dot(ui: &mut egui::Ui, color: Color32, text: impl Into<String>) {
+    ui.label(RichText::new("●").color(color));
+    ui.label(text.into());
+}
+
+fn state_label(state: &SessionState) -> (Color32, String) {
+    match state {
+        SessionState::Active => (GREEN, "active".to_owned()),
+        SessionState::Connecting => (AMBER, "connecting".to_owned()),
+        SessionState::Reconnecting { attempt, .. } => {
+            (AMBER, format!("reconnecting (attempt {attempt})"))
+        }
+        SessionState::AwaitingPeer { remaining_ms } => (
+            AMBER,
+            format!("peer disconnected ({} s left)", remaining_ms / 1000),
+        ),
+        SessionState::Closed { reason } => (RED, format!("closed: {reason}")),
+    }
+}
+
+/// Identifier the service accepts for a tailnet device.
+fn device_target(view: &DeviceView) -> String {
+    if view.device.stable_id.is_empty() {
+        view.device.name.clone()
+    } else {
+        view.device.stable_id.clone()
+    }
+}
+
+impl App {
+    pub fn new(backend: Backend) -> Self {
+        Self {
+            backend,
+            tab: Tab::Devices,
+            pair_target: None,
+            pair_code: String::new(),
+            manual_target: String::new(),
+            manual_code: String::new(),
+            selected_session: None,
+            message: String::new(),
+            confirm_revoke: None,
+        }
+    }
+
+    fn header(&self, ui: &mut egui::Ui, status: &StatusInfo) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("TS Remote");
+            ui.label(format!("v{}", status.app_version));
+            ui.separator();
+            ui.label(format!(
+                "{}  [{}]",
+                status.device_name,
+                status.device_id.short()
+            ))
+            .on_hover_text(format!(
+                "Device id (compare when pairing):\n{}",
+                status.fingerprint
+            ));
+            if status.mode != "service" {
+                ui.label(RichText::new(format!("{} mode", status.mode)).color(AMBER));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let ts = &status.tailscale;
+            if !ts.available {
+                dot(
+                    ui,
+                    RED,
+                    format!(
+                        "Tailscale unavailable: {}",
+                        ts.error.clone().unwrap_or_default()
+                    ),
+                );
+            } else if ts.backend == "running" {
+                dot(
+                    ui,
+                    GREEN,
+                    format!(
+                        "Tailscale: {} ({}), {} of {} devices online",
+                        ts.self_name.clone().unwrap_or_default(),
+                        ts.self_address.clone().unwrap_or_default(),
+                        ts.peers_online,
+                        ts.peers_total
+                    ),
+                );
+            } else {
+                dot(
+                    ui,
+                    AMBER,
+                    format!("Tailscale is {}. {}", ts.backend, ts.hint),
+                );
+            }
+            ui.separator();
+            match &status.listener {
+                ListenerView::Listening { addr } => dot(ui, GREEN, format!("Listening on {addr}")),
+                ListenerView::Starting => dot(ui, AMBER, "Listener starting"),
+                ListenerView::Waiting { reason } => {
+                    dot(ui, RED, format!("Not listening: {reason}"))
+                }
+            }
+            ui.separator();
+            match &status.agent {
+                AgentView::Connected { user, desktop, .. } => dot(
+                    ui,
+                    GREEN,
+                    format!(
+                        "Desktop agent: {user}, {}x{}",
+                        desktop.primary_width, desktop.primary_height
+                    ),
+                ),
+                AgentView::Starting { .. } => dot(ui, AMBER, "Desktop agent starting"),
+                AgentView::NoInteractiveSession => {
+                    dot(ui, AMBER, "Desktop agent: nobody is logged on")
+                }
+                AgentView::Disabled => dot(ui, AMBER, "Desktop agent disabled"),
+                AgentView::Failed { reason } => dot(ui, RED, format!("Desktop agent: {reason}")),
+            }
+        });
+    }
+
+    fn pairing_box(&mut self, ui: &mut egui::Ui) {
+        let pairing = self.backend.read(|m| m.pairing.clone());
+        let active = self
+            .backend
+            .read(|m| m.status.as_ref().and_then(|s| s.pairing));
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Let another device pair with this one:");
+                match (pairing, active) {
+                    (Some((started, expires)), _) => {
+                        ui.label(RichText::new(&started.code).monospace().size(22.0).strong());
+                        let left = expires.saturating_duration_since(Instant::now()).as_secs();
+                        ui.label(format!("valid {}:{:02}", left / 60, left % 60));
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(started.code.replace(' ', ""));
+                        }
+                        if ui.button("Stop").clicked() {
+                            self.backend.send(Command::CancelPairing);
+                        }
+                    }
+                    (None, Some(view)) => {
+                        ui.label(format!(
+                            "pairing is active ({} attempt(s) left); the code is shown where it was requested",
+                            view.attempts_left
+                        ));
+                        if ui.button("Stop").clicked() {
+                            self.backend.send(Command::CancelPairing);
+                        }
+                        if ui.button("New code").clicked() {
+                            self.backend.send(Command::StartPairing);
+                        }
+                    }
+                    (None, None) => {
+                        if ui.button("Allow pairing").clicked() {
+                            self.backend.send(Command::StartPairing);
+                        }
+                        ui.weak("Shows a one-time code to type on the other device.");
+                    }
+                }
+            });
+        });
+    }
+
+    fn devices_tab(&mut self, ui: &mut egui::Ui) {
+        self.pairing_box(ui);
+        ui.add_space(6.0);
+        let (devices, error) = self
+            .backend
+            .read(|m| (m.devices.clone(), m.devices_error.clone()));
+        if let Some(error) = error {
+            ui.colored_label(RED, format!("The device list is unavailable: {error}"));
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .max_height(ui.available_height() - 70.0)
+            .show(ui, |ui| {
+                egui::Grid::new("devices")
+                    .striped(true)
+                    .num_columns(7)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for title in [
+                            "Device",
+                            "Address",
+                            "OS",
+                            "Status",
+                            "Tailscale path",
+                            "Paired",
+                            "",
+                        ] {
+                            ui.strong(title);
+                        }
+                        ui.end_row();
+                        for view in &devices {
+                            let d = &view.device;
+                            ui.label(&d.name).on_hover_text(&d.dns_name);
+                            ui.monospace(
+                                d.preferred_address()
+                                    .map(|a| a.to_string())
+                                    .unwrap_or_else(|| "-".into()),
+                            );
+                            ui.label(&d.os);
+                            if d.is_self {
+                                ui.label("this device");
+                            } else if d.key_expired {
+                                ui.colored_label(RED, "key expired");
+                            } else if d.online {
+                                ui.colored_label(GREEN, "online");
+                            } else {
+                                ui.weak(match d.last_seen_unix {
+                                    Some(seen) => {
+                                        format!("offline since {}", format_unix_local(seen))
+                                    }
+                                    None => "offline".to_owned(),
+                                });
+                            }
+                            ui.label(if d.is_self {
+                                "-".to_owned()
+                            } else {
+                                d.path.to_string()
+                            });
+                            ui.label(match (d.is_self, view.paired, view.incoming_allowed) {
+                                (true, ..) => "-",
+                                (_, false, _) => "no",
+                                (_, true, true) => "yes, may connect here",
+                                (_, true, false) => "yes",
+                            });
+                            ui.horizontal(|ui| {
+                                if d.is_self {
+                                    return;
+                                }
+                                let target = device_target(view);
+                                if let Some(local_id) = view.session_local_id {
+                                    ui.label(view.session_state.clone().unwrap_or_default());
+                                    if ui.button("Disconnect").clicked() {
+                                        self.backend.send(Command::Disconnect { local_id });
+                                    }
+                                } else if view.paired {
+                                    if ui
+                                        .add_enabled(d.online, egui::Button::new("Connect"))
+                                        .clicked()
+                                    {
+                                        self.backend.send(Command::Connect {
+                                            target: target.clone(),
+                                            pairing_code: None,
+                                        });
+                                    }
+                                    if ui
+                                        .add_enabled(d.online, egui::Button::new("Ping"))
+                                        .clicked()
+                                    {
+                                        self.backend.send(Command::Ping {
+                                            target: target.clone(),
+                                        });
+                                    }
+                                }
+                                if self.pair_target.as_deref() == Some(target.as_str()) {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.pair_code)
+                                            .hint_text("code")
+                                            .desired_width(90.0),
+                                    );
+                                    if ui.button("Pair and connect").clicked()
+                                        && !self.pair_code.trim().is_empty()
+                                    {
+                                        self.backend.send(Command::Connect {
+                                            target: target.clone(),
+                                            pairing_code: Some(self.pair_code.trim().to_owned()),
+                                        });
+                                        self.pair_target = None;
+                                        self.pair_code.clear();
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        self.pair_target = None;
+                                    }
+                                } else if view.session_local_id.is_none()
+                                    && ui
+                                        .add_enabled(
+                                            d.online,
+                                            egui::Button::new(if view.paired {
+                                                "Pair again"
+                                            } else {
+                                                "Pair..."
+                                            }),
+                                        )
+                                        .clicked()
+                                {
+                                    self.pair_target = Some(target);
+                                    self.pair_code.clear();
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Connect to:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.manual_target)
+                    .hint_text("name or address")
+                    .desired_width(190.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.manual_code)
+                    .hint_text("pairing code (optional)")
+                    .desired_width(150.0),
+            );
+            let target = self.manual_target.trim().to_owned();
+            if ui
+                .add_enabled(!target.is_empty(), egui::Button::new("Connect"))
+                .clicked()
+            {
+                let code = self.manual_code.trim();
+                self.backend.send(Command::Connect {
+                    target,
+                    pairing_code: (!code.is_empty()).then(|| code.to_owned()),
+                });
+                self.manual_code.clear();
+            }
+        });
+    }
+
+    fn sessions_tab(&mut self, ui: &mut egui::Ui) {
+        let sessions: Vec<SessionView> = self.backend.read(|m| m.sessions.clone());
+        if sessions.is_empty() {
+            ui.weak("No sessions. Connect to a paired device from the Devices tab.");
+            return;
+        }
+        if self
+            .selected_session
+            .is_none_or(|id| !sessions.iter().any(|s| s.session.local_id == id))
+        {
+            self.selected_session = sessions.first().map(|s| s.session.local_id);
+        }
+        egui::Grid::new("sessions")
+            .striped(true)
+            .num_columns(9)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                for title in [
+                    "",
+                    "Peer",
+                    "Direction",
+                    "State",
+                    "RTT",
+                    "RTT avg",
+                    "Tailscale path",
+                    "Reconnects",
+                    "",
+                ] {
+                    ui.strong(title);
+                }
+                ui.end_row();
+                for view in &sessions {
+                    let s = &view.session;
+                    ui.radio_value(
+                        &mut self.selected_session,
+                        Some(s.local_id),
+                        s.local_id.to_string(),
+                    );
+                    ui.label(if s.peer_name.is_empty() {
+                        s.peer_device_id.short()
+                    } else {
+                        s.peer_name.clone()
+                    })
+                    .on_hover_text(format!(
+                        "Device id: {}\nRemote: {}",
+                        s.peer_device_id.fingerprint(),
+                        s.remote_addr.map(|a| a.to_string()).unwrap_or_default()
+                    ));
+                    ui.label(format!("{:?}", s.direction).to_lowercase());
+                    let (color, text) = state_label(&s.state);
+                    ui.colored_label(
+                        color,
+                        format!(
+                            "{text}{}",
+                            if s.resumed && s.state.is_active() {
+                                " (resumed)"
+                            } else {
+                                ""
+                            }
+                        ),
+                    );
+                    ui.monospace(millis(s.rtt.last_micros));
+                    ui.monospace(millis(s.rtt.avg_micros));
+                    ui.label(view.path.to_string());
+                    ui.label(s.reconnects.to_string());
+                    if ui.button("Disconnect").clicked() {
+                        self.backend.send(Command::Disconnect {
+                            local_id: s.local_id,
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.separator();
+        if let Some(local_id) = self.selected_session {
+            ui.horizontal(|ui| {
+                ui.label(format!("Message on session {local_id}:"));
+                let edit =
+                    ui.add(egui::TextEdit::singleline(&mut self.message).desired_width(360.0));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("Send").clicked() || enter) && !self.message.is_empty() {
+                    self.backend.send(Command::SendText {
+                        local_id,
+                        text: std::mem::take(&mut self.message),
+                    });
+                }
+            });
+            ui.weak("Received messages appear in the Log tab.");
+        }
+    }
+
+    fn paired_tab(&mut self, ui: &mut egui::Ui) {
+        let trusted = self.backend.read(|m| m.trusted.clone());
+        if trusted.is_empty() {
+            ui.weak("No paired devices yet.");
+            return;
+        }
+        egui::Grid::new("paired")
+            .striped(true)
+            .num_columns(6)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                for title in [
+                    "Device",
+                    "Device id",
+                    "Tailscale node",
+                    "Paired",
+                    "Last seen",
+                    "May connect to this device",
+                ] {
+                    ui.strong(title);
+                }
+                ui.end_row();
+                for device in &trusted {
+                    let id = device.device_id.to_hex();
+                    ui.label(&device.name);
+                    ui.monospace(device.device_id.short())
+                        .on_hover_text(&device.fingerprint);
+                    ui.label(device.tailscale_name.clone().unwrap_or_else(|| "-".into()));
+                    ui.label(format_unix_local(device.paired_at_unix));
+                    ui.label(format_unix_local(device.last_seen_unix));
+                    ui.horizontal(|ui| {
+                        let mut allowed = device.incoming_allowed;
+                        if ui.checkbox(&mut allowed, "").changed() {
+                            self.backend.send(Command::SetIncomingAllowed {
+                                device: id.clone(),
+                                allowed,
+                            });
+                        }
+                        if self.confirm_revoke.as_deref() == Some(id.as_str()) {
+                            if ui
+                                .button(RichText::new("Really revoke").color(RED))
+                                .clicked()
+                            {
+                                self.backend.send(Command::Revoke { device: id.clone() });
+                                self.confirm_revoke = None;
+                            }
+                            if ui.button("Keep").clicked() {
+                                self.confirm_revoke = None;
+                            }
+                        } else if ui.button("Revoke").clicked() {
+                            self.confirm_revoke = Some(id);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+    }
+
+    fn log_tab(&self, ui: &mut egui::Ui) {
+        let lines: Vec<String> = self.backend.read(|m| m.log.iter().cloned().collect());
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in &lines {
+                    ui.monospace(line);
+                }
+            });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Countdowns and "x s left" texts need a steady refresh.
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        let (connected, error, status) = self
+            .backend
+            .read(|m| (m.connected, m.connection_error.clone(), m.status.clone()));
+
+        egui::Panel::top("header").show(ui, |ui| {
+            ui.add_space(4.0);
+            match &status {
+                Some(status) => self.header(ui, status),
+                None => {
+                    ui.heading("TS Remote");
+                }
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("footer").show(ui, |ui| {
+            let (busy, notice) = self.backend.read(|m| (m.busy.clone(), m.notice.clone()));
+            ui.horizontal_wrapped(|ui| {
+                if let Some(label) = busy.first() {
+                    ui.spinner();
+                    ui.label(label);
+                } else if let Some(notice) = notice {
+                    ui.colored_label(if notice.ok { GREEN } else { RED }, &notice.text);
+                    if ui.small_button("x").clicked() {
+                        self.backend.clear_notice();
+                    }
+                } else {
+                    ui.weak("Ready.");
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if !connected || status.is_none() {
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| {
+                    ui.heading("The TS Remote service is not running");
+                    ui.add_space(8.0);
+                    ui.label(error.unwrap_or_else(|| "Connecting...".to_owned()));
+                    ui.add_space(12.0);
+                    ui.label("Start the installed service from an elevated prompt:");
+                    ui.monospace("tsremote service start");
+                    ui.label("or run it for the current user only:");
+                    ui.monospace("tsremote-service console");
+                    ui.add_space(12.0);
+                    if ui.button("Try again").clicked() {
+                        self.backend.send(Command::Refresh);
+                    }
+                });
+                return;
+            }
+            ui.horizontal(|ui| {
+                let counts = self
+                    .backend
+                    .read(|m| (m.devices.len(), m.sessions.len(), m.trusted.len()));
+                ui.selectable_value(
+                    &mut self.tab,
+                    Tab::Devices,
+                    format!("Devices ({})", counts.0),
+                );
+                ui.selectable_value(
+                    &mut self.tab,
+                    Tab::Sessions,
+                    format!("Sessions ({})", counts.1),
+                );
+                ui.selectable_value(
+                    &mut self.tab,
+                    Tab::Paired,
+                    format!("Paired devices ({})", counts.2),
+                );
+                ui.selectable_value(&mut self.tab, Tab::Log, "Log");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.backend.send(Command::Refresh);
+                    }
+                });
+            });
+            ui.separator();
+            match self.tab {
+                Tab::Devices => self.devices_tab(ui),
+                Tab::Sessions => self.sessions_tab(ui),
+                Tab::Paired => self.paired_tab(ui),
+                Tab::Log => self.log_tab(ui),
+            }
+        });
+    }
+}

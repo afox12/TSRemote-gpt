@@ -14,13 +14,13 @@ path = "src/main.rs"
 
 [dependencies]
 tsremote-core = { workspace = true }
-tsremote-tailscale = { workspace = true }
-tsremote-platform = { workspace = true }
 tsremote-ipc = { workspace = true }
+tsremote-session = { workspace = true }
 tokio = { workspace = true }
-anyhow = { workspace = true }
-tracing = { workspace = true }
 eframe = { workspace = true }
+
+[dev-dependencies]
+tsremote-service = { workspace = true }
 
 [lints]
 workspace = true
