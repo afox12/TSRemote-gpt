@@ -12,8 +12,8 @@ publish.workspace = true
 windows = { workspace = true }
 windows-service = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 tokio = { workspace = true }
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

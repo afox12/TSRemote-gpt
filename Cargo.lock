@@ -2865,9 +2865,9 @@ version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "windows",
  "windows-service",
+ "zeroize",
 ]
 
 [[package]]
@@ -2891,10 +2891,12 @@ dependencies = [
  "serde",
  "serde_json",
  "spake2",
+ "subtle",
  "thiserror 2.0.21",
  "tracing",
  "tsremote-core",
  "tsremote-platform",
+ "tsremote-protocol",
  "zeroize",
 ]
 
