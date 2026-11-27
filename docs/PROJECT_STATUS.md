@@ -12,11 +12,11 @@ column. It never means more than those tests cover.
 | Item | Value |
 |---|---|
 | Project | TS Remote |
-| Version | 0.1.0 (not released) |
+| Version | 0.2.0 (not released; 0.1.0 was the foundation without remote screen) |
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | **remote screen with keyboard, mouse, sound, clipboard text and file transfer works on one machine** (two instances over loopback). Next: multiple monitors, remote pointer |
+| Current work | **all planned features exist and work on one machine** (two instances over loopback): remote screen, keyboard and mouse, sound, clipboard text, sending files, choice of display, pointer shape. **Nothing has run between two computers.** Next: verification on real devices, then the items of section 6 |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
@@ -28,11 +28,11 @@ column. It never means more than those tests cover.
 |---|---|---:|---|
 | Workspace | PASS | 100% | `cargo clippy/fmt` clean; release build of the single `tsremote.exe` (17 MB) |
 | Core | PASS | 100% | 24 unit tests |
-| Protocol | PASS | 100% (control, screen, input, sound, clipboard, files) | 52 unit tests + 4 golden-vector tests |
+| Protocol | PASS | 100% (control, screen, input, sound, clipboard, files, screen description) | 52 unit tests + 4 golden-vector tests |
 | Tailscale | PASS (one machine) | 100% | 38 unit tests + 3 tests against the real Tailscale of the dev machine. Path detection for a real direct/DERP/relay peer under traffic: PENDING_TEST |
 | Network (QUIC) | PASS (loopback, own Tailscale address) | 100% | 3 unit + 15 integration tests; 1 test on the real Tailscale interface. Between two devices: PENDING_TEST |
 | Security | PASS | 100% | 45 unit tests (TLS, pairing, auth, DPAPI, trust store) |
-| Session | PASS (loopback) | 100% | 10 unit + 29 integration tests incl. simulated outages, pictures, input, sound, clipboard text and files between paired devices, and their permissions. Real network loss between two devices: PENDING_TEST |
+| Session | PASS (loopback) | 100% | 10 unit + 30 integration tests incl. simulated outages, pictures, input, sound, clipboard text, files and the screen description between paired devices, and their permissions. Real network loss between two devices: PENDING_TEST |
 | Platform | PASS (non-elevated paths) | 100% | 40 unit tests + 1 clipboard test on a real, separate clipboard. The file picker dialog cannot be tested automatically. Service install/start/stop and CreateProcessAsUser: PENDING_TEST |
 | IPC | PASS | 100% | 13 unit tests + daemon integration tests |
 | Single program | PASS (console mode) | 100% | 5 tests start the real `tsremote.exe` as service, agent and command line tool in separate processes; window start verified by hand |
@@ -43,7 +43,9 @@ column. It never means more than those tests cover.
 | Installer | PENDING_TEST | `service install` (copy, register, optional firewall rule), scripts, MSI definition | refuses cleanly without elevation (automated). **Never run elevated; firewall rule never applied; MSI never built** |
 | Capture | PASS (this machine) | one display, DXGI Desktop Duplication | 2 tests against the real desktop (3840x2160). Secure desktop (UAC, lock screen), mode changes, several displays: PENDING_TEST |
 | Codec | PASS (this machine) | H.264 and AAC, Microsoft software encoders and decoders | H.264: 4 unit + 3 round-trip tests (synthetic 42.6 dB; real desktop 4K to 1080p 48.9 dB). AAC: 4 tests (two tones through encoder and decoder keep level and channel; a decoder that joins late and loses every tenth frame keeps the tone). Hardware encoders: NOT_STARTED |
-| Input | PASS (this machine) | SendInput: mouse, wheel, keys, text | 5 tests incl. a harmless real injection. Elevated windows and the secure desktop cannot be reached (Windows rule) |
+| Input | PASS (this machine) | SendInput: mouse, wheel, keys, text; pointer positions on any display; shape of the pointer | 7 tests incl. a harmless real injection and the mapping of positions to displays left of, above and beside the main one (arithmetic only). Elevated windows and the secure desktop cannot be reached (Windows rule) |
+| Several displays | PENDING_TEST | list, choice in the window, pointer mapping | the list of displays reaches the viewer and a display that does not exist ends sharing cleanly (real-process test). **This machine has one display: showing and controlling a second display has never run** |
+| Pointer shape | PENDING_TEST | arrow, text, hand, resize, wait, ... of the remote pointer shown by the local one | reading the shape on the real desktop and its way to the viewer are tested; **that the pointer in the window really changes was not looked at** |
 | Remote screen, end to end | PASS (loopback, one machine) | view + control | real-process test: one `tsremote.exe` views the real desktop of another and presses a key there; input is refused once viewing stops. **Two machines: PENDING_TEST. Latency and behaviour on a real network: not measured** |
 | Clipboard (text) | PENDING_TEST | both directions while a screen is controlled | reading, writing and change detection: PASS on a real Windows clipboard of a separate window station (the owner's clipboard is never used by tests that cannot restore it). Routing and permission between devices: PASS (session test). **The whole path agent - service - viewer on the interactive clipboard: test written, skipped on this machine** because the owner's clipboard held a picture; it runs when the clipboard holds text or nothing |
 | File transfer | PASS (loopback, one machine) | controller to controlled device | session test (7 cases: several chunks, empty file, unsafe names, wrong size, refusal, reverse direction, missing permission); agent test (saved complete or not at all, no overwrite); real-process test: `tsremote send-file` sends 3 MB, a name in another script and an empty file, the agent of the other instance saves them unchanged. **In the window: button, dialog, drag and drop and progress are implemented but were never tried by a person. Two machines, large files and a slow network: PENDING_TEST** |
@@ -52,7 +54,7 @@ column. It never means more than those tests cover.
 | GitHub | PASS | 100% | private repository created, both branches pushed, history scanned for secrets |
 | CI (GitHub Actions) | BLOCKED | workflows written | no run has started (account budget); see ISSUE-011 |
 
-Automated tests: **338 passed, 0 failed**, plus 5 tests that need the real
+Automated tests: **342 passed, 0 failed**, plus 5 tests that need the real
 Tailscale of the machine (`#[ignore]` by default) - all 5 passed when last run
 (before the merge into one program; the code they cover did not change).
 
@@ -102,6 +104,11 @@ Tailscale of the machine (`#[ignore]` by default) - all 5 passed when last run
   most a quarter of a second queued. Silence is not sent. The "Sound"
   box in the window switches it; it starts off when both ends are the
   same computer.
+* Displays and pointer: the controlled device describes its screen
+  (`ScreenInfo`: displays, the one shared, shape of the mouse pointer).
+  The window offers the displays for selection when there are several,
+  maps pointer positions to the display being shown, and gives the local
+  pointer the shape the remote one has.
 * File transfer: the controlling device sends files to the controlled
   one (`FileOffer` / `FileChunk` / `FileEnd` / `FileResult`, each file on
   a QUIC stream of its own, permission `file-transfer`). The desktop
@@ -160,6 +167,7 @@ See `git log` for the per-module commits.
 | Sound travels in datagrams, pictures on a stream | a lost sound frame is a 21 ms gap nobody waits for; a lost piece of a picture would corrupt everything up to the next key frame |
 | AAC (Media Foundation) instead of Opus | no C library to build and ship; the codec is part of Windows like the H.264 one. Cost: about 50 ms more delay than Opus, and frames of 1024 samples |
 | One fixed sound format (48 kHz, stereo, 16 bit); Windows converts at both ends | nothing to negotiate, and a decoder can start with any frame |
+| The remote pointer is not drawn into the picture; its shape is sent as one of 14 standard kinds and shown by the local pointer | the local pointer has no delay and stays sharp at any scale. Cost: a program's own pointer shapes (a brush in a paint program) appear as an arrow |
 | Files go one way only: from the controlling to the controlled device | the controlled device is the one that granted access; letting it write files on its controller would turn the permission around. Fetching files from the remote device needs a file browser and is planned separately |
 | Received files are written by the agent, not by the service | an installed service runs as LocalSystem; the file must belong to the user at the desktop and land in that user's download folder |
 | No resume of interrupted transfers | a transfer that is cut short is discarded and has to be sent again. QUIC already repairs loss; resume matters for very large files on unstable links and is left for later |
@@ -189,9 +197,9 @@ See `git log` for the per-module commits.
 | ISSUE-011 | CI | GitHub Actions cannot start jobs: the account has no Actions budget this month (billing message on both runs) | workflows pushed; both runs ended with 0 steps | not a code problem; the three workflow files are **unverified** until a run actually starts | when the budget is back: push without `[skip ci]` or `gh workflow run ci.yml --ref develop`, fix what the first real run shows |
 | ISSUE-012 | Installer | `tsremote service install` (copy to Program Files, firewall rule via `netsh`) and the window's install / uninstall buttons were never executed | code paths up to the elevation check are tested | needs administrator approval | part of ISSUE-002 |
 | ISSUE-013 | CLI | `tsremote.exe` is a GUI-subsystem program: an interactive PowerShell / cmd prompt returns before its output is complete | documented in README; output works when captured or with `Start-Process -Wait` | inherent to one file for window and command line | none planned; revisit only if it proves annoying |
-| ISSUE-014 | Product | the choice between several displays does not exist yet; the clipboard carries text only; files can be sent to the remote device but not fetched from it; the microphone is not transmitted | - | the work ahead | section 6 |
-| ISSUE-015 | Remote screen | the remote mouse pointer is not part of the picture (Desktop Duplication delivers it separately) | - | usable because the local pointer sits at the same place; its shape (text cursor, resize arrows) is not shown | draw the pointer into the picture or send its shape |
-| ISSUE-016 | Remote screen | pointer positions always refer to the primary display; only display 0 is shared | - | wrong on a second display | part of the multi-monitor work |
+| ISSUE-014 | Product | not built: fetching files from the remote device, pictures and files on the clipboard, the microphone, hardware video encoders, bit-rate adaptation, a permissions page per device, connection history, icon | - | the work ahead | section 6 |
+| ISSUE-015 | Remote screen | pointer shapes that are not standard Windows pointers (drawn by a program) are shown as an arrow; a pointer the remote program hides stays visible | standard shapes are sent and shown since 0.2.0 | acceptable | send the pointer bitmap if it proves to matter |
+| ISSUE-016 | Remote screen | a second display has never been shown or controlled: the development machine has one | list of displays, selection and the position arithmetic are tested | **unverified with real displays** (also: displays with different scaling) | test on a machine with two displays |
 | ISSUE-017 | Remote screen | UAC prompts, the lock screen and elevated windows cannot be seen or controlled by an agent in the user session | Windows rule (secure desktop, UIPI) | needs an agent that runs as SYSTEM on the secure desktop | after the installed service is verified (ISSUE-002) |
 | ISSUE-018 | Remote screen | no bit-rate adaptation; fixed presets; latency never measured | - | fine on loopback, unknown on a real network | measure between two machines (ISSUE-001), then adapt to RTT and stream back-pressure |
 | ISSUE-023 | Sound | the remote sound keeps playing on the controlled device as well (loopback capture cannot mute the speakers) | - | differs from products that silence the remote side | needs a virtual audio device (a driver) or muting the endpoint while connected; decide after feedback |
@@ -210,7 +218,7 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 
 | What | Command | Result |
 |---|---|---|
-| Unit and integration tests | `cargo test --workspace` | 338 passed, 0 failed, 5 ignored (with remote screen, input, sound, clipboard and file transfer). Two tests skip their clipboard part on this machine, see ISSUE-020 |
+| Unit and integration tests | `cargo test --workspace` | 342 passed, 0 failed, 5 ignored (with remote screen, input, sound, clipboard, file transfer, displays and pointer). Two tests skip their clipboard part on this machine, see ISSUE-020 |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check` | clean |
 | Real Tailscale (this machine) | `cargo test -p tsremote-tailscale --test real_cli -- --ignored` | 3 passed: discovery of the real tailnet (7 peers), whois, ping |
 | Real Tailscale interface | `cargo test -p tsremote-tests --test network -- --ignored` | 2 passed: QUIC handshake on the Tailscale address; no answer on 127.0.0.1 |
@@ -253,8 +261,8 @@ Development (no waiting):
    (file browser) and resume are open.
 3. Sound: done; open are muting the remote speakers, the microphone and
    following device changes (ISSUE-023, -025).
-4. Several displays: list, choose, pointer positions per display
-   (ISSUE-016); remote pointer shape (ISSUE-015).
+4. Several displays and the pointer shape: built; verification with two
+   displays is open (ISSUE-016).
 5. Quality: bit-rate adaptation and measurements (ISSUE-018), hardware
    encoders, a real scaler.
 6. Permissions page (view / control / clipboard / files per paired device),
@@ -289,7 +297,7 @@ Each work session ends with: 1. what was completed, 2. new files,
 | Latest commit | head of `develop`; see `git log -1` |
 | Sync | `develop` and `main` are in sync with `origin` after each work session |
 | Tags | none (V0.1 not accepted) |
-| Release | none. Local package: `dist\TSRemote-0.1.0-x64.zip` containing the single `tsremote.exe` (built by `installer\scripts\build.ps1 -Zip`, not committed) |
+| Release | none. Local package: `dist\TSRemote-0.2.0-x64.zip` containing the single `tsremote.exe` (built by `installer\scripts\build.ps1 -Zip`, not committed) |
 | Last CI run | **BLOCKED** - runs 46045090087 (CI) and 46045090067 (Windows build) on `develop` did not start: "recent account payments have failed or your spending limit needs to be increased". No job step ran, so they say nothing about the code |
 
 Until GitHub Actions is usable again, the checks of `ci.yml` are run locally

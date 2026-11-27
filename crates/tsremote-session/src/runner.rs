@@ -423,6 +423,15 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                             }
                         }
                     }
+                    // Only the device that views a screen is told about it.
+                    Message::ScreenInfo(info) => {
+                        if !incoming {
+                            let _ = events.send(SessionEvent::ScreenInfo {
+                                local_id: entry.local_id,
+                                info,
+                            });
+                        }
+                    }
                     Message::VideoStop(_) => {
                         let _ = events.send(SessionEvent::VideoStopped { local_id: entry.local_id });
                     }

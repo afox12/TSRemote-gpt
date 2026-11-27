@@ -18,7 +18,7 @@ state: [PROJECT_STATUS.md](PROJECT_STATUS.md).
 | 8 | Clipboard (text first, then files and images) | text implemented; tested in parts on one machine (see PROJECT_STATUS, ISSUE-020) |
 | 9 | File transfer | sending to the controlled device implemented and tested on one machine; fetching and resume not started |
 | 10 | System audio (WASAPI loopback) | implemented (AAC over datagrams); tested on one machine, never listened to |
-| 11 | Multiple monitors, resolution and quality settings | not started |
+| 11 | Multiple monitors, resolution and quality settings | quality presets, choice of display and pointer shape implemented; a second display was never available for a test |
 | 12 | Unattended access policy, connection history, permission management | not started |
 | 13 | Installer, icon, version resource, code signing | scripts and MSI definition exist; MSI never built |
 

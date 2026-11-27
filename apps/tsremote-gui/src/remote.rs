@@ -456,6 +456,29 @@ fn is_modifier(vk: u16) -> bool {
     (VK_LSHIFT..=VK_RMENU).contains(&vk)
 }
 
+/// The local pointer that looks like the pointer of the remote device.
+pub fn cursor_icon(kind: u8) -> egui::CursorIcon {
+    use egui::CursorIcon;
+    use tsremote_protocol::input::cursor;
+    match kind {
+        cursor::TEXT => CursorIcon::Text,
+        cursor::HAND => CursorIcon::PointingHand,
+        cursor::SIZE_WE => CursorIcon::ResizeHorizontal,
+        cursor::SIZE_NS => CursorIcon::ResizeVertical,
+        cursor::SIZE_NWSE => CursorIcon::ResizeNwSe,
+        cursor::SIZE_NESW => CursorIcon::ResizeNeSw,
+        cursor::MOVE => CursorIcon::Move,
+        cursor::WAIT => CursorIcon::Wait,
+        cursor::PROGRESS => CursorIcon::Progress,
+        cursor::CROSS => CursorIcon::Crosshair,
+        cursor::NOT_ALLOWED => CursorIcon::NotAllowed,
+        cursor::HELP => CursorIcon::Help,
+        // Hidden there (a video, a game): still shown here, or the user
+        // would not know where the pointer is. Unknown shapes: the arrow.
+        _ => CursorIcon::Default,
+    }
+}
+
 /// Events that press and release a key combination, e.g. Alt+Tab.
 pub fn chord(keys: &[u16]) -> Vec<InputEvent> {
     keys.iter()
@@ -972,6 +995,18 @@ mod tests {
             rect(),
         );
         assert_eq!(out[1], InputEvent::MouseWheel { dx: 0, dy: -240 });
+    }
+
+    #[test]
+    fn remote_pointer_shapes_have_a_local_pointer() {
+        use tsremote_protocol::input::cursor;
+        assert_eq!(cursor_icon(cursor::ARROW), egui::CursorIcon::Default);
+        assert_eq!(cursor_icon(cursor::TEXT), egui::CursorIcon::Text);
+        assert_eq!(cursor_icon(cursor::SIZE_NWSE), egui::CursorIcon::ResizeNwSe);
+        // Never hidden and never a panic, whatever the remote device sends.
+        for kind in 0..=255u8 {
+            assert_ne!(cursor_icon(kind), egui::CursorIcon::None);
+        }
     }
 
     #[test]

@@ -12,10 +12,10 @@ use crate::error::ProtocolError;
 use crate::input::{InputEvent, MAX_EVENTS};
 use crate::limits::{
     MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_PAYLOAD, MAX_CONTROL_PAYLOAD, MAX_DEVICE_NAME_BYTES,
-    MAX_DEVICE_NAME_CHARS, MAX_FILE_CHUNK, MAX_FILE_CHUNK_PAYLOAD, MAX_FILE_NAME_BYTES,
-    MAX_HANDSHAKE_PAYLOAD, MAX_PLATFORM_BYTES, MAX_REASON_BYTES, MAX_SMALL_PAYLOAD,
-    MAX_SPAKE_MESSAGE_BYTES, MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES, MAX_VIDEO_DATA,
-    MAX_VIDEO_PAYLOAD,
+    MAX_DEVICE_NAME_CHARS, MAX_DISPLAYS, MAX_FILE_CHUNK, MAX_FILE_CHUNK_PAYLOAD,
+    MAX_FILE_NAME_BYTES, MAX_HANDSHAKE_PAYLOAD, MAX_PLATFORM_BYTES, MAX_REASON_BYTES,
+    MAX_SMALL_PAYLOAD, MAX_SPAKE_MESSAGE_BYTES, MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES,
+    MAX_VIDEO_DATA, MAX_VIDEO_PAYLOAD,
 };
 use crate::types::{Capabilities, CloseReason, ErrorCode, Permissions};
 use crate::version::Version;
@@ -44,6 +44,7 @@ pub enum MessageType {
     VideoRequest = 0x0100,
     VideoPacket = 0x0101,
     VideoStop = 0x0102,
+    ScreenInfo = 0x0103,
     InputEvents = 0x0110,
     AudioRequest = 0x0120,
     Clipboard = 0x0130,
@@ -70,7 +71,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 25] = [
+    pub const ALL: [MessageType; 26] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -88,6 +89,7 @@ impl MessageType {
         MessageType::VideoRequest,
         MessageType::VideoPacket,
         MessageType::VideoStop,
+        MessageType::ScreenInfo,
         MessageType::InputEvents,
         MessageType::AudioRequest,
         MessageType::Clipboard,
@@ -121,6 +123,7 @@ impl MessageType {
             MessageType::VideoRequest => "VideoRequest",
             MessageType::VideoPacket => "VideoPacket",
             MessageType::VideoStop => "VideoStop",
+            MessageType::ScreenInfo => "ScreenInfo",
             MessageType::InputEvents => "InputEvents",
             MessageType::AudioRequest => "AudioRequest",
             MessageType::Clipboard => "Clipboard",
@@ -345,6 +348,28 @@ pub struct VideoPacket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoStop {}
 
+/// One display of the sharing device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayDesc {
+    /// Size in pixels.
+    pub width: u16,
+    pub height: u16,
+    pub primary: bool,
+}
+
+/// What the viewer needs to know about the shared screen besides its
+/// pictures. Sent by the sharing device when sharing starts and whenever
+/// something in it changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenInfo {
+    /// Index (into `displays`) of the display being shared.
+    pub display: u8,
+    /// The displays that can be asked for with `VideoRequest::display`.
+    pub displays: Vec<DisplayDesc>,
+    /// Shape of the mouse pointer, see [`crate::input::cursor`].
+    pub cursor: u8,
+}
+
 /// Keyboard and mouse events for the controlled device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputEvents {
@@ -481,6 +506,7 @@ pub enum Message {
     VideoRequest(VideoRequest),
     VideoPacket(VideoPacket),
     VideoStop(VideoStop),
+    ScreenInfo(ScreenInfo),
     InputEvents(InputEvents),
     AudioRequest(AudioRequest),
     Clipboard(ClipboardData),
@@ -611,6 +637,7 @@ impl Message {
             Message::VideoRequest(_) => MessageType::VideoRequest,
             Message::VideoPacket(_) => MessageType::VideoPacket,
             Message::VideoStop(_) => MessageType::VideoStop,
+            Message::ScreenInfo(_) => MessageType::ScreenInfo,
             Message::InputEvents(_) => MessageType::InputEvents,
             Message::AudioRequest(_) => MessageType::AudioRequest,
             Message::Clipboard(_) => MessageType::Clipboard,
@@ -729,6 +756,7 @@ impl Message {
                 Ok(())
             }
             Message::FileResult(m) => check_reason("message", &m.message),
+            Message::ScreenInfo(m) => check_len("displays", m.displays.len(), MAX_DISPLAYS),
             Message::InputEvents(m) => {
                 check_len("events", m.events.len(), MAX_EVENTS)?;
                 if m.events.is_empty() || !m.events.iter().all(InputEvent::is_valid) {
@@ -772,6 +800,7 @@ impl Message {
             Message::VideoRequest(m) => encode_body(m),
             Message::VideoPacket(m) => encode_body(m),
             Message::VideoStop(m) => encode_body(m),
+            Message::ScreenInfo(m) => encode_body(m),
             Message::InputEvents(m) => encode_body(m),
             Message::AudioRequest(m) => encode_body(m),
             Message::Clipboard(m) => encode_body(m),
@@ -818,6 +847,7 @@ impl Message {
             MessageType::VideoRequest => Message::VideoRequest(decode_body(body)?),
             MessageType::VideoPacket => Message::VideoPacket(decode_body(body)?),
             MessageType::VideoStop => Message::VideoStop(decode_body(body)?),
+            MessageType::ScreenInfo => Message::ScreenInfo(decode_body(body)?),
             MessageType::InputEvents => Message::InputEvents(decode_body(body)?),
             MessageType::AudioRequest => Message::AudioRequest(decode_body(body)?),
             MessageType::Clipboard => Message::Clipboard(decode_body(body)?),

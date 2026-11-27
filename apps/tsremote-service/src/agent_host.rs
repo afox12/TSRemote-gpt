@@ -246,6 +246,16 @@ async fn serve_agent(
                         });
                     }
                 }
+                Ok(AgentMessage::ScreenInfo { info }) => {
+                    // For the device that views the screen.
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move {
+                            let _ = manager.send_screen_info(local_id, info).await;
+                        });
+                    }
+                }
                 Ok(AgentMessage::Audio { data }) => {
                     let target = *lock(&shared.capture_target);
                     match target.filter(|_| shared.audio_on.load(Ordering::SeqCst)) {

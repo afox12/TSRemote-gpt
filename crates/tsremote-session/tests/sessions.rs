@@ -1869,3 +1869,75 @@ async fn sound_flows_from_the_controlled_device_to_its_controller() {
             .is_active()
     );
 }
+
+#[tokio::test]
+async fn only_the_viewer_is_told_about_the_screen() {
+    use tsremote_protocol::message::{DisplayDesc, ScreenInfo};
+
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let session = viewer.pair_with(&host).await;
+    wait_for("the incoming session", WAIT, || {
+        host.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+    let info = ScreenInfo {
+        display: 1,
+        displays: vec![
+            DisplayDesc {
+                width: 2560,
+                height: 1440,
+                primary: true,
+            },
+            DisplayDesc {
+                width: 1920,
+                height: 1080,
+                primary: false,
+            },
+        ],
+        cursor: tsremote_protocol::input::cursor::HAND,
+    };
+
+    host.manager
+        .send_screen_info(incoming, info.clone())
+        .await
+        .unwrap();
+    wait_for("the description", WAIT, || {
+        viewer.has_event(|e| {
+            matches!(e, SessionEvent::ScreenInfo { local_id, info: got }
+                if *local_id == session.local_id && *got == info)
+        })
+    })
+    .await;
+
+    // The other way round it is ignored: a controlled device is not told
+    // anything about the screen of its controller.
+    viewer
+        .manager
+        .send_screen_info(session.local_id, info.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!host.has_event(|e| matches!(e, SessionEvent::ScreenInfo { .. })));
+
+    // More displays than the protocol allows are refused before sending.
+    let too_many = ScreenInfo {
+        displays: vec![info.displays[0]; 17],
+        ..info
+    };
+    assert!(
+        host.manager
+            .send_screen_info(incoming, too_many)
+            .await
+            .is_err()
+    );
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+}

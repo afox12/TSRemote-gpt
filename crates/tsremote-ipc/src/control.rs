@@ -56,6 +56,9 @@ pub enum Request {
     /// Pictures arrive as [`ServerMessage::Video`] on this connection.
     StartVideo {
         local_id: u64,
+        /// Which display of the remote device (0 = its first).
+        #[serde(default)]
+        display: u8,
         max_width: u16,
         fps: u8,
         bitrate_kbps: u32,
@@ -508,6 +511,7 @@ mod tests {
             Request::Shutdown,
             Request::StartVideo {
                 local_id: 1,
+                display: 1,
                 max_width: 1920,
                 fps: 30,
                 bitrate_kbps: 4000,

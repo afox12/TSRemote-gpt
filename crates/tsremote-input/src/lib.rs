@@ -11,6 +11,8 @@
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
+use std::sync::OnceLock;
+
 use tsremote_protocol::input::{InputEvent, button};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -20,7 +22,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW,
+    SendInput, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetSystemMetrics, IDC_APPSTARTING, IDC_ARROW,
+    IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, LoadCursorW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// Makes the process see real pixels instead of scaled coordinates. Call
@@ -146,8 +155,15 @@ pub fn inject(events: &[InputEvent]) -> usize {
     if inputs.is_empty() {
         return 0;
     }
+    send(&inputs)
+}
+
+fn send(inputs: &[INPUT]) -> usize {
+    if inputs.is_empty() {
+        return 0;
+    }
     // SAFETY: `inputs` is a slice of fully initialised INPUT records.
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
     if sent != inputs.len() {
         tracing::debug!(
             sent,
@@ -156,6 +172,116 @@ pub fn inject(events: &[InputEvent]) -> usize {
         );
     }
     sent
+}
+
+/// A rectangle on the Windows desktop, in real pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The rectangle that spans all displays.
+pub fn virtual_desktop() -> DesktopRect {
+    // SAFETY: no preconditions.
+    let metric = |index| unsafe { GetSystemMetrics(index) };
+    DesktopRect {
+        left: metric(SM_XVIRTUALSCREEN),
+        top: metric(SM_YVIRTUALSCREEN),
+        width: metric(SM_CXVIRTUALSCREEN).max(1) as u32,
+        height: metric(SM_CYVIRTUALSCREEN).max(1) as u32,
+    }
+}
+
+/// Converts a pointer position inside `display` (0..=65535 on each axis) to
+/// the units Windows uses for the whole desktop (0..=65535 across all
+/// displays).
+pub fn map_to_desktop(x: u16, y: u16, display: DesktopRect, desktop: DesktopRect) -> (i32, i32) {
+    let axis = |value: u16, start: i32, size: u32, desk_start: i32, desk_size: u32| {
+        let pixel =
+            f64::from(start) + f64::from(value) / 65535.0 * f64::from(size.saturating_sub(1));
+        let span = f64::from(desk_size.saturating_sub(1)).max(1.0);
+        ((pixel - f64::from(desk_start)) / span * 65535.0)
+            .round()
+            .clamp(0.0, 65535.0) as i32
+    };
+    (
+        axis(x, display.left, display.width, desktop.left, desktop.width),
+        axis(y, display.top, display.height, desktop.top, desktop.height),
+    )
+}
+
+/// Like [`inject`], with pointer positions that refer to `display` instead
+/// of the primary display.
+pub fn inject_at(events: &[InputEvent], display: DesktopRect) -> usize {
+    let desktop = virtual_desktop();
+    let inputs: Vec<INPUT> = events
+        .iter()
+        .flat_map(|event| match event {
+            InputEvent::MouseMove { x, y } => {
+                let (dx, dy) = map_to_desktop(*x, *y, display, desktop);
+                vec![mouse(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    dx,
+                    dy,
+                    0,
+                )]
+            }
+            other => to_inputs(other),
+        })
+        .collect();
+    send(&inputs)
+}
+
+/// The shape of the mouse pointer at the moment, as one of
+/// [`tsremote_protocol::input::cursor`].
+pub fn cursor_kind() -> u8 {
+    use tsremote_protocol::input::cursor;
+    // The handles of the standard pointers; they are the same in every
+    // process of a session. Stored as numbers, since handles are not `Sync`.
+    static STANDARD: OnceLock<Vec<(usize, u8)>> = OnceLock::new();
+    let standard = STANDARD.get_or_init(|| {
+        [
+            (IDC_ARROW, cursor::ARROW),
+            (IDC_IBEAM, cursor::TEXT),
+            (IDC_HAND, cursor::HAND),
+            (IDC_SIZEWE, cursor::SIZE_WE),
+            (IDC_SIZENS, cursor::SIZE_NS),
+            (IDC_SIZENWSE, cursor::SIZE_NWSE),
+            (IDC_SIZENESW, cursor::SIZE_NESW),
+            (IDC_SIZEALL, cursor::MOVE),
+            (IDC_WAIT, cursor::WAIT),
+            (IDC_APPSTARTING, cursor::PROGRESS),
+            (IDC_CROSS, cursor::CROSS),
+            (IDC_NO, cursor::NOT_ALLOWED),
+            (IDC_HELP, cursor::HELP),
+        ]
+        .into_iter()
+        .filter_map(|(name, kind)| {
+            // SAFETY: loads a pointer that is built into Windows.
+            let handle = unsafe { LoadCursorW(None, name) }.ok()?;
+            Some((handle.0 as usize, kind))
+        })
+        .collect()
+    });
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a live structure with its size filled in.
+    if unsafe { GetCursorInfo(&mut info) }.is_err() {
+        return cursor::ARROW;
+    }
+    if info.flags.0 & CURSOR_SHOWING.0 == 0 {
+        return cursor::HIDDEN;
+    }
+    let handle = info.hCursor.0 as usize;
+    standard
+        .iter()
+        .find(|(standard, _)| *standard == handle)
+        .map_or(cursor::OTHER, |(_, kind)| *kind)
 }
 
 /// Whether Windows currently considers the key with this virtual-key code
@@ -169,9 +295,7 @@ pub fn key_is_down(vk: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SM_CXSCREEN, SM_CYSCREEN};
 
     use super::*;
 
@@ -185,6 +309,55 @@ mod tests {
         assert_eq!(input.r#type, INPUT_KEYBOARD);
         // SAFETY: the type tag says the union holds a keyboard record.
         unsafe { input.Anonymous.ki }
+    }
+
+    #[test]
+    fn pointer_positions_map_to_any_display() {
+        let rect = |left, top, width, height| DesktopRect {
+            left,
+            top,
+            width,
+            height,
+        };
+        // One display: its corners are the corners of the desktop.
+        let only = rect(0, 0, 1920, 1080);
+        assert_eq!(map_to_desktop(0, 0, only, only), (0, 0));
+        assert_eq!(map_to_desktop(65535, 65535, only, only), (65535, 65535));
+        // A second display to the right of the first one.
+        let desktop = rect(0, 0, 3840, 1080);
+        let second = rect(1920, 0, 1920, 1080);
+        let (x, y) = map_to_desktop(0, 0, second, desktop);
+        // Pixel 1920 of 0..=3839.
+        assert_eq!((x, y), (32776, 0));
+        assert_eq!(
+            map_to_desktop(65535, 65535, second, desktop),
+            (65535, 65535)
+        );
+        // A display to the left of and above the primary one (negative
+        // coordinates) and smaller than it.
+        let desktop = rect(-1280, -200, 1280 + 1920, 1280);
+        let left = rect(-1280, -200, 1280, 1024);
+        assert_eq!(map_to_desktop(0, 0, left, desktop), (0, 0));
+        let (x, y) = map_to_desktop(65535, 65535, left, desktop);
+        // Pixel 1279 of 0..=3199 and 1023 of 0..=1279.
+        assert_eq!((x, y), (26202, 52418));
+        // Degenerate sizes do not divide by zero.
+        let point = rect(0, 0, 1, 1);
+        assert_eq!(map_to_desktop(40000, 40000, point, point), (0, 0));
+    }
+
+    #[test]
+    fn the_real_desktop_and_pointer_can_be_read() {
+        let desktop = virtual_desktop();
+        assert!(desktop.width >= 1 && desktop.height >= 1);
+        // Whatever the pointer looks like right now, it is one of the
+        // defined kinds.
+        let kind = cursor_kind();
+        assert!(
+            kind <= tsremote_protocol::input::cursor::HIDDEN
+                || kind == tsremote_protocol::input::cursor::OTHER,
+            "{kind}"
+        );
     }
 
     #[test]

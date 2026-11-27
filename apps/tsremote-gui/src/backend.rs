@@ -18,6 +18,7 @@ use tsremote_ipc::control::{
     StatusInfo, TrustedView,
 };
 use tsremote_protocol::input::{InputEvent, MAX_EVENTS};
+use tsremote_protocol::message::DisplayDesc;
 use tsremote_session::{Direction, SessionEvent};
 
 use crate::remote::{self, DecodeNote, Job, SharedScreen, SoundJob};
@@ -64,6 +65,11 @@ pub enum Command {
     Clipboard {
         local_id: u64,
         text: String,
+    },
+    /// Show another display of the device being viewed.
+    SelectDisplay {
+        local_id: u64,
+        display: u8,
     },
     /// Hear (or no longer hear) the sound of the device being viewed.
     SetAudio {
@@ -146,9 +152,10 @@ impl Quality {
     /// Index of the preset used unless the user chooses another.
     pub const DEFAULT_PRESET: usize = 1;
 
-    fn request(self, local_id: u64) -> Request {
+    fn request(self, local_id: u64, display: u8) -> Request {
         Request::StartVideo {
             local_id,
+            display,
             max_width: self.max_width,
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps,
@@ -162,6 +169,13 @@ pub struct Viewing {
     pub local_id: u64,
     pub peer: String,
     pub quality: Quality,
+    /// The display asked for.
+    pub wanted_display: u8,
+    /// What the remote device reported: its displays, the one it shares
+    /// and the shape of its mouse pointer.
+    pub displays: Vec<DisplayDesc>,
+    pub display: u8,
+    pub cursor: u8,
 }
 
 /// Numbers about the remote screen being shown.
@@ -390,6 +404,7 @@ fn describe_event(event: &Event, states: &mut HashMap<u64, String>) -> Option<St
             SessionEvent::VideoRequested { .. }
             | SessionEvent::Input { .. }
             | SessionEvent::AudioRequested { .. }
+            | SessionEvent::ScreenInfo { .. }
             | SessionEvent::Clipboard { .. },
         ) => None,
         Event::PathChanged {
@@ -535,6 +550,7 @@ async fn view(
     jobs: &Jobs,
     local_id: u64,
     quality: Quality,
+    display: Option<u8>,
 ) {
     let label = "Asking for the remote screen...".to_owned();
     let previous = {
@@ -544,7 +560,7 @@ async fn view(
     };
     repaint();
     // One remote screen at a time.
-    if let Some(previous) = previous.filter(|v| v.local_id != local_id) {
+    if let Some(previous) = previous.as_ref().filter(|v| v.local_id != local_id) {
         let stop = Request::StopVideo {
             local_id: previous.local_id,
         };
@@ -552,8 +568,11 @@ async fn view(
         lock(model).viewing = None;
         let _ = jobs.send(Job::Reset);
     }
+    // The display that is shown already, unless another one was chosen.
+    let shown = previous.as_ref().filter(|v| v.local_id == local_id);
+    let wanted_display = display.unwrap_or_else(|| shown.map_or(0, |v| v.wanted_display));
     let result = client
-        .call(quality.request(local_id), REQUEST_TIMEOUT)
+        .call(quality.request(local_id, wanted_display), REQUEST_TIMEOUT)
         .await;
     let _ = refresh(client, model, false).await;
     let result = match result {
@@ -565,10 +584,18 @@ async fn view(
                 .find(|s| s.session.local_id == local_id)
                 .map(|s| s.session.peer_name.clone())
                 .unwrap_or_default();
+            // What the remote device said about its screen stays known.
+            let known = model.viewing.take().filter(|v| v.local_id == local_id);
+            let (displays, display, cursor) =
+                known.map_or((Vec::new(), 0, 0), |v| (v.displays, v.display, v.cursor));
             model.viewing = Some(Viewing {
                 local_id,
                 peer: peer.clone(),
                 quality,
+                wanted_display,
+                displays,
+                display,
+                cursor,
             });
             Ok(format!("Showing the screen of {peer}."))
         }
@@ -629,7 +656,7 @@ async fn control(
     let _ = refresh(client, model, true).await;
     let existing = existing_session(&lock(model), &target);
     if let Some(local_id) = existing {
-        view(client, model, repaint, jobs, local_id, quality).await;
+        view(client, model, repaint, jobs, local_id, quality, None).await;
         return;
     }
     let label = format!("Connecting to {target}...");
@@ -649,6 +676,7 @@ async fn control(
                 jobs,
                 session.session.local_id,
                 quality,
+                None,
             )
             .await;
         }
@@ -732,7 +760,27 @@ async fn execute(
             return;
         }
         Command::StartVideo { local_id, quality } => {
-            view(&client, &model, &repaint, &jobs, local_id, quality).await;
+            view(&client, &model, &repaint, &jobs, local_id, quality, None).await;
+            return;
+        }
+        Command::SelectDisplay { local_id, display } => {
+            let quality = lock(&model)
+                .viewing
+                .as_ref()
+                .filter(|v| v.local_id == local_id)
+                .map(|v| v.quality);
+            if let Some(quality) = quality {
+                view(
+                    &client,
+                    &model,
+                    &repaint,
+                    &jobs,
+                    local_id,
+                    quality,
+                    Some(display),
+                )
+                .await;
+            }
             return;
         }
         Command::StopVideo { local_id } => {
@@ -800,6 +848,7 @@ async fn execute(
         | Command::StartVideo { .. }
         | Command::StopVideo { .. }
         | Command::Input { .. }
+        | Command::SelectDisplay { .. }
         | Command::SetAudio { .. }
         | Command::Clipboard { .. } => {
             return;
@@ -1048,6 +1097,16 @@ async fn run(
                                     let _ = jobs.send(Job::Reset);
                                 }
                             }
+                            Event::Session(SessionEvent::ScreenInfo { local_id, info }) => {
+                                let mut model = lock(&model);
+                                if let Some(viewing) =
+                                    model.viewing.as_mut().filter(|v| v.local_id == *local_id)
+                                {
+                                    viewing.displays = info.displays.clone();
+                                    viewing.display = info.display;
+                                    viewing.cursor = info.cursor;
+                                }
+                            }
                             Event::Session(SessionEvent::Notice { message, .. }) => {
                                 lock(&model).notice = Some(Notice {
                                     ok: false,
@@ -1076,15 +1135,16 @@ async fn run(
                     }
                 },
                 Some(DecodeNote::NeedKeyframe(local_id)) = notes.recv() => {
-                    let quality = lock(&model)
+                    let wanted = lock(&model)
                         .viewing
                         .as_ref()
                         .filter(|v| v.local_id == local_id)
-                        .map(|v| v.quality);
-                    if let Some(quality) = quality {
+                        .map(|v| (v.quality, v.wanted_display));
+                    if let Some((quality, display)) = wanted {
                         let client = client.clone();
                         tokio::spawn(async move {
-                            let _ = client.call(quality.request(local_id), REQUEST_TIMEOUT).await;
+                            let request = quality.request(local_id, display);
+                            let _ = client.call(request, REQUEST_TIMEOUT).await;
                         });
                     }
                     continue;

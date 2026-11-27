@@ -7,16 +7,18 @@
 //! thread waits, which lowers the frame rate instead of building a backlog.
 
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc as async_mpsc;
 use tsremote_capture::Capturer;
 use tsremote_codec::convert::{bgra_to_nv12, shrink_factor};
 use tsremote_codec::{EncoderConfig, H264Encoder};
+use tsremote_input::DesktopRect;
 use tsremote_ipc::VideoFrameMsg;
 use tsremote_ipc::agent::AgentMessage;
-use tsremote_protocol::limits::MAX_VIDEO_DATA;
-use tsremote_protocol::message::VideoRequest;
+use tsremote_protocol::limits::{MAX_DISPLAYS, MAX_VIDEO_DATA};
+use tsremote_protocol::message::{DisplayDesc, ScreenInfo, VideoRequest};
 
 /// Lowest bit rate the encoder is asked for.
 const MIN_BITRATE: u32 = 200_000;
@@ -55,6 +57,45 @@ impl Params {
     }
 }
 
+/// Where on the Windows desktop the shared display is, for the code that
+/// performs the viewer's mouse events. `None` while nothing is shared.
+pub(crate) type SharedDisplay = Arc<Mutex<Option<DesktopRect>>>;
+
+pub(crate) fn lock_display(display: &SharedDisplay) -> MutexGuard<'_, Option<DesktopRect>> {
+    display
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn rect_of(capturer: &Capturer) -> DesktopRect {
+    let display = capturer.display();
+    DesktopRect {
+        left: display.left,
+        top: display.top,
+        width: display.width,
+        height: display.height,
+    }
+}
+
+/// The displays of this desktop and the one being shared.
+fn screen_info(shared: u32) -> ScreenInfo {
+    let displays = tsremote_capture::displays()
+        .unwrap_or_default()
+        .iter()
+        .take(MAX_DISPLAYS)
+        .map(|display| DisplayDesc {
+            width: display.width.min(u32::from(u16::MAX)) as u16,
+            height: display.height.min(u32::from(u16::MAX)) as u16,
+            primary: display.left == 0 && display.top == 0,
+        })
+        .collect();
+    ScreenInfo {
+        display: shared.min(255) as u8,
+        displays,
+        cursor: tsremote_input::cursor_kind(),
+    }
+}
+
 /// Why a sharing run ended without an error.
 enum Ended {
     /// The service asked to stop.
@@ -74,11 +115,12 @@ impl ScreenShare {
     pub(crate) fn spawn(
         pictures: async_mpsc::Sender<AgentMessage>,
         notices: async_mpsc::UnboundedSender<AgentMessage>,
+        shared_display: SharedDisplay,
     ) -> std::io::Result<Self> {
         let (orders, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("tsremote-screen".into())
-            .spawn(move || run(&receiver, &pictures, &notices))?;
+            .spawn(move || run(&receiver, &pictures, &notices, &shared_display))?;
         Ok(Self { orders })
     }
 
@@ -97,6 +139,7 @@ fn run(
     orders: &mpsc::Receiver<Order>,
     pictures: &async_mpsc::Sender<AgentMessage>,
     notices: &async_mpsc::UnboundedSender<AgentMessage>,
+    shared_display: &SharedDisplay,
 ) {
     loop {
         let request = match orders.recv() {
@@ -105,7 +148,16 @@ fn run(
             Err(_) => return,
         };
         tracing::info!(?request, "screen sharing started");
-        match share(Params::of(&request), orders, pictures) {
+        let outcome = share(
+            Params::of(&request),
+            orders,
+            pictures,
+            notices,
+            shared_display,
+        );
+        // Pointer positions refer to the primary display again.
+        *lock_display(shared_display) = None;
+        match outcome {
             Ok(Ended::Stopped) => tracing::info!("screen sharing stopped"),
             Ok(Ended::Exiting) => return,
             Err(reason) => {
@@ -125,8 +177,13 @@ fn share(
     mut params: Params,
     orders: &mpsc::Receiver<Order>,
     pictures: &async_mpsc::Sender<AgentMessage>,
+    notices: &async_mpsc::UnboundedSender<AgentMessage>,
+    shared_display: &SharedDisplay,
 ) -> Result<Ended, String> {
     let mut capturer = Capturer::new(params.display).map_err(|e| e.to_string())?;
+    *lock_display(shared_display) = Some(rect_of(&capturer));
+    let mut info = screen_info(params.display);
+    let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
     let started = Instant::now();
     let mut encoder: Option<H264Encoder> = None;
     // The most recent picture, converted. Encoded again when a key frame is
@@ -145,6 +202,9 @@ fn share(
                     force_keyframe |= request.keyframe;
                     if wanted.display != params.display {
                         capturer = Capturer::new(wanted.display).map_err(|e| e.to_string())?;
+                        *lock_display(shared_display) = Some(rect_of(&capturer));
+                        info = screen_info(wanted.display);
+                        let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
                         size = (0, 0);
                         encoder = None;
                     } else if wanted.fps != params.fps {
@@ -163,6 +223,13 @@ fn share(
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(Ended::Exiting),
             }
+        }
+
+        // The viewer shows the pointer itself and needs to know its shape.
+        let cursor = tsremote_input::cursor_kind();
+        if cursor != info.cursor {
+            info.cursor = cursor;
+            let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
         }
 
         // Pace to the frame rate: the capture call returns at once while the
@@ -295,9 +362,11 @@ mod tests {
         }
         let (picture_tx, mut picture_rx) = async_mpsc::channel(2);
         let (notice_tx, mut notice_rx) = async_mpsc::unbounded_channel();
-        let share = ScreenShare::spawn(picture_tx, notice_tx).unwrap();
+        let display = SharedDisplay::default();
+        let share = ScreenShare::spawn(picture_tx, notice_tx, display.clone()).unwrap();
         share.start(request(1280, 20, 2000));
 
+        let mut infos: Vec<ScreenInfo> = Vec::new();
         let mut next = |what: &str| -> VideoFrameMsg {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
@@ -305,8 +374,12 @@ mod tests {
                     Ok(AgentMessage::Video { frame }) => return frame,
                     Ok(other) => panic!("unexpected message: {other:?}"),
                     Err(_) => {
-                        if let Ok(notice) = notice_rx.try_recv() {
-                            panic!("capture failed while waiting for {what}: {notice:?}");
+                        match notice_rx.try_recv() {
+                            Ok(AgentMessage::ScreenInfo { info }) => infos.push(info),
+                            Ok(notice) => {
+                                panic!("capture failed while waiting for {what}: {notice:?}")
+                            }
+                            Err(_) => {}
                         }
                         assert!(Instant::now() < deadline, "timed out waiting for {what}");
                         std::thread::sleep(Duration::from_millis(5));
@@ -347,6 +420,15 @@ mod tests {
             );
         }
 
+        // The viewer was told what is shared, and mouse events are mapped
+        // to that display while it is.
+        let first_info = infos.first().expect("a description of the screen");
+        assert_eq!(first_info.display, 0);
+        assert!(!first_info.displays.is_empty());
+        assert!(first_info.displays.iter().filter(|d| d.primary).count() <= 1);
+        let rect = lock_display(&display).expect("the shared display");
+        assert!(rect.width >= 320 && rect.height >= 200, "{rect:?}");
+
         share.stop();
         // Whatever was already under way arrives; then it is quiet.
         std::thread::sleep(Duration::from_millis(500));
@@ -356,5 +438,6 @@ mod tests {
             picture_rx.try_recv().is_err(),
             "pictures after sharing stopped"
         );
+        assert!(lock_display(&display).is_none());
     }
 }

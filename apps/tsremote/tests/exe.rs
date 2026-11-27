@@ -359,8 +359,10 @@ fn one_instance_views_and_controls_the_desktop_of_the_other() {
 
         // ---- the screen
         let mut video = client.take_video().await.unwrap();
+        let mut events = client.subscribe(timeout).await.unwrap();
         let start = Request::StartVideo {
             local_id,
+            display: 0,
             max_width: 1280,
             fps: 30,
             bitrate_kbps: 3000,
@@ -406,6 +408,25 @@ fn one_instance_views_and_controls_the_desktop_of_the_other() {
             }
         }
         assert!(shown >= 10, "only {shown} of {received} pictures decoded");
+
+        // ---- the device described its screen: displays and pointer.
+        let described = async {
+            loop {
+                match events.recv().await.expect("the event channel stays open") {
+                    tsremote_ipc::Event::Session(tsremote_session::SessionEvent::ScreenInfo {
+                        local_id: of,
+                        info,
+                    }) if of == local_id => break info,
+                    _ => {}
+                }
+            }
+        };
+        let info = tokio::time::timeout(Duration::from_secs(10), described)
+            .await
+            .expect("a description of the remote screen");
+        assert_eq!(info.display, 0);
+        assert!(!info.displays.is_empty());
+        let display_count = info.displays.len();
 
         // ---- the keyboard: F24 exists on no keyboard and does nothing.
         const VK_F24: u16 = 0x87;
@@ -549,6 +570,38 @@ fn one_instance_views_and_controls_the_desktop_of_the_other() {
             video.try_recv().is_err(),
             "pictures arrived after viewing stopped"
         );
+
+        // ---- a display that does not exist: sharing ends, the session
+        // stays.
+        let missing = Request::StartVideo {
+            local_id,
+            display: display_count as u8 + 3,
+            max_width: 1280,
+            fps: 30,
+            bitrate_kbps: 3000,
+        };
+        client.call(missing, timeout).await.unwrap();
+        let stopped = async {
+            loop {
+                match events.recv().await.expect("the event channel stays open") {
+                    tsremote_ipc::Event::Session(
+                        tsremote_session::SessionEvent::VideoStopped { local_id: of },
+                    ) if of == local_id => break,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), stopped)
+            .await
+            .expect("sharing ends when the display does not exist");
+        assert!(video.try_recv().is_err());
+        let Response::Sessions(sessions) =
+            client.call(Request::ListSessions, timeout).await.unwrap()
+        else {
+            panic!("no session list");
+        };
+        assert!(sessions.iter().any(|s| s.session.local_id == local_id));
+        eprintln!("displays on this machine: {display_count}");
     });
 }
 

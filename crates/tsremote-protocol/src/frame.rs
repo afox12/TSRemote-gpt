@@ -230,6 +230,22 @@ mod tests {
                 data: vec![0, 0, 0, 1, 0x65, 9, 9, 9],
             }),
             Message::VideoStop(VideoStop {}),
+            Message::ScreenInfo(crate::message::ScreenInfo {
+                display: 1,
+                displays: vec![
+                    crate::message::DisplayDesc {
+                        width: 3840,
+                        height: 2160,
+                        primary: true,
+                    },
+                    crate::message::DisplayDesc {
+                        width: 1920,
+                        height: 1080,
+                        primary: false,
+                    },
+                ],
+                cursor: crate::input::cursor::TEXT,
+            }),
             Message::InputEvents(InputEvents {
                 events: vec![
                     crate::input::InputEvent::MouseMove { x: 1, y: 65535 },

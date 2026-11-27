@@ -117,13 +117,14 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
         match &request {
             Request::StartVideo {
                 local_id,
+                display,
                 max_width,
                 fps,
                 bitrate_kbps,
             } => {
                 let local_id = *local_id;
                 let video = VideoRequest {
-                    display: 0,
+                    display: *display,
                     max_width: *max_width,
                     fps: *fps,
                     bitrate_kbps: *bitrate_kbps,

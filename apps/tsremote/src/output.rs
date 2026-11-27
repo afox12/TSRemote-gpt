@@ -498,6 +498,7 @@ pub fn session_event(
         SessionEvent::VideoRequested { .. }
         | SessionEvent::Input { .. }
         | SessionEvent::AudioRequested { .. }
+        | SessionEvent::ScreenInfo { .. }
         | SessionEvent::Clipboard { .. } => None,
     }
 }

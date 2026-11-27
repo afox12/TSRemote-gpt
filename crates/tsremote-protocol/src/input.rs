@@ -10,6 +10,29 @@ pub mod button {
     pub const MIDDLE: u8 = 2;
 }
 
+/// Shapes of the mouse pointer on the shared screen, as far as the
+/// controlling device can show them with a pointer of its own.
+pub mod cursor {
+    pub const ARROW: u8 = 0;
+    pub const TEXT: u8 = 1;
+    pub const HAND: u8 = 2;
+    pub const SIZE_WE: u8 = 3;
+    pub const SIZE_NS: u8 = 4;
+    pub const SIZE_NWSE: u8 = 5;
+    pub const SIZE_NESW: u8 = 6;
+    pub const MOVE: u8 = 7;
+    pub const WAIT: u8 = 8;
+    /// Busy in the background: arrow with an hourglass.
+    pub const PROGRESS: u8 = 9;
+    pub const CROSS: u8 = 10;
+    pub const NOT_ALLOWED: u8 = 11;
+    pub const HELP: u8 = 12;
+    /// The pointer is not shown at the moment (a video, a game).
+    pub const HIDDEN: u8 = 13;
+    /// A shape of the program under the pointer.
+    pub const OTHER: u8 = 255;
+}
+
 /// Maximum number of events in one message.
 pub const MAX_EVENTS: usize = 64;
 

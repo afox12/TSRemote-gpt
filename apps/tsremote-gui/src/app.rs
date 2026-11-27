@@ -794,6 +794,40 @@ impl App {
             {
                 self.release_remote_input(local_id);
             }
+            // Another display of the remote device.
+            if viewing.displays.len() > 1 {
+                let label = |index: usize, display: &tsremote_protocol::message::DisplayDesc| {
+                    format!(
+                        "Display {} ({}x{}{})",
+                        index + 1,
+                        display.width,
+                        display.height,
+                        if display.primary { ", main" } else { "" }
+                    )
+                };
+                let shown = usize::from(viewing.display);
+                let current = viewing
+                    .displays
+                    .get(shown)
+                    .map_or_else(|| format!("Display {}", shown + 1), |d| label(shown, d));
+                egui::ComboBox::from_id_salt("display")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (index, display) in viewing.displays.iter().enumerate() {
+                            if ui
+                                .selectable_label(index == shown, label(index, display))
+                                .clicked()
+                                && index != shown
+                            {
+                                self.release_remote_input(local_id);
+                                self.backend.send(Command::SelectDisplay {
+                                    local_id,
+                                    display: index as u8,
+                                });
+                            }
+                        }
+                    });
+            }
             if ui
                 .checkbox(&mut self.sound, "Sound")
                 .on_hover_text("Hear what the remote device plays. Starts switched off when both ends are this computer, where the sound would feed back into itself.")
@@ -911,6 +945,11 @@ impl App {
         }
         if let Some(text) = watcher.poll() {
             self.backend.send(Command::Clipboard { local_id, text });
+        }
+        // The pointer takes the shape it has on the remote device.
+        if response.hovered() {
+            ui.ctx()
+                .set_cursor_icon(remote::cursor_icon(viewing.cursor));
         }
         // The picture keeps the keyboard: Tab, arrows and Escape belong to
         // the remote device and must not move the focus in this window.

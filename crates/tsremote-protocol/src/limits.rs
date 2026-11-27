@@ -70,3 +70,6 @@ pub const MAX_FILE_CHUNK: usize = 256 * 1024;
 
 /// Upper bound of a `FileChunk` body.
 pub const MAX_FILE_CHUNK_PAYLOAD: u32 = MAX_FILE_CHUNK as u32 + 16;
+
+/// Most displays listed in a `ScreenInfo`.
+pub const MAX_DISPLAYS: usize = 16;

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tsremote_core::{DeviceId, SessionId};
 use tsremote_protocol::Permissions;
 use tsremote_protocol::input::InputEvent;
-use tsremote_protocol::message::VideoRequest;
+use tsremote_protocol::message::{ScreenInfo, VideoRequest};
 
 use crate::error::SessionError;
 
@@ -181,6 +181,9 @@ pub enum SessionEvent {
     /// The peer, which views this device's screen, wants to hear its
     /// sound as well, or no longer (already authorized).
     AudioRequested { local_id: u64, enabled: bool },
+    /// The device whose screen is viewed describes it: its displays, the
+    /// one being shared, the shape of the mouse pointer.
+    ScreenInfo { local_id: u64, info: ScreenInfo },
     /// The peer reported a problem that does not end the session.
     Notice { local_id: u64, message: String },
 }

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use tsremote_protocol::input::InputEvent;
-use tsremote_protocol::message::VideoRequest;
+use tsremote_protocol::message::{ScreenInfo, VideoRequest};
 
 use crate::control::DesktopView;
 use crate::media::VideoFrameMsg;
@@ -31,6 +31,10 @@ pub enum AgentMessage {
     CaptureFailed { reason: String },
     /// Text was copied on the desktop while its screen is shared.
     Clipboard { text: String },
+    /// The displays of the desktop, the one being shared and the shape of
+    /// the mouse pointer; sent when sharing starts and when any of it
+    /// changes.
+    ScreenInfo { info: ScreenInfo },
     /// One AAC frame of the sound of the desktop.
     Audio {
         #[serde(with = "crate::media::b64")]

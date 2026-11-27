@@ -105,6 +105,7 @@ over after the body are an error.
 | 0x0100 | VideoRequest | viewer → sharer | 4 KiB |
 | 0x0101 | VideoPacket | sharer → viewer, on the picture stream | 1 000 064 B (picture ≤ 1 000 000 B) |
 | 0x0102 | VideoStop | both | 4 KiB |
+| 0x0103 | ScreenInfo | sharer → viewer | 4 KiB (≤ 16 displays) |
 | 0x0110 | InputEvents | viewer → sharer | 64 KiB (≤ 64 events) |
 | 0x0120 | AudioRequest | viewer → sharer | 4 KiB |
 | 0x0130 | Clipboard | both, between viewer and sharer | 256 KiB + 16 B |
@@ -158,8 +159,16 @@ Reserved for later versions (recognised and rejected with a precise error):
 * **FileOffer**: `name` (a plain file name, see below), `size` (bytes) ·
   **FileChunk**: `data` (1 byte to 256 KiB) · **FileEnd**: no fields ·
   **FileResult**: `ok`, `message` (where the file was saved, or why not)
+* **ScreenInfo**: `display` (index of the display being shared),
+  `displays` (each `width`, `height`, `primary`; the index in this list is
+  what `VideoRequest.display` takes), `cursor` (shape of the mouse
+  pointer: 0 arrow, 1 text, 2 hand, 3 size west-east, 4 size north-south,
+  5 size NW-SE, 6 size NE-SW, 7 move, 8 wait, 9 busy in the background,
+  10 cross, 11 not allowed, 12 help, 13 hidden, 255 a shape of the
+  program under the pointer). Sent when sharing starts and whenever any
+  of it changes; ignored by a device that does not view the sender.
 * **InputEvents**: `events`, each one of `MouseMove { x, y }` (0..65535
-  across the shared display), `MouseButton { button, down }` (0 left,
+  across the display being shared), `MouseButton { button, down }` (0 left,
   1 right, 2 middle), `MouseWheel { dx, dy }` (120 per notch),
   `Key { vk, down }` (Windows virtual-key code 1..254), `Text { text }`
   (≤ 256 bytes, no control characters)

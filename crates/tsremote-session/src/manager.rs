@@ -16,7 +16,8 @@ use tsremote_network::{Connector, IncomingConnection, PeerConnection};
 use tsremote_protocol::input::InputEvent;
 use tsremote_protocol::limits::MAX_TEXT_BYTES;
 use tsremote_protocol::message::{
-    AudioRequest, ClipboardData, FileOffer, InputEvents, VideoPacket, VideoRequest, VideoStop,
+    AudioRequest, ClipboardData, FileOffer, InputEvents, ScreenInfo, VideoPacket, VideoRequest,
+    VideoStop,
 };
 use tsremote_protocol::message::{
     ErrorMessage, ResumeRequest, SessionAccept, SessionCreate, SessionPurpose,
@@ -1035,6 +1036,15 @@ impl SessionManager {
     pub async fn send_clipboard(&self, local_id: u64, text: String) -> Result<(), SessionError> {
         self.send_control(local_id, Message::Clipboard(ClipboardData { text }))
             .await
+    }
+
+    /// Describes this device's screen to the peer that views it.
+    pub async fn send_screen_info(
+        &self,
+        local_id: u64,
+        info: ScreenInfo,
+    ) -> Result<(), SessionError> {
+        self.send_control(local_id, Message::ScreenInfo(info)).await
     }
 
     /// Asks the peer, whose screen this device views, to send its sound as

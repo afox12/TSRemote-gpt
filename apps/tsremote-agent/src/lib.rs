@@ -187,7 +187,8 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
             }
         }
     });
-    let screen = screen::ScreenShare::spawn(pictures, notices.clone())
+    let shared_display = screen::SharedDisplay::default();
+    let screen = screen::ScreenShare::spawn(pictures, notices.clone(), shared_display.clone())
         .context("cannot start the capture thread")?;
     let sound = sound::SoundShare::spawn(sound_frames).context("cannot start the sound thread")?;
 
@@ -251,7 +252,12 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                     }
                     Ok(ServiceMessage::Input { events }) => {
                         // Never logged: the events are what the remote user types.
-                        tsremote_input::inject(&events);
+                        // Pointer positions refer to the display being shared.
+                        let display = *screen::lock_display(&shared_display);
+                        match display {
+                            Some(display) => tsremote_input::inject_at(&events, display),
+                            None => tsremote_input::inject(&events),
+                        };
                     }
                     Ok(ServiceMessage::State { active_sessions, peers }) => {
                         tracing::info!(active_sessions, ?peers, "service activity changed");
