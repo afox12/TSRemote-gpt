@@ -162,7 +162,7 @@ mod tests {
             let (mut nv12, mut rgba) = (Vec::new(), Vec::new());
             assert_eq!(bgra_to_nv12(&src, 8, 4, 1, &mut nv12), (8, 4));
             nv12_to_rgba(&nv12, 8, 32, 8, 4, &mut rgba);
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 let expected = [bgra[2], bgra[1], bgra[0]];
                 for c in 0..3 {
                     assert!(
@@ -215,7 +215,9 @@ mod tests {
         nv12_to_rgba(&nv12, stride, stride * coded_h, 4, 2, &mut rgba);
         assert_eq!(rgba.len(), 4 * 2 * 4);
         assert!(
-            rgba.chunks_exact(4)
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
                 .all(|px| px[0] >= 250 && px[1] >= 250 && px[2] >= 250)
         );
     }

@@ -172,9 +172,9 @@ flag_set! {
         DATAGRAM_PROBE = 1 << 1 => "datagram-probe",
         /// Sessions can be resumed after a connection loss.
         SESSION_RESUME = 1 << 2 => "session-resume",
-        /// Reserved for V0.2: video streaming.
+        /// The device can share its screen as H.264 video.
         VIDEO = 1 << 8 => "video",
-        /// Reserved for V0.2: keyboard and mouse control.
+        /// The device accepts keyboard and mouse events.
         INPUT = 1 << 9 => "input",
         /// Reserved for V1.0: audio streaming.
         AUDIO = 1 << 10 => "audio",
@@ -186,9 +186,15 @@ flag_set! {
 }
 
 impl Capabilities {
-    /// Capabilities implemented by this build (TS Remote V0.1).
+    /// Capabilities implemented by this build.
     pub const fn current() -> Self {
-        Self(Self::TEXT.0 | Self::DATAGRAM_PROBE.0 | Self::SESSION_RESUME.0)
+        Self(
+            Self::TEXT.0
+                | Self::DATAGRAM_PROBE.0
+                | Self::SESSION_RESUME.0
+                | Self::VIDEO.0
+                | Self::INPUT.0,
+        )
     }
 }
 
@@ -200,9 +206,9 @@ flag_set! {
     Permissions {
         /// The device may open a session to this device.
         INCOMING_SESSION = 1 << 0 => "incoming-session",
-        /// Reserved for V0.2: view the screen.
+        /// The device may view the screen.
         VIEW_SCREEN = 1 << 8 => "view-screen",
-        /// Reserved for V0.2: control keyboard and mouse.
+        /// The device may control keyboard and mouse.
         CONTROL_INPUT = 1 << 9 => "control-input",
         /// Reserved for V1.0: receive system audio.
         AUDIO = 1 << 10 => "audio",
@@ -212,6 +218,14 @@ flag_set! {
         FILE_TRANSFER = 1 << 12 => "file-transfer",
         /// Reserved for V1.0: connect while no user is present.
         UNATTENDED = 1 << 13 => "unattended",
+    }
+}
+
+impl Permissions {
+    /// What a device is allowed to do after it paired with a code shown
+    /// on this device: connect, see the screen and control it.
+    pub const fn granted_by_pairing() -> Self {
+        Self(Self::INCOMING_SESSION.0 | Self::VIEW_SCREEN.0 | Self::CONTROL_INPUT.0)
     }
 }
 
@@ -301,12 +315,19 @@ mod tests {
     #[test]
     fn current_capabilities_exclude_future_features() {
         let current = Capabilities::current();
-        assert!(current.contains(Capabilities::TEXT));
-        assert!(current.contains(Capabilities::DATAGRAM_PROBE));
-        assert!(current.contains(Capabilities::SESSION_RESUME));
-        for future in [
+        for implemented in [
+            Capabilities::TEXT,
+            Capabilities::DATAGRAM_PROBE,
+            Capabilities::SESSION_RESUME,
             Capabilities::VIDEO,
             Capabilities::INPUT,
+        ] {
+            assert!(
+                current.contains(implemented),
+                "{implemented} is implemented"
+            );
+        }
+        for future in [
             Capabilities::AUDIO,
             Capabilities::CLIPBOARD,
             Capabilities::FILE_TRANSFER,
@@ -316,6 +337,9 @@ mod tests {
                 "{future} must not be announced yet"
             );
         }
+        let granted = Permissions::granted_by_pairing();
+        assert!(granted.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT));
+        assert!(!granted.contains(Permissions::FILE_TRANSFER));
     }
 
     #[test]

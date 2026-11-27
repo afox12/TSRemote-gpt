@@ -242,10 +242,11 @@ impl Capturer {
         width: u32,
         height: u32,
     ) -> Result<ID3D11Texture2D, CaptureError> {
-        if let Some((texture, w, h)) = &self.staging {
-            if *w == width && *h == height {
-                return Ok(texture.clone());
-            }
+        if let Some((texture, w, h)) = &self.staging
+            && *w == width
+            && *h == height
+        {
+            return Ok(texture.clone());
         }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
@@ -406,7 +407,12 @@ mod tests {
         );
         // A real desktop is not a single flat colour.
         let first = &frame.data[..4];
-        let varied = frame.data.chunks_exact(4).any(|px| px[..3] != first[..3]);
+        let varied = frame
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[..3] != first[..3]);
         println!(
             "captured {}x{} from {}, {} distinct from the first pixel: {varied}",
             frame.width,
@@ -414,7 +420,9 @@ mod tests {
             display.name,
             frame
                 .data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[..3] != first[..3])
                 .count()
         );

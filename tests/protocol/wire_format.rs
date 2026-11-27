@@ -101,5 +101,5 @@ fn constants() {
     assert_eq!(HEADER_LEN, 32);
     assert_eq!(Version::CURRENT, Version::new(1, 0));
     assert_eq!(tsremote_core::config::DEFAULT_PORT, 49321);
-    assert_eq!(Capabilities::current().bits(), 0b111);
+    assert_eq!(Capabilities::current().bits(), 0b11_0000_0111);
 }

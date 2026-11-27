@@ -215,6 +215,38 @@ mod tests {
                 seq: 1,
                 text: "hello\n世界".into(),
             }),
+            Message::VideoRequest(VideoRequest {
+                display: 0,
+                max_width: 1920,
+                fps: 30,
+                bitrate_kbps: 4000,
+                keyframe: true,
+            }),
+            Message::VideoPacket(VideoPacket {
+                width: 1920,
+                height: 1080,
+                timestamp_us: 123_456,
+                keyframe: true,
+                data: vec![0, 0, 0, 1, 0x65, 9, 9, 9],
+            }),
+            Message::VideoStop(VideoStop {}),
+            Message::InputEvents(InputEvents {
+                events: vec![
+                    crate::input::InputEvent::MouseMove { x: 1, y: 65535 },
+                    crate::input::InputEvent::MouseButton {
+                        button: 0,
+                        down: true,
+                    },
+                    crate::input::InputEvent::MouseWheel { dx: 0, dy: -120 },
+                    crate::input::InputEvent::Key {
+                        vk: 0x41,
+                        down: true,
+                    },
+                    crate::input::InputEvent::Text {
+                        text: "你好".into(),
+                    },
+                ],
+            }),
             Message::Error(ErrorMessage::fatal(
                 ErrorCode::NOT_PAIRED,
                 "device is not paired",
@@ -347,7 +379,7 @@ mod tests {
 
     #[test]
     fn reserved_and_unknown_types_are_rejected() {
-        for raw in [reserved::VIDEO_PACKET, reserved::FILE_TRANSFER, 0x7abc] {
+        for raw in [reserved::AUDIO_PACKET, reserved::FILE_TRANSFER, 0x7abc] {
             let header = FrameHeader {
                 version: Version::CURRENT,
                 message_type: raw,

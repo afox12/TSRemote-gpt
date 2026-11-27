@@ -23,6 +23,7 @@ pub mod error;
 pub mod extension;
 pub mod frame;
 pub mod header;
+pub mod input;
 pub mod limits;
 pub mod message;
 pub mod types;

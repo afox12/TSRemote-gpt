@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use tsremote_core::{DeviceId, SessionId};
 
 use crate::error::ProtocolError;
+use crate::input::{InputEvent, MAX_EVENTS};
 use crate::limits::{
     MAX_CONTROL_PAYLOAD, MAX_DEVICE_NAME_BYTES, MAX_DEVICE_NAME_CHARS, MAX_HANDSHAKE_PAYLOAD,
     MAX_PLATFORM_BYTES, MAX_REASON_BYTES, MAX_SMALL_PAYLOAD, MAX_SPAKE_MESSAGE_BYTES,
-    MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES,
+    MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES, MAX_VIDEO_DATA, MAX_VIDEO_PAYLOAD,
 };
 use crate::types::{Capabilities, CloseReason, ErrorCode, Permissions};
 use crate::version::Version;
@@ -38,24 +39,22 @@ pub enum MessageType {
     Heartbeat = 0x0040,
     HeartbeatResponse = 0x0041,
     Text = 0x0050,
+    VideoRequest = 0x0100,
+    VideoPacket = 0x0101,
+    VideoStop = 0x0102,
+    InputEvents = 0x0110,
     Error = 0x00FF,
 }
 
 /// Message types reserved for later versions. They are recognised so that a
 /// peer sending them gets a precise error, but they are not implemented.
 pub mod reserved {
-    pub const VIDEO_CONFIG: u16 = 0x0100;
-    pub const VIDEO_PACKET: u16 = 0x0101;
-    pub const INPUT_EVENT: u16 = 0x0110;
     pub const AUDIO_PACKET: u16 = 0x0120;
     pub const CLIPBOARD_DATA: u16 = 0x0130;
     pub const FILE_TRANSFER: u16 = 0x0140;
 
     /// All reserved type numbers with their names.
-    pub const ALL: [(u16, &str); 6] = [
-        (VIDEO_CONFIG, "VideoConfig"),
-        (VIDEO_PACKET, "VideoPacket"),
-        (INPUT_EVENT, "InputEvent"),
+    pub const ALL: [(u16, &str); 3] = [
         (AUDIO_PACKET, "AudioPacket"),
         (CLIPBOARD_DATA, "ClipboardData"),
         (FILE_TRANSFER, "FileTransfer"),
@@ -68,7 +67,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 15] = [
+    pub const ALL: [MessageType; 19] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -83,6 +82,10 @@ impl MessageType {
         MessageType::Heartbeat,
         MessageType::HeartbeatResponse,
         MessageType::Text,
+        MessageType::VideoRequest,
+        MessageType::VideoPacket,
+        MessageType::VideoStop,
+        MessageType::InputEvents,
         MessageType::Error,
     ];
 
@@ -106,6 +109,10 @@ impl MessageType {
             MessageType::Heartbeat => "Heartbeat",
             MessageType::HeartbeatResponse => "HeartbeatResponse",
             MessageType::Text => "Text",
+            MessageType::VideoRequest => "VideoRequest",
+            MessageType::VideoPacket => "VideoPacket",
+            MessageType::VideoStop => "VideoStop",
+            MessageType::InputEvents => "InputEvents",
             MessageType::Error => "Error",
         }
     }
@@ -114,7 +121,8 @@ impl MessageType {
     pub const fn max_body_len(self) -> u32 {
         match self {
             MessageType::Heartbeat | MessageType::HeartbeatResponse => MAX_SMALL_PAYLOAD,
-            MessageType::Text => MAX_CONTROL_PAYLOAD,
+            MessageType::Text | MessageType::InputEvents => MAX_CONTROL_PAYLOAD,
+            MessageType::VideoPacket => MAX_VIDEO_PAYLOAD,
             _ => MAX_HANDSHAKE_PAYLOAD,
         }
     }
@@ -287,6 +295,45 @@ pub struct Text {
     pub text: String,
 }
 
+/// Asks the controlled device to share its screen, or changes the
+/// parameters of a running stream. Sent on the control stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoRequest {
+    /// Index of the display to share (0 = primary).
+    pub display: u8,
+    /// Pictures wider than this are shrunk by an integer factor.
+    pub max_width: u16,
+    /// Frame rate limit (1-60).
+    pub fps: u8,
+    /// Target bit rate in kbit/s.
+    pub bitrate_kbps: u32,
+    /// Start with (or insert) a picture that decodes on its own.
+    pub keyframe: bool,
+}
+
+/// One encoded picture, sent on the video stream of the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoPacket {
+    /// Visible size of the picture in pixels.
+    pub width: u16,
+    pub height: u16,
+    /// Capture time on the sender's clock, in microseconds.
+    pub timestamp_us: u64,
+    pub keyframe: bool,
+    /// H.264 Annex B byte stream of the picture.
+    pub data: Vec<u8>,
+}
+
+/// Ends screen sharing. Sent by either side on the control stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStop {}
+
+/// Keyboard and mouse events for the controlled device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputEvents {
+    pub events: Vec<InputEvent>,
+}
+
 /// Reports a failure. When `fatal` is set the sender closes the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorMessage {
@@ -344,6 +391,10 @@ pub enum Message {
     Heartbeat(Heartbeat),
     HeartbeatResponse(HeartbeatResponse),
     Text(Text),
+    VideoRequest(VideoRequest),
+    VideoPacket(VideoPacket),
+    VideoStop(VideoStop),
+    InputEvents(InputEvents),
     Error(ErrorMessage),
 }
 
@@ -464,6 +515,10 @@ impl Message {
             Message::Heartbeat(_) => MessageType::Heartbeat,
             Message::HeartbeatResponse(_) => MessageType::HeartbeatResponse,
             Message::Text(_) => MessageType::Text,
+            Message::VideoRequest(_) => MessageType::VideoRequest,
+            Message::VideoPacket(_) => MessageType::VideoPacket,
+            Message::VideoStop(_) => MessageType::VideoStop,
+            Message::InputEvents(_) => MessageType::InputEvents,
             Message::Error(_) => MessageType::Error,
         }
     }
@@ -520,10 +575,46 @@ impl Message {
                 Ok(())
             }
             Message::Error(m) => check_reason("message", &m.message),
+            Message::VideoRequest(m) => {
+                if m.fps == 0 || m.fps > 60 {
+                    return Err(ProtocolError::InvalidField {
+                        field: "fps",
+                        reason: "must be between 1 and 60",
+                    });
+                }
+                if m.max_width < 320 || m.bitrate_kbps < 100 || m.bitrate_kbps > 100_000 {
+                    return Err(ProtocolError::InvalidField {
+                        field: "max_width / bitrate_kbps",
+                        reason: "out of range",
+                    });
+                }
+                Ok(())
+            }
+            Message::VideoPacket(m) => {
+                check_len("data", m.data.len(), MAX_VIDEO_DATA)?;
+                if m.data.is_empty() || m.width < 16 || m.height < 16 {
+                    return Err(ProtocolError::InvalidField {
+                        field: "width / height / data",
+                        reason: "empty picture",
+                    });
+                }
+                Ok(())
+            }
+            Message::InputEvents(m) => {
+                check_len("events", m.events.len(), MAX_EVENTS)?;
+                if m.events.is_empty() || !m.events.iter().all(InputEvent::is_valid) {
+                    return Err(ProtocolError::InvalidField {
+                        field: "events",
+                        reason: "empty or malformed input event",
+                    });
+                }
+                Ok(())
+            }
             Message::AuthRequest(_)
             | Message::AuthResponse(_)
             | Message::PairConfirm(_)
             | Message::PairComplete(_)
+            | Message::VideoStop(_)
             | Message::Heartbeat(_)
             | Message::HeartbeatResponse(_) => Ok(()),
         }
@@ -547,6 +638,10 @@ impl Message {
             Message::Heartbeat(m) => encode_body(m),
             Message::HeartbeatResponse(m) => encode_body(m),
             Message::Text(m) => encode_body(m),
+            Message::VideoRequest(m) => encode_body(m),
+            Message::VideoPacket(m) => encode_body(m),
+            Message::VideoStop(m) => encode_body(m),
+            Message::InputEvents(m) => encode_body(m),
             Message::Error(m) => encode_body(m),
         }?;
         let max = self.message_type().max_body_len();
@@ -583,6 +678,10 @@ impl Message {
             MessageType::Heartbeat => Message::Heartbeat(decode_body(body)?),
             MessageType::HeartbeatResponse => Message::HeartbeatResponse(decode_body(body)?),
             MessageType::Text => Message::Text(decode_body(body)?),
+            MessageType::VideoRequest => Message::VideoRequest(decode_body(body)?),
+            MessageType::VideoPacket => Message::VideoPacket(decode_body(body)?),
+            MessageType::VideoStop => Message::VideoStop(decode_body(body)?),
+            MessageType::InputEvents => Message::InputEvents(decode_body(body)?),
             MessageType::Error => Message::Error(decode_body(body)?),
         };
         message.validate()?;

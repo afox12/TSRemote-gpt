@@ -49,3 +49,9 @@ pub const MAX_EXTENSION_DATA: usize = 1024;
 /// Tailscale's tunnel MTU is 1280 bytes; QUIC over it leaves a little under
 /// 1200 bytes for an unreliable datagram.
 pub const MAX_DATAGRAM_PAYLOAD: usize = 1100;
+
+/// Largest encoded picture carried in one `VideoPacket`.
+pub const MAX_VIDEO_DATA: usize = 1_000_000;
+
+/// Upper bound of a `VideoPacket` body (picture plus a small header).
+pub const MAX_VIDEO_PAYLOAD: u32 = MAX_VIDEO_DATA as u32 + 64;

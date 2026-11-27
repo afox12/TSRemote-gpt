@@ -282,8 +282,8 @@ impl H264Encoder {
     pub fn new(config: EncoderConfig) -> Result<Self> {
         if config.width < 64
             || config.height < 64
-            || config.width % 2 != 0
-            || config.height % 2 != 0
+            || !config.width.is_multiple_of(2)
+            || !config.height.is_multiple_of(2)
         {
             return Err(CodecError::Invalid(format!(
                 "picture size {}x{} must be even and at least 64x64",

@@ -619,7 +619,7 @@ pub(crate) async fn server_authenticate(
             let existing = params.trust.get(&peer_id);
             let permissions = existing
                 .map_or(Permissions::NONE, |d| d.permissions)
-                .union(Permissions::INCOMING_SESSION);
+                .union(Permissions::granted_by_pairing());
             let device = TrustedDevice {
                 device_id: peer_id,
                 name: peer.name.clone(),

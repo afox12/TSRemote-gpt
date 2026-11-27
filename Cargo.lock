@@ -2931,6 +2931,11 @@ dependencies = [
 [[package]]
 name = "tsremote-input"
 version = "0.1.0"
+dependencies = [
+ "tracing",
+ "tsremote-protocol",
+ "windows",
+]
 
 [[package]]
 name = "tsremote-ipc"
