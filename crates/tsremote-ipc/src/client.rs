@@ -12,6 +12,7 @@ use tsremote_platform::pipe::{self, ConnectError};
 
 use crate::codec::{CodecError, MessageReader, MessageWriter};
 use crate::control::{ClientMessage, Event, IpcError, Request, Response, ServerMessage};
+use crate::media::VideoFrameMsg;
 
 /// Why a request could not be completed.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +60,7 @@ pub struct ControlClient {
     pending: Pending,
     next_id: AtomicU64,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
+    video: Mutex<Option<mpsc::UnboundedReceiver<(u64, VideoFrameMsg)>>>,
     reader_task: tokio::task::JoinHandle<()>,
 }
 
@@ -73,16 +75,19 @@ impl ControlClient {
         let (read, write) = tokio::io::split(pipe);
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (video_tx, video_rx) = mpsc::unbounded_channel();
         let reader_task = tokio::spawn(read_loop(
             MessageReader::new(read),
             pending.clone(),
             event_tx,
+            video_tx,
         ));
         Ok(Self {
             writer: Mutex::new(MessageWriter::new(write)),
             pending,
             next_id: AtomicU64::new(1),
             events: Mutex::new(Some(event_rx)),
+            video: Mutex::new(Some(video_rx)),
             reader_task,
         })
     }
@@ -135,6 +140,15 @@ impl ControlClient {
     }
 }
 
+impl ControlClient {
+    /// The pictures the service sends on this connection after
+    /// [`Request::StartVideo`], with the session they belong to. Can be
+    /// taken once.
+    pub async fn take_video(&self) -> Option<mpsc::UnboundedReceiver<(u64, VideoFrameMsg)>> {
+        self.video.lock().await.take()
+    }
+}
+
 impl Drop for ControlClient {
     fn drop(&mut self) {
         self.reader_task.abort();
@@ -145,6 +159,7 @@ async fn read_loop(
     mut reader: MessageReader<ReadHalf<NamedPipeClient>>,
     pending: Pending,
     events: mpsc::UnboundedSender<Event>,
+    video: mpsc::UnboundedSender<(u64, VideoFrameMsg)>,
 ) {
     loop {
         match reader.read::<ServerMessage>().await {
@@ -160,6 +175,9 @@ async fn read_loop(
             }
             Ok(ServerMessage::Event { event }) => {
                 let _ = events.send(*event);
+            }
+            Ok(ServerMessage::Video { local_id, frame }) => {
+                let _ = video.send((local_id, frame));
             }
             Err(e) => {
                 if !matches!(e, CodecError::Closed) {

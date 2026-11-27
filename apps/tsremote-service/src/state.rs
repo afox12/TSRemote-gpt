@@ -8,11 +8,13 @@ use std::time::Instant;
 use tokio::sync::{Notify, broadcast, watch};
 use tsremote_core::config::BindMode;
 use tsremote_core::{AppPaths, Config};
+use tsremote_ipc::agent::ServiceMessage;
 use tsremote_ipc::control::{
     AgentView, Event, ListenerView, PairingView, SessionView, StatusInfo, TailscaleView,
     TrustedView,
 };
 use tsremote_protocol::Permissions;
+use tsremote_protocol::message::VideoRequest;
 use tsremote_security::{DeviceIdentity, PairingManager, TrustStore, TrustedDevice};
 use tsremote_session::{SessionInfo, SessionManager};
 use tsremote_tailscale::{CachingProvider, ConnectionPath, TailscaleProvider};
@@ -65,6 +67,11 @@ pub(crate) struct Shared {
     /// Signalled when Windows reports a logon, logoff or console change.
     pub session_change: Notify,
     pub activity: watch::Sender<Activity>,
+    /// Capture and input commands for the desktop agent.
+    pub agent_cmd: broadcast::Sender<ServiceMessage>,
+    /// The incoming session whose peer views this device's screen, with
+    /// the parameters it asked for. One viewer at a time.
+    pub capture_target: Mutex<Option<(u64, VideoRequest)>>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

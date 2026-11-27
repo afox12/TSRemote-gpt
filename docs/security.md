@@ -75,6 +75,20 @@ side and the TLS channel binding. Proofs are compared in constant time.
   `incoming-session` permission in the trust store.
 * **Revoke** deletes the device and its secret and immediately ends its
   sessions. **Deny** removes the permission but keeps the pairing.
+* Seeing the screen needs `view-screen`, keyboard and mouse need
+  `control-input`. Pairing grants both together with `incoming-session`:
+  **a paired device can see and control this computer whenever it is
+  reachable, without anyone confirming at the computer.** Pair only
+  devices you would hand your keyboard to.
+* Both are checked by the service for every request, in the direction of
+  the pairing only: the device that showed the code can be controlled,
+  it cannot control the other one.
+* Keyboard and mouse events are performed only for the device that
+  currently views the screen, are never written to a log, and are not
+  visible to other programs on the control pipe.
+* The desktop agent runs with the rights of the logged-on user. It
+  cannot see or operate UAC prompts, the lock screen or windows of
+  elevated programs.
 * With `security.require_tailscale_identity = true` (default) a paired device
   must keep connecting from the Tailscale node it was paired on, and a
   connection is refused when Tailscale cannot be asked (fail closed).

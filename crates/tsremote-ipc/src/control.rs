@@ -5,8 +5,11 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use tsremote_core::DeviceId;
 use tsremote_protocol::Permissions;
+use tsremote_protocol::input::InputEvent;
 use tsremote_session::{RttStats, SessionError, SessionEvent, SessionInfo};
 use tsremote_tailscale::{ConnectionPath, Device};
+
+use crate::media::VideoFrameMsg;
 
 /// A request from a client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +52,23 @@ pub enum Request {
         device: String,
         allowed: bool,
     },
+    /// Asks the remote device of an outgoing session to share its screen.
+    /// Pictures arrive as [`ServerMessage::Video`] on this connection.
+    StartVideo {
+        local_id: u64,
+        max_width: u16,
+        fps: u8,
+        bitrate_kbps: u32,
+    },
+    /// Ends screen sharing on a session.
+    StopVideo {
+        local_id: u64,
+    },
+    /// Sends keyboard and mouse events to the remote device.
+    Input {
+        local_id: u64,
+        events: Vec<InputEvent>,
+    },
     /// Asks the service to push [`Event`]s on this connection.
     Subscribe,
     /// Stops a service running in console mode.
@@ -83,6 +103,9 @@ impl Request {
             Request::Revoke { .. } => "revoke",
             Request::SetIncomingAllowed { .. } => "set_incoming_allowed",
             Request::Subscribe => "subscribe",
+            Request::StartVideo { .. } => "start_video",
+            Request::StopVideo { .. } => "stop_video",
+            Request::Input { .. } => "input",
             Request::Shutdown => "shutdown",
         }
     }
@@ -355,6 +378,11 @@ pub enum ServerMessage {
     Event {
         event: Box<Event>,
     },
+    /// A picture of the remote screen of a session this client views.
+    Video {
+        local_id: u64,
+        frame: VideoFrameMsg,
+    },
 }
 
 impl ServerMessage {
@@ -428,6 +456,17 @@ mod tests {
             },
             Request::Subscribe,
             Request::Shutdown,
+            Request::StartVideo {
+                local_id: 1,
+                max_width: 1920,
+                fps: 30,
+                bitrate_kbps: 4000,
+            },
+            Request::StopVideo { local_id: 1 },
+            Request::Input {
+                local_id: 1,
+                events: vec![InputEvent::MouseMove { x: 1, y: 2 }],
+            },
         ];
         let mut names = std::collections::HashSet::new();
         for request in requests {

@@ -300,3 +300,157 @@ fn command_line_errors_have_distinct_exit_codes() {
         "{help}"
     );
 }
+
+/// Remote desktop from end to end with the real program: device B asks
+/// device A for its screen, receives pictures of this machine's real desktop
+/// that decode, and a key B presses is pressed on A's desktop.
+///
+/// Both devices are processes on this machine talking over the loopback
+/// interface. This says nothing about two machines, Tailscale or a real
+/// network.
+#[test]
+fn one_instance_views_and_controls_the_desktop_of_the_other() {
+    use tsremote_ipc::control::{Request, Response};
+    use tsremote_protocol::input::InputEvent;
+
+    if let Err(e) = tsremote_capture_probe() {
+        assert!(
+            std::env::var_os("TSREMOTE_REQUIRE_DISPLAY").is_none(),
+            "no desktop to capture: {e}"
+        );
+        eprintln!("skipped: no desktop to capture ({e})");
+        return;
+    }
+
+    let a = Service::start("screen-a", true);
+    let b = Service::start("screen-b", false);
+    a.wait_until("the agent attaches", |s| {
+        s.json(&["status"])["agent"]["state"] == "connected"
+    });
+    let code = a.json(&["pair"])["code"].as_str().unwrap().replace(' ', "");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let timeout = Duration::from_secs(30);
+        let pipe = tsremote_core::paths::control_pipe_name(Some(&b.instance));
+        let client = tsremote_ipc::ControlClient::connect(&pipe, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let connect = Request::Connect {
+            target: a.address(),
+            pairing_code: Some(code),
+        };
+        let Response::Session(session) = client.call(connect, timeout).await.unwrap() else {
+            panic!("no session");
+        };
+        let local_id = session.session.local_id;
+
+        // ---- the screen
+        let mut video = client.take_video().await.unwrap();
+        let start = Request::StartVideo {
+            local_id,
+            max_width: 1280,
+            fps: 30,
+            bitrate_kbps: 3000,
+        };
+        client.call(start.clone(), timeout).await.unwrap();
+
+        let mut decoder = tsremote_codec::H264Decoder::new().unwrap();
+        let mut rgba = Vec::new();
+        let (mut received, mut shown) = (0u32, 0u32);
+        let started = Instant::now();
+        // A desktop on which nothing happens produces no pictures. Asking
+        // again makes the device send one that decodes on its own.
+        while received < 20 {
+            assert!(
+                started.elapsed() < Duration::from_secs(40),
+                "only {received} picture(s) arrived"
+            );
+            let Ok(next) = tokio::time::timeout(Duration::from_millis(300), video.recv()).await
+            else {
+                client.call(start.clone(), timeout).await.unwrap();
+                continue;
+            };
+            let (of, frame) = next.expect("the picture channel stays open");
+            assert_eq!(of, local_id);
+            if received == 0 {
+                assert!(frame.keyframe, "the first picture must decode on its own");
+            }
+            received += 1;
+            assert!(frame.width <= 1280 && frame.width >= 320, "{}", frame.width);
+            for picture in decoder.decode(&frame.data, frame.timestamp_us).unwrap() {
+                picture.to_rgba(u32::from(frame.width), u32::from(frame.height), &mut rgba);
+                assert_eq!(
+                    rgba.len(),
+                    usize::from(frame.width) * usize::from(frame.height) * 4
+                );
+                // A real desktop is not one flat colour.
+                let first = &rgba[..3];
+                assert!(
+                    rgba.chunks(4).step_by(97).any(|p| &p[..3] != first),
+                    "the picture is blank"
+                );
+                shown += 1;
+            }
+        }
+        assert!(shown >= 10, "only {shown} of {received} pictures decoded");
+
+        // ---- the keyboard: F24 exists on no keyboard and does nothing.
+        const VK_F24: u16 = 0x87;
+        assert!(!tsremote_input::key_is_down(VK_F24));
+        let press = |down| Request::Input {
+            local_id,
+            events: vec![InputEvent::Key { vk: VK_F24, down }],
+        };
+        client.call(press(true), timeout).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !tsremote_input::key_is_down(VK_F24) {
+            assert!(Instant::now() < deadline, "the key press did not arrive");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        client.call(press(false), timeout).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tsremote_input::key_is_down(VK_F24) {
+            assert!(Instant::now() < deadline, "the key release did not arrive");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // ---- stopping: no more pictures, and input is no longer accepted
+        // by the desktop (only the device that views the screen controls it).
+        client
+            .call(Request::StopVideo { local_id }, timeout)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        while video.try_recv().is_ok() {}
+        client.call(press(true), timeout).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let leaked = tsremote_input::key_is_down(VK_F24);
+        // Whatever happened, do not leave the key pressed.
+        if leaked {
+            tsremote_input::inject(&[InputEvent::Key {
+                vk: VK_F24,
+                down: false,
+            }]);
+        }
+        assert!(
+            !leaked,
+            "input was performed although the screen is not shared"
+        );
+        assert!(
+            video.try_recv().is_err(),
+            "pictures arrived after viewing stopped"
+        );
+    });
+}
+
+/// Whether a desktop can be captured here at all (not in a session without
+/// a display). The capturing itself is done by the agent of service A.
+fn tsremote_capture_probe() -> Result<(), String> {
+    tsremote_capture::Capturer::new(0)
+        .map(drop)
+        .map_err(|e| e.to_string())
+}

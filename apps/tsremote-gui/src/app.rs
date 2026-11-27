@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use tsremote_core::timeutil::format_unix_local;
 use tsremote_ipc::control::{AgentView, DeviceView, ListenerView, SessionView, StatusInfo};
-use tsremote_session::SessionState;
+use tsremote_session::{Direction, SessionState};
 
-use crate::backend::{Backend, Command};
+use crate::backend::{Backend, Command, Quality, Viewing};
+use crate::remote::{self, InputMapper, RateMeter};
 
 const GREEN: Color32 = Color32::from_rgb(64, 160, 88);
 const AMBER: Color32 = Color32::from_rgb(200, 140, 30);
@@ -19,6 +20,8 @@ enum Tab {
     Sessions,
     Paired,
     Log,
+    /// The screen of the device being controlled.
+    Screen,
 }
 
 pub struct App {
@@ -37,6 +40,21 @@ pub struct App {
     install_firewall: bool,
     /// Waiting for a second click on "Uninstall".
     confirm_uninstall: bool,
+    /// Device to control as soon as the service is reachable
+    /// (`tsremote view <device>`).
+    auto_view: Option<String>,
+    /// Session whose remote screen was shown in the previous frame.
+    viewed: Option<u64>,
+    /// The remote picture as drawn.
+    texture: Option<egui::TextureHandle>,
+    /// Translates what happens over the picture into remote input.
+    mapper: InputMapper,
+    meter: RateMeter,
+    /// Index of the chosen entry of [`Quality::PRESETS`].
+    quality: usize,
+    /// Send keyboard and mouse to the remote device (off: only watch).
+    control: bool,
+    fullscreen: bool,
 }
 
 fn millis(micros: Option<u64>) -> String {
@@ -77,7 +95,7 @@ fn device_target(view: &DeviceView) -> String {
 }
 
 impl App {
-    pub fn new(backend: Backend) -> Self {
+    pub fn new(backend: Backend, view: Option<String>) -> Self {
         Self {
             backend,
             tab: Tab::Devices,
@@ -90,7 +108,19 @@ impl App {
             confirm_revoke: None,
             install_firewall: true,
             confirm_uninstall: false,
+            auto_view: view,
+            viewed: None,
+            texture: None,
+            mapper: InputMapper::default(),
+            meter: RateMeter::default(),
+            quality: Quality::DEFAULT_PRESET,
+            control: true,
+            fullscreen: false,
         }
+    }
+
+    fn quality(&self) -> Quality {
+        Quality::PRESETS[self.quality.min(Quality::PRESETS.len() - 1)].1
     }
 
     fn header(&mut self, ui: &mut egui::Ui, status: &StatusInfo) {
@@ -249,6 +279,17 @@ impl App {
         let (devices, error) = self
             .backend
             .read(|m| (m.devices.clone(), m.devices_error.clone()));
+        // Sessions this device opened; their remote screen can be shown.
+        let outgoing: Vec<u64> = self.backend.read(|m| {
+            m.sessions
+                .iter()
+                .filter(|s| {
+                    s.session.direction == Direction::Outgoing && s.session.state.is_active()
+                })
+                .map(|s| s.session.local_id)
+                .collect()
+        });
+        let quality = self.quality();
         if let Some(error) = error {
             ui.colored_label(RED, format!("The device list is unavailable: {error}"));
         }
@@ -314,10 +355,42 @@ impl App {
                                 let target = device_target(view);
                                 if let Some(local_id) = view.session_local_id {
                                     ui.label(view.session_state.clone().unwrap_or_default());
+                                    if view.paired
+                                        && ui
+                                            .button(RichText::new("Remote control").strong())
+                                            .clicked()
+                                    {
+                                        self.backend.send(if outgoing.contains(&local_id) {
+                                            Command::StartVideo { local_id, quality }
+                                        } else {
+                                            // That session was opened by the other device.
+                                            Command::Control {
+                                                target: target.clone(),
+                                                quality,
+                                            }
+                                        });
+                                    }
                                     if ui.button("Disconnect").clicked() {
                                         self.backend.send(Command::Disconnect { local_id });
                                     }
                                 } else if view.paired {
+                                    if ui
+                                        .add_enabled(
+                                            d.online,
+                                            egui::Button::new(
+                                                RichText::new("Remote control").strong(),
+                                            ),
+                                        )
+                                        .on_hover_text(
+                                            "Connect and show the screen of this device.",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.backend.send(Command::Control {
+                                            target: target.clone(),
+                                            quality,
+                                        });
+                                    }
                                     if ui
                                         .add_enabled(d.online, egui::Button::new("Connect"))
                                         .clicked()
@@ -405,6 +478,7 @@ impl App {
 
     fn sessions_tab(&mut self, ui: &mut egui::Ui) {
         let sessions: Vec<SessionView> = self.backend.read(|m| m.sessions.clone());
+        let quality = self.quality();
         if sessions.is_empty() {
             ui.weak("No sessions. Connect to a paired device from the Devices tab.");
             return;
@@ -468,11 +542,22 @@ impl App {
                     ui.monospace(millis(s.rtt.avg_micros));
                     ui.label(view.path.to_string());
                     ui.label(s.reconnects.to_string());
-                    if ui.button("Disconnect").clicked() {
-                        self.backend.send(Command::Disconnect {
-                            local_id: s.local_id,
-                        });
-                    }
+                    ui.horizontal(|ui| {
+                        if s.direction == Direction::Outgoing
+                            && s.state.is_active()
+                            && ui.button("View screen").clicked()
+                        {
+                            self.backend.send(Command::StartVideo {
+                                local_id: s.local_id,
+                                quality,
+                            });
+                        }
+                        if ui.button("Disconnect").clicked() {
+                            self.backend.send(Command::Disconnect {
+                                local_id: s.local_id,
+                            });
+                        }
+                    });
                     ui.end_row();
                 }
             });
@@ -492,6 +577,201 @@ impl App {
             });
             ui.weak("Received messages appear in the Log tab.");
         }
+    }
+
+    /// Sends keyboard and mouse events to the device whose screen is shown.
+    fn send_input(&self, local_id: u64, events: Vec<tsremote_protocol::input::InputEvent>) {
+        if !events.is_empty() {
+            self.backend.send(Command::Input { local_id, events });
+        }
+    }
+
+    /// Lets go of every key and button that is held down on the remote
+    /// device.
+    fn release_remote_input(&mut self, local_id: u64) {
+        if self.mapper.holds_anything() {
+            let events = self.mapper.release_all();
+            self.send_input(local_id, events);
+        }
+    }
+
+    /// Follows the remote screen being shown: opens its tab when it appears
+    /// and tidies up when it goes away.
+    fn follow_viewing(&mut self, ui: &egui::Ui, viewing: Option<&Viewing>) {
+        let current = viewing.map(|v| v.local_id);
+        if current == self.viewed {
+            return;
+        }
+        self.viewed = current;
+        self.mapper = InputMapper::default();
+        self.meter = RateMeter::default();
+        self.texture = None;
+        match current {
+            Some(_) => self.tab = Tab::Screen,
+            None => {
+                if self.tab == Tab::Screen {
+                    self.tab = Tab::Devices;
+                }
+                if self.fullscreen {
+                    self.fullscreen = false;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+            }
+        }
+    }
+
+    fn screen_tab(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
+        let local_id = viewing.local_id;
+        let info = self
+            .backend
+            .screen_info()
+            .filter(|info| info.local_id == local_id);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&viewing.peer);
+            if let Some(info) = &info {
+                self.meter.update(info.pictures, info.bytes);
+                if info.width > 0 {
+                    ui.weak(format!(
+                        "{}x{}   {:.0} fps   {:.0} kbit/s",
+                        info.width, info.height, self.meter.fps, self.meter.kbps
+                    ));
+                }
+            }
+            ui.separator();
+            let current = Quality::PRESETS
+                .iter()
+                .find(|(_, quality)| *quality == viewing.quality)
+                .map_or("Custom", |(name, _)| *name);
+            egui::ComboBox::from_id_salt("quality")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (index, (name, quality)) in Quality::PRESETS.iter().enumerate() {
+                        if ui
+                            .selectable_label(*quality == viewing.quality, *name)
+                            .clicked()
+                            && *quality != viewing.quality
+                        {
+                            self.quality = index;
+                            self.backend.send(Command::StartVideo {
+                                local_id,
+                                quality: *quality,
+                            });
+                        }
+                    }
+                });
+            if ui
+                .checkbox(&mut self.control, "Keyboard and mouse")
+                .on_hover_text(
+                    "Off: only watch. On: what you type and click here goes to the remote device.",
+                )
+                .changed()
+                && !self.control
+            {
+                self.release_remote_input(local_id);
+            }
+            ui.add_enabled_ui(self.control, |ui| {
+                ui.menu_button("Send keys", |ui| {
+                    // Combinations that Windows keeps for this computer.
+                    let combinations: [(&str, &[u16]); 6] = [
+                        ("Windows key", &[remote::VK_LWIN]),
+                        ("Alt + Tab", &[remote::VK_ALT_L, remote::VK_TAB]),
+                        ("Alt + F4", &[remote::VK_ALT_L, remote::VK_F4]),
+                        (
+                            "Ctrl + Shift + Esc (Task Manager)",
+                            &[remote::VK_CONTROL_L, remote::VK_SHIFT_L, remote::VK_ESCAPE],
+                        ),
+                        ("Windows + D (show desktop)", &[remote::VK_LWIN, 0x44]),
+                        ("Print Screen", &[remote::VK_SNAPSHOT]),
+                    ];
+                    for (name, keys) in combinations {
+                        if ui.button(name).clicked() {
+                            self.send_input(local_id, remote::chord(keys));
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if ui
+                .selectable_label(self.fullscreen, "Full screen")
+                .clicked()
+            {
+                self.fullscreen = !self.fullscreen;
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            if ui.button("Stop viewing").clicked() {
+                self.release_remote_input(local_id);
+                self.backend.send(Command::StopVideo { local_id });
+            }
+        });
+
+        // The newest picture becomes the texture that is drawn.
+        if let Some((picture_of, image)) = self.backend.take_picture()
+            && picture_of == local_id
+        {
+            match &mut self.texture {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ui.ctx().load_texture(
+                        "remote-screen",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+
+        let (area, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, 0.0, Color32::from_gray(16));
+        let Some(texture) = &self.texture else {
+            let text = match info.and_then(|info| info.error) {
+                Some(error) => format!("The picture cannot be shown: {error}"),
+                None => "Waiting for the first picture...".to_owned(),
+            };
+            painter.text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(16.0),
+                Color32::from_gray(190),
+            );
+            return;
+        };
+        // As large as fits, keeping the shape of the remote display.
+        let size = texture.size_vec2();
+        let scale = (area.width() / size.x).min(area.height() / size.y);
+        let picture = egui::Rect::from_center_size(area.center(), size * scale);
+        painter.image(
+            texture.id(),
+            picture,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        if !self.control {
+            return;
+        }
+        // The picture keeps the keyboard: Tab, arrows and Escape belong to
+        // the remote device and must not move the focus in this window.
+        ui.memory_mut(|memory| {
+            memory.request_focus(response.id);
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        let events = ui.input(|input| input.events.clone());
+        let events = self.mapper.translate(&events, picture);
+        self.send_input(local_id, events);
     }
 
     fn paired_tab(&mut self, ui: &mut egui::Ui) {
@@ -572,8 +852,27 @@ impl eframe::App for App {
         let (connected, error, status) = self
             .backend
             .read(|m| (m.connected, m.connection_error.clone(), m.status.clone()));
+        if connected
+            && status.is_some()
+            && let Some(target) = self.auto_view.take()
+        {
+            let quality = self.quality();
+            self.backend.send(Command::Control { target, quality });
+        }
+        let viewing = self.backend.read(|m| m.viewing.clone());
+        self.follow_viewing(ui, viewing.as_ref());
+        // Keys must not stay pressed on the remote device while its
+        // picture is not in front.
+        if let Some(viewing) = &viewing
+            && self.tab != Tab::Screen
+        {
+            self.release_remote_input(viewing.local_id);
+        }
+        // In full screen the remote picture gets the whole window.
+        let immersive = self.fullscreen && self.tab == Tab::Screen && viewing.is_some();
+        let mut chrome = !immersive;
 
-        egui::Panel::top("header").show(ui, |ui| {
+        egui::Panel::top("header").show_collapsible(ui, &mut chrome, |ui| {
             ui.add_space(4.0);
             match &status {
                 Some(status) => self.header(ui, status),
@@ -584,7 +883,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
 
-        egui::Panel::bottom("footer").show(ui, |ui| {
+        egui::Panel::bottom("footer").show_collapsible(ui, &mut chrome, |ui| {
             let (busy, notice) = self.backend.read(|m| (m.busy.clone(), m.notice.clone()));
             ui.horizontal_wrapped(|ui| {
                 if let Some(label) = busy.first() {
@@ -666,6 +965,13 @@ impl eframe::App for App {
                     format!("Paired devices ({})", counts.2),
                 );
                 ui.selectable_value(&mut self.tab, Tab::Log, "Log");
+                if let Some(viewing) = &viewing {
+                    ui.selectable_value(
+                        &mut self.tab,
+                        Tab::Screen,
+                        RichText::new(format!("Screen: {}", viewing.peer)).strong(),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Refresh").clicked() {
                         self.backend.send(Command::Refresh);
@@ -678,6 +984,10 @@ impl eframe::App for App {
                 Tab::Sessions => self.sessions_tab(ui),
                 Tab::Paired => self.paired_tab(ui),
                 Tab::Log => self.log_tab(ui),
+                Tab::Screen => match &viewing {
+                    Some(viewing) => self.screen_tab(ui, viewing),
+                    None => self.tab = Tab::Devices,
+                },
             }
         });
     }

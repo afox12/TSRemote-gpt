@@ -45,7 +45,7 @@ fn synthetic(width: u32, height: u32, step: u32) -> Vec<u8> {
 /// Peak signal-to-noise ratio of the RGB channels, in dB.
 fn psnr(bgra: &[u8], rgba: &[u8]) -> f64 {
     let mut error = 0f64;
-    for (a, b) in bgra.as_chunks::<4>().0.iter().zip(rgba.chunks_exact(4)) {
+    for (a, b) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0) {
         for (x, y) in [(a[2], b[0]), (a[1], b[1]), (a[0], b[2])] {
             let d = f64::from(x) - f64::from(y);
             error += d * d;
@@ -199,7 +199,7 @@ fn the_real_desktop_survives_encoding_and_decoding() {
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(rgba.chunks_exact(4))
+        .zip(rgba.as_chunks::<4>().0)
     {
         for c in 0..3 {
             let d = f64::from(a[c]) - f64::from(b[c]);

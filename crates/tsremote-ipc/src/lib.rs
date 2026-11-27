@@ -21,11 +21,13 @@ pub mod agent;
 pub mod client;
 pub mod codec;
 pub mod control;
+pub mod media;
 pub mod server;
 
 pub use client::ControlClient;
 pub use codec::{CodecError, MessageReader, MessageWriter};
 pub use control::{Event, IpcError, Request, Response};
+pub use media::VideoFrameMsg;
 
 /// Version of the local IPC protocol. Clients and service must agree.
 pub const IPC_VERSION: u32 = 1;

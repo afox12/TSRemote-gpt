@@ -17,7 +17,10 @@ use tsremote_ipc::control::{
     AgentView, DeviceView, Event, ListenerView, PairingStarted, Request, Response, SessionView,
     StatusInfo, TrustedView,
 };
+use tsremote_protocol::input::{InputEvent, MAX_EVENTS};
 use tsremote_session::{Direction, SessionEvent};
+
+use crate::remote::{self, DecodeNote, Job, SharedScreen};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -37,6 +40,24 @@ pub enum Command {
     },
     Disconnect {
         local_id: u64,
+    },
+    /// Connect to a paired device and show its screen.
+    Control {
+        target: String,
+        quality: Quality,
+    },
+    /// Show the remote screen of a session, or change the picture settings.
+    StartVideo {
+        local_id: u64,
+        quality: Quality,
+    },
+    StopVideo {
+        local_id: u64,
+    },
+    /// Keyboard and mouse events for the remote device.
+    Input {
+        local_id: u64,
+        events: Vec<InputEvent>,
     },
     SendText {
         local_id: u64,
@@ -66,6 +87,83 @@ pub enum Command {
     },
 }
 
+/// Picture settings asked of the remote device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quality {
+    /// Largest picture width; 0 keeps the size of the remote display.
+    pub max_width: u16,
+    pub fps: u8,
+    pub bitrate_kbps: u32,
+}
+
+impl Quality {
+    /// The choices offered in the window.
+    pub const PRESETS: [(&'static str, Quality); 4] = [
+        (
+            "Smooth (720p)",
+            Quality {
+                max_width: 1280,
+                fps: 30,
+                bitrate_kbps: 2500,
+            },
+        ),
+        (
+            "Balanced (1080p)",
+            Quality {
+                max_width: 1920,
+                fps: 30,
+                bitrate_kbps: 6000,
+            },
+        ),
+        (
+            "Sharp (1440p)",
+            Quality {
+                max_width: 2560,
+                fps: 30,
+                bitrate_kbps: 12_000,
+            },
+        ),
+        (
+            "Original size",
+            Quality {
+                max_width: 0,
+                fps: 30,
+                bitrate_kbps: 20_000,
+            },
+        ),
+    ];
+    /// Index of the preset used unless the user chooses another.
+    pub const DEFAULT_PRESET: usize = 1;
+
+    fn request(self, local_id: u64) -> Request {
+        Request::StartVideo {
+            local_id,
+            max_width: self.max_width,
+            fps: self.fps,
+            bitrate_kbps: self.bitrate_kbps,
+        }
+    }
+}
+
+/// The remote screen being shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Viewing {
+    pub local_id: u64,
+    pub peer: String,
+    pub quality: Quality,
+}
+
+/// Numbers about the remote screen being shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenInfo {
+    pub local_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pictures: u64,
+    pub bytes: u64,
+    pub error: Option<String>,
+}
+
 /// Outcome of the most recent command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -86,6 +184,8 @@ pub struct Model {
     pub trusted: Vec<TrustedView>,
     /// Pairing code obtained by this window, with the time it expires.
     pub pairing: Option<(PairingStarted, Instant)>,
+    /// The session whose remote screen is shown.
+    pub viewing: Option<Viewing>,
     /// Commands currently in progress.
     pub busy: Vec<String>,
     pub notice: Option<Notice>,
@@ -113,12 +213,14 @@ impl Model {
         self.sessions.clear();
         self.trusted.clear();
         self.pairing = None;
+        self.viewing = None;
         self.busy.clear();
     }
 }
 
 type Shared = Arc<Mutex<Model>>;
 type Repaint = Arc<dyn Fn() + Send + Sync>;
+type Jobs = std::sync::mpsc::Sender<Job>;
 
 fn lock(model: &Shared) -> MutexGuard<'_, Model> {
     model
@@ -130,6 +232,7 @@ fn lock(model: &Shared) -> MutexGuard<'_, Model> {
 #[derive(Clone)]
 pub struct Backend {
     model: Shared,
+    screen: SharedScreen,
     commands: mpsc::UnboundedSender<Command>,
 }
 
@@ -140,6 +243,8 @@ impl Backend {
         let model: Shared = Arc::new(Mutex::new(Model::default()));
         let (commands, receiver) = mpsc::unbounded_channel();
         let (thread_model, repaint): (Shared, Repaint) = (model.clone(), Arc::new(repaint));
+        let screen = SharedScreen::default();
+        let thread_screen = screen.clone();
         std::thread::Builder::new()
             .name("tsremote-gui-backend".into())
             .spawn(move || {
@@ -147,12 +252,22 @@ impl Backend {
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(run(thread_model, repaint, receiver, instance)),
+                    Ok(runtime) => runtime.block_on(run(
+                        thread_model,
+                        thread_screen,
+                        repaint,
+                        receiver,
+                        instance,
+                    )),
                     Err(e) => lock(&thread_model).connection_error = Some(e.to_string()),
                 }
             })
             .expect("cannot start the backend thread");
-        Self { model, commands }
+        Self {
+            model,
+            screen,
+            commands,
+        }
     }
 
     /// Reads the model.
@@ -162,6 +277,27 @@ impl Backend {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// Takes the newest picture of the remote screen, if there is one that
+    /// was not taken before.
+    pub fn take_picture(&self) -> Option<(u64, eframe::egui::ColorImage)> {
+        let mut screen = remote::lock_screen(&self.screen);
+        let screen = screen.as_mut()?;
+        Some((screen.local_id, screen.image.take()?))
+    }
+
+    pub fn screen_info(&self) -> Option<ScreenInfo> {
+        remote::lock_screen(&self.screen)
+            .as_ref()
+            .map(|screen| ScreenInfo {
+                local_id: screen.local_id,
+                width: screen.width,
+                height: screen.height,
+                pictures: screen.pictures,
+                bytes: screen.bytes,
+                error: screen.error.clone(),
+            })
     }
 
     pub fn clear_notice(&self) {
@@ -206,6 +342,13 @@ fn describe_event(event: &Event, states: &mut HashMap<u64, String>) -> Option<St
         Event::Session(SessionEvent::Rejected { remote, reason, .. }) => {
             Some(format!("rejected a connection from {remote}: {reason}"))
         }
+        Event::Session(SessionEvent::Notice { local_id, message }) => {
+            Some(format!("session {local_id}: {message}"))
+        }
+        // Shown by the code that follows the remote screen.
+        Event::Session(SessionEvent::VideoStopped { .. }) => None,
+        // Never sent to the window: they concern the desktop agent only.
+        Event::Session(SessionEvent::VideoRequested { .. } | SessionEvent::Input { .. }) => None,
         Event::PathChanged {
             peer_name,
             old,
@@ -324,7 +467,221 @@ async fn refresh(client: &ControlClient, model: &Shared, full: bool) -> Result<(
     Ok(())
 }
 
-async fn execute(client: Arc<ControlClient>, model: Shared, repaint: Repaint, command: Command) {
+/// Records the outcome of a command.
+fn report(model: &Shared, label: &str, result: Result<String, String>) {
+    let mut model = lock(model);
+    model.busy.retain(|b| b != label);
+    let notice = match result {
+        Ok(text) => Notice { ok: true, text },
+        Err(text) => Notice { ok: false, text },
+    };
+    model.log(format!(
+        "{} {}",
+        if notice.ok { "ok:" } else { "failed:" },
+        notice.text
+    ));
+    model.notice = Some(notice);
+}
+
+/// Asks the remote device of a session for its screen (or for other picture
+/// settings when it is shown already).
+async fn view(
+    client: &ControlClient,
+    model: &Shared,
+    repaint: &Repaint,
+    jobs: &Jobs,
+    local_id: u64,
+    quality: Quality,
+) {
+    let label = "Asking for the remote screen...".to_owned();
+    let previous = {
+        let mut model = lock(model);
+        model.busy.push(label.clone());
+        model.viewing.clone()
+    };
+    repaint();
+    // One remote screen at a time.
+    if let Some(previous) = previous.filter(|v| v.local_id != local_id) {
+        let stop = Request::StopVideo {
+            local_id: previous.local_id,
+        };
+        let _ = client.call(stop, REQUEST_TIMEOUT).await;
+        lock(model).viewing = None;
+        let _ = jobs.send(Job::Reset);
+    }
+    let result = client
+        .call(quality.request(local_id), REQUEST_TIMEOUT)
+        .await;
+    let _ = refresh(client, model, false).await;
+    let result = match result {
+        Ok(_) => {
+            let mut model = lock(model);
+            let peer = model
+                .sessions
+                .iter()
+                .find(|s| s.session.local_id == local_id)
+                .map(|s| s.session.peer_name.clone())
+                .unwrap_or_default();
+            model.viewing = Some(Viewing {
+                local_id,
+                peer: peer.clone(),
+                quality,
+            });
+            Ok(format!("Showing the screen of {peer}."))
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    report(model, &label, result);
+    repaint();
+}
+
+/// The active session this device opened to `target` (a device name, node
+/// id or address), if there is one.
+fn existing_session(model: &Model, target: &str) -> Option<u64> {
+    let outgoing = |local_id: u64| {
+        model.sessions.iter().any(|s| {
+            s.session.local_id == local_id
+                && s.session.direction == Direction::Outgoing
+                && s.session.state.is_active()
+        })
+    };
+    let by_device = model
+        .devices
+        .iter()
+        .filter(|view| {
+            let d = &view.device;
+            d.stable_id == target
+                || d.name.eq_ignore_ascii_case(target)
+                || d.dns_name.eq_ignore_ascii_case(target)
+                || d.preferred_address()
+                    .is_some_and(|a| a.to_string() == target)
+        })
+        .filter_map(|view| view.session_local_id)
+        .find(|id| outgoing(*id));
+    by_device.or_else(|| {
+        model
+            .sessions
+            .iter()
+            .filter(|s| outgoing(s.session.local_id))
+            .find(|s| {
+                s.session.peer_name.eq_ignore_ascii_case(target)
+                    || s.session
+                        .remote_addr
+                        .is_some_and(|a| a.to_string() == target)
+            })
+            .map(|s| s.session.local_id)
+    })
+}
+
+/// Connects to a device and shows its screen.
+async fn control(
+    client: &ControlClient,
+    model: &Shared,
+    repaint: &Repaint,
+    jobs: &Jobs,
+    target: String,
+    quality: Quality,
+) {
+    // A session this device already opened to that device is used as it is.
+    let _ = refresh(client, model, true).await;
+    let existing = existing_session(&lock(model), &target);
+    if let Some(local_id) = existing {
+        view(client, model, repaint, jobs, local_id, quality).await;
+        return;
+    }
+    let label = format!("Connecting to {target}...");
+    lock(model).busy.push(label.clone());
+    repaint();
+    let connect = Request::Connect {
+        target,
+        pairing_code: None,
+    };
+    match client.call(connect, CONNECT_TIMEOUT).await {
+        Ok(Response::Session(session)) => {
+            lock(model).busy.retain(|b| *b != label);
+            view(
+                client,
+                model,
+                repaint,
+                jobs,
+                session.session.local_id,
+                quality,
+            )
+            .await;
+        }
+        Ok(_) => report(
+            model,
+            &label,
+            Err("unexpected answer from the service".into()),
+        ),
+        Err(e) => report(model, &label, Err(e.to_string())),
+    }
+    repaint();
+}
+
+async fn stop_viewing(
+    client: &ControlClient,
+    model: &Shared,
+    repaint: &Repaint,
+    jobs: &Jobs,
+    local_id: u64,
+) {
+    let _ = client
+        .call(Request::StopVideo { local_id }, REQUEST_TIMEOUT)
+        .await;
+    {
+        let mut model = lock(model);
+        if model
+            .viewing
+            .as_ref()
+            .is_some_and(|v| v.local_id == local_id)
+        {
+            model.viewing = None;
+        }
+    }
+    let _ = jobs.send(Job::Reset);
+    repaint();
+}
+
+/// Sends keyboard and mouse events in the order they were made.
+async fn forward_input(
+    client: Arc<ControlClient>,
+    mut queue: mpsc::UnboundedReceiver<(u64, Vec<InputEvent>)>,
+) {
+    while let Some((local_id, events)) = queue.recv().await {
+        for chunk in events.chunks(MAX_EVENTS) {
+            let request = Request::Input {
+                local_id,
+                events: chunk.to_vec(),
+            };
+            // A session that just ended is not worth a message.
+            let _ = client.call(request, REQUEST_TIMEOUT).await;
+        }
+    }
+}
+
+async fn execute(
+    client: Arc<ControlClient>,
+    model: Shared,
+    repaint: Repaint,
+    jobs: Jobs,
+    command: Command,
+) {
+    let command = match command {
+        Command::Control { target, quality } => {
+            control(&client, &model, &repaint, &jobs, target, quality).await;
+            return;
+        }
+        Command::StartVideo { local_id, quality } => {
+            view(&client, &model, &repaint, &jobs, local_id, quality).await;
+            return;
+        }
+        Command::StopVideo { local_id } => {
+            stop_viewing(&client, &model, &repaint, &jobs, local_id).await;
+            return;
+        }
+        other => other,
+    };
     let (label, request, timeout) = match &command {
         Command::Refresh => {
             let _ = refresh(&client, &model, true).await;
@@ -371,7 +728,13 @@ async fn execute(client: Arc<ControlClient>, model: Shared, repaint: Repaint, co
             REQUEST_TIMEOUT,
         ),
         // Local commands are handled before they get here.
-        Command::StartUserService | Command::InstallService { .. } | Command::UninstallService => {
+        Command::StartUserService
+        | Command::InstallService { .. }
+        | Command::UninstallService
+        | Command::Control { .. }
+        | Command::StartVideo { .. }
+        | Command::StopVideo { .. }
+        | Command::Input { .. } => {
             return;
         }
         Command::StartPairing => (
@@ -478,11 +841,15 @@ async fn execute(client: Arc<ControlClient>, model: Shared, repaint: Repaint, co
 
 async fn run(
     model: Shared,
+    screen: SharedScreen,
     repaint: Repaint,
     mut commands: mpsc::UnboundedReceiver<Command>,
     instance: Option<String>,
 ) {
     let pipe = control_pipe_name(instance.as_deref());
+    // Pictures are decoded on a thread of their own.
+    let (notes_tx, mut notes) = mpsc::unbounded_channel();
+    let jobs = remote::spawn_decoder(screen, repaint.clone(), notes_tx);
     loop {
         // ---- connect -------------------------------------------------------
         let connected = async {
@@ -505,6 +872,7 @@ async fn run(
                         command = commands.recv() => match command {
                             None => return,
                             Some(Command::Refresh) => break,
+                            Some(Command::Input { .. }) => {}
                             Some(command) => {
                                 if run_local(&model, &repaint, &instance, command).is_some() {
                                     lock(&model).notice = Some(Notice {
@@ -532,6 +900,20 @@ async fn run(
         }
         repaint();
 
+        // Pictures of the remote screen go straight to the decoding thread.
+        let video_task = client.take_video().await.map(|mut video| {
+            let jobs = jobs.clone();
+            tokio::spawn(async move {
+                while let Some((local_id, frame)) = video.recv().await {
+                    if jobs.send(Job::Picture(local_id, frame)).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let input_task = tokio::spawn(forward_input(client.clone(), input_rx));
+
         // ---- serve ---------------------------------------------------------
         let mut ticker = tokio::time::interval(REFRESH_INTERVAL);
         let mut tick = 0u32;
@@ -547,6 +929,30 @@ async fn run(
                         if matches!(event, Event::PairingChanged { active: false }) {
                             lock(&model).pairing = None;
                         }
+                        match &event {
+                            Event::Session(SessionEvent::VideoStopped { local_id }) => {
+                                let mut model = lock(&model);
+                                if model.viewing.as_ref().is_some_and(|v| v.local_id == *local_id) {
+                                    let peer = model.viewing.take().map(|v| v.peer).unwrap_or_default();
+                                    model.log(format!("{peer} no longer shares its screen"));
+                                    // Keep the reason, if the remote device gave one.
+                                    if model.notice.as_ref().is_none_or(|n| n.ok) {
+                                        model.notice = Some(Notice {
+                                            ok: false,
+                                            text: format!("{peer} stopped sharing its screen."),
+                                        });
+                                    }
+                                    let _ = jobs.send(Job::Reset);
+                                }
+                            }
+                            Event::Session(SessionEvent::Notice { message, .. }) => {
+                                lock(&model).notice = Some(Notice {
+                                    ok: false,
+                                    text: message.clone(),
+                                });
+                            }
+                            _ => {}
+                        }
                     }
                 },
                 _ = ticker.tick() => {
@@ -554,18 +960,58 @@ async fn run(
                     if let Err(e) = refresh(&client, &model, tick.is_multiple_of(FULL_REFRESH_EVERY)).await {
                         break e.to_string();
                     }
+                    // The session that is being viewed may have ended.
+                    let mut model = lock(&model);
+                    let ended = model.viewing.as_ref().is_some_and(|viewing| {
+                        !model.sessions.iter().any(|s| {
+                            s.session.local_id == viewing.local_id && !s.session.state.is_closed()
+                        })
+                    });
+                    if ended {
+                        model.viewing = None;
+                        let _ = jobs.send(Job::Reset);
+                    }
+                },
+                Some(DecodeNote::NeedKeyframe(local_id)) = notes.recv() => {
+                    let quality = lock(&model)
+                        .viewing
+                        .as_ref()
+                        .filter(|v| v.local_id == local_id)
+                        .map(|v| v.quality);
+                    if let Some(quality) = quality {
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            let _ = client.call(quality.request(local_id), REQUEST_TIMEOUT).await;
+                        });
+                    }
+                    continue;
                 },
                 command = commands.recv() => match command {
                     None => return,
+                    Some(Command::Input { local_id, events }) => {
+                        let _ = input_tx.send((local_id, events));
+                        continue;
+                    }
                     Some(command) => {
                         if let Some(command) = run_local(&model, &repaint, &instance, command) {
-                            tokio::spawn(execute(client.clone(), model.clone(), repaint.clone(), command));
+                            tokio::spawn(execute(
+                                client.clone(),
+                                model.clone(),
+                                repaint.clone(),
+                                jobs.clone(),
+                                command,
+                            ));
                         }
                     }
                 },
             }
             repaint();
         };
+        input_task.abort();
+        if let Some(task) = video_task {
+            task.abort();
+        }
+        let _ = jobs.send(Job::Reset);
         lock(&model).disconnected(reason);
         repaint();
         tokio::time::sleep(RETRY_INTERVAL).await;

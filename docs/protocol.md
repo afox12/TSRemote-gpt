@@ -102,6 +102,10 @@ over after the body are an error.
 | 0x0040 | Heartbeat | both | 256 B |
 | 0x0041 | HeartbeatResponse | both | 256 B |
 | 0x0050 | Text | both | 64 KiB (text ≤ 16 KiB) |
+| 0x0100 | VideoRequest | viewer → sharer | 4 KiB |
+| 0x0101 | VideoPacket | sharer → viewer, on the picture stream | 1 000 064 B (picture ≤ 1 000 000 B) |
+| 0x0102 | VideoStop | both | 4 KiB |
+| 0x0110 | InputEvents | viewer → sharer | 64 KiB (≤ 64 events) |
 | 0x00FF | Error | both | 4 KiB |
 
 C = connecting device, S = accepting device. `PairConfirm`, `PairComplete`,
@@ -111,11 +115,11 @@ two-way payload used to verify V0.1.
 
 Reserved for later versions (recognised and rejected with a precise error):
 
-| Type | Name | | Type | Name |
-|---:|---|---|---:|---|
-| 0x0100 | VideoConfig | | 0x0120 | AudioPacket |
-| 0x0101 | VideoPacket | | 0x0130 | ClipboardData |
-| 0x0110 | InputEvent | | 0x0140 | FileTransfer |
+| Type | Name |
+|---:|---|
+| 0x0120 | AudioPacket |
+| 0x0130 | ClipboardData |
+| 0x0140 | FileTransfer |
 
 ### Field summary
 
@@ -137,6 +141,19 @@ Reserved for later versions (recognised and rejected with a precise error):
   `echo_timestamp_micros`
 * **Text**: `seq` (starts at 1 per direction), `text`
 * **Error**: `code`, `message`, `fatal`
+* **VideoRequest**: `display`, `max_width` (0 = size of the display),
+  `fps`, `bitrate_kbps`, `keyframe` (the next picture must decode on its
+  own). Sent again to change the parameters or to ask for a key frame.
+* **VideoPacket**: `width`, `height`, `timestamp_us`, `keyframe`, `data`
+  (one H.264 picture as an Annex B byte stream; SPS and PPS precede every
+  key frame)
+* **VideoStop**: no fields. Ends screen sharing; also the answer to a
+  request that is not permitted (after a non-fatal `Error`).
+* **InputEvents**: `events`, each one of `MouseMove { x, y }` (0..65535
+  across the shared display), `MouseButton { button, down }` (0 left,
+  1 right, 2 middle), `MouseWheel { dx, dy }` (120 per notch),
+  `Key { vk, down }` (Windows virtual-key code 1..254), `Text { text }`
+  (≤ 256 bytes, no control characters)
 
 Limits: device name ≤ 64 characters, no control characters in names or
 reasons, reason ≤ 512 bytes, SPAKE2 message ≤ 64 bytes.
@@ -164,14 +181,15 @@ TLS handshake; otherwise the connection is rejected (`identity_mismatch`).
 | 0 | text | incoming-session |
 | 1 | datagram-probe | |
 | 2 | session-resume | |
-| 8 | video *(reserved)* | view-screen *(reserved)* |
-| 9 | input *(reserved)* | control-input *(reserved)* |
+| 8 | video | view-screen |
+| 9 | input | control-input |
 | 10 | audio *(reserved)* | audio *(reserved)* |
 | 11 | clipboard *(reserved)* | clipboard *(reserved)* |
 | 12 | file-transfer *(reserved)* | file-transfer *(reserved)* |
 | 13 | | unattended *(reserved)* |
 
-A 1.0 build announces capabilities 0-2 only.
+A 1.0 build announces capabilities 0-2, 8 and 9. Pairing grants the
+permissions incoming-session, view-screen and control-input.
 
 ## Handshake
 
@@ -222,10 +240,29 @@ channel (u8) | flags (u8, 0) | reserved (u16, 0) | sequence (u32) | payload (≤
 | 0x10 | Video | reserved |
 | 0x20 | Audio | reserved |
 
-Probes measure loss on the datagram path, which is what video will use.
-Malformed datagrams are dropped silently.
+Probes measure loss on the datagram path. Malformed datagrams are dropped
+silently.
 
 The payload limit of 1100 bytes fits Tailscale's tunnel MTU of 1280 bytes.
-Video frames will therefore need fragmentation, frame ids, timestamps and a
-policy for late frames; that sub-header is part of V0.2 and **not designed
-here**.
+Datagram channels 0x10 and 0x20 stay reserved: pictures are sent on a
+stream (see below), which needs no fragmentation of its own.
+
+## Screen sharing
+
+Only the device that opened a session (the viewer) may ask for the screen of
+the other (the sharer), and only with the `view-screen` permission.
+
+1. The viewer sends `VideoRequest` on the control stream.
+2. The sharer opens one bidirectional QUIC stream for pictures and writes
+   `VideoPacket` frames on it, in the same framing as the control stream.
+   The viewer accepts such a stream only on a session it opened itself. The
+   first picture is a key frame.
+3. The viewer may send `VideoRequest` again at any time: with other
+   parameters, or with `keyframe` after it lost pictures.
+4. Either side ends sharing with `VideoStop`. A request that is not
+   permitted is answered with a non-fatal `Error` and `VideoStop`; the
+   session stays open.
+
+`InputEvents` are accepted on a session the other device opened, with the
+`control-input` permission, and performed only while that device views the
+screen. Invalid events are ignored one by one.

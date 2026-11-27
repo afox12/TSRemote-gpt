@@ -2,7 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use tsremote_protocol::input::InputEvent;
+use tsremote_protocol::message::VideoRequest;
+
 use crate::control::DesktopView;
+use crate::media::VideoFrameMsg;
 
 /// Messages sent by the desktop agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +25,10 @@ pub enum AgentMessage {
     DesktopChanged { desktop: DesktopView },
     /// Answer to [`ServiceMessage::Ping`].
     Pong { nonce: u64 },
+    /// One encoded picture of the desktop.
+    Video { frame: VideoFrameMsg },
+    /// Screen capture could not start or stopped with an error.
+    CaptureFailed { reason: String },
 }
 
 /// Messages sent by the service.
@@ -42,6 +50,13 @@ pub enum ServiceMessage {
         active_sessions: u32,
         peers: Vec<String>,
     },
+    /// Start sharing the desktop, change the parameters of a running
+    /// capture, or (with `keyframe`) send a picture that decodes on its own.
+    StartCapture { request: VideoRequest },
+    /// Stop sharing the desktop.
+    StopCapture,
+    /// Perform keyboard and mouse events.
+    Input { events: Vec<InputEvent> },
     /// The agent must exit.
     Shutdown { reason: String },
 }

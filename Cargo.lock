@@ -190,6 +190,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2855,8 +2861,11 @@ dependencies = [
  "tokio",
  "tracing",
  "tsremote-agent",
+ "tsremote-capture",
+ "tsremote-codec",
  "tsremote-core",
  "tsremote-gui",
+ "tsremote-input",
  "tsremote-ipc",
  "tsremote-platform",
  "tsremote-protocol",
@@ -2873,9 +2882,13 @@ dependencies = [
  "clap",
  "tokio",
  "tracing",
+ "tsremote-capture",
+ "tsremote-codec",
  "tsremote-core",
+ "tsremote-input",
  "tsremote-ipc",
  "tsremote-platform",
+ "tsremote-protocol",
 ]
 
 [[package]]
@@ -2921,9 +2934,11 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "tokio",
+ "tsremote-codec",
  "tsremote-core",
  "tsremote-ipc",
  "tsremote-platform",
+ "tsremote-protocol",
  "tsremote-service",
  "tsremote-session",
 ]
@@ -2941,6 +2956,7 @@ dependencies = [
 name = "tsremote-ipc"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

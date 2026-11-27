@@ -4,8 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::sync::atomic::Ordering;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
+
+use tsremote_ipc::agent::ServiceMessage;
 use tsremote_ipc::control::Event;
 use tsremote_session::SessionEvent;
 use tsremote_tailscale::{ConnectionPath, TailscaleProvider};
@@ -28,6 +31,60 @@ pub(crate) async fn forward_session_events(
         };
         match event {
             Ok(event) => {
+                // Screen sharing and input are for the desktop agent. Input
+                // in particular must never reach the clients of the control
+                // pipe: it would reveal what the remote user types.
+                let event = match event {
+                    SessionEvent::VideoRequested { local_id, request } => {
+                        if shared.agent_connected.load(Ordering::SeqCst) {
+                            tracing::info!(
+                                session = local_id,
+                                ?request,
+                                "screen sharing requested"
+                            );
+                            *lock(&shared.capture_target) = Some((local_id, request));
+                            let _ = shared
+                                .agent_cmd
+                                .send(ServiceMessage::StartCapture { request });
+                        } else {
+                            tracing::warn!(
+                                session = local_id,
+                                "screen sharing requested but no desktop agent is connected"
+                            );
+                            let manager = shared.manager.clone();
+                            tokio::spawn(async move {
+                                let _ = manager.stop_video(local_id).await;
+                            });
+                        }
+                        continue;
+                    }
+                    SessionEvent::VideoStopped { local_id } => {
+                        let was_target = {
+                            let mut target = lock(&shared.capture_target);
+                            let matches = target.is_some_and(|(id, _)| id == local_id);
+                            if matches {
+                                *target = None;
+                            }
+                            matches
+                        };
+                        if was_target {
+                            tracing::info!(session = local_id, "screen sharing ended");
+                            let _ = shared.agent_cmd.send(ServiceMessage::StopCapture);
+                        }
+                        SessionEvent::VideoStopped { local_id }
+                    }
+                    SessionEvent::Input { local_id, events } => {
+                        // Only the device that currently sees the screen may
+                        // control it.
+                        let viewing =
+                            lock(&shared.capture_target).is_some_and(|(id, _)| id == local_id);
+                        if viewing {
+                            let _ = shared.agent_cmd.send(ServiceMessage::Input { events });
+                        }
+                        continue;
+                    }
+                    other => other,
+                };
                 match &event {
                     SessionEvent::Paired { .. } => shared.emit(Event::TrustChanged),
                     SessionEvent::Updated { session } if session.state.is_closed() => {

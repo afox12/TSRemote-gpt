@@ -35,9 +35,11 @@ done yet**; the current release package only contains this overview.
 reference for video packetisation, timestamps, key-frame recovery, bitrate
 control, loss feedback and low-latency queues.
 
-**Status for V0.1: not used.** No file of that project was copied, translated
-or adapted, and its source was not consulted while writing V0.1, which
-contains no video code at all. TS Remote's network layer, QUIC transport,
+**Status: not used.** No file of that project was copied, translated or
+adapted, and its source was not consulted - also not for the screen sharing
+added on 2026-11-28, which sends whole H.264 pictures on a QUIC stream and
+uses none of that project's techniques (packetisation, loss feedback,
+bit-rate control). TS Remote's network layer, QUIC transport,
 TSRP protocol, pairing, Windows service and GUI are independent work.
 
 Rules for later versions:

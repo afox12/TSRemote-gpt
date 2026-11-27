@@ -3,11 +3,13 @@
 Peer-to-peer remote control for Windows 10/11 over [Tailscale](https://tailscale.com)
 and QUIC, written in Rust. One program, `tsremote.exe`.
 
-> **Status: work in progress.** Connecting, pairing and keeping sessions
-> alive between devices works. **Showing and controlling the remote screen
-> is not implemented yet.** Nothing has been tested between two real
-> computers so far. See [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for
-> exactly what is done and what is verified.
+> **Status: work in progress.** Pairing, sessions, and viewing and
+> controlling the remote screen (keyboard and mouse) work - **verified on
+> one computer only**, between two instances on the loopback interface.
+> Nothing has been tested between two real computers so far. Audio,
+> clipboard and file transfer are not implemented yet. See
+> [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for exactly what is done
+> and what is verified.
 
 ## What it is
 
@@ -30,12 +32,20 @@ and QUIC, written in Rust. One program, `tsremote.exe`.
   allow, deny and revoke paired devices.
 * Sessions with heartbeat, round-trip time, loss probes, text messages in
   both directions, automatic reconnect and resume.
+* **Remote control**: the screen of a paired device in the window (H.264,
+  scaled to fit, full screen), mouse, wheel and keyboard including text
+  of other scripts, a menu for key combinations Windows keeps to itself
+  (Alt+Tab, Windows key, ...), picture quality presets, watch-only mode.
+  `tsremote view <device>` opens the window directly on a device.
 * Runs for the current user without installation, or as a Windows service.
 
 ## Planned (not implemented)
 
-Remote screen, keyboard and mouse control, audio, clipboard, file transfer,
-multiple monitors.
+Audio, clipboard, file transfer, choosing between several monitors,
+hardware video encoders, the remote pointer shape. Known limits of the
+remote screen today: UAC prompts, the lock screen and windows of elevated
+programs can be neither seen nor controlled (see `docs/PROJECT_STATUS.md`,
+ISSUE-015 to ISSUE-019).
 
 ## Requirements
 

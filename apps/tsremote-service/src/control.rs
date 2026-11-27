@@ -1,5 +1,6 @@
 //! The control pipe: requests from the GUI and the CLI.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use tsremote_ipc::control::{
 use tsremote_platform::pipe::PeerIdentity;
 use tsremote_platform::session::active_console_session;
 use tsremote_protocol::Permissions;
-use tsremote_protocol::message::SessionPurpose;
+use tsremote_protocol::message::{SessionPurpose, VideoRequest};
 use tsremote_protocol::types::CloseReason;
 use tsremote_security::{PairingCode, TrustedDevice};
 use tsremote_session::{ConnectRequest, Direction};
@@ -71,6 +72,8 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
 
     let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let mut subscription: Option<tokio::task::JoinHandle<()>> = None;
+    // Sessions whose remote screen this client views.
+    let mut videos: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut shutdown = shared.shutdown.subscribe();
 
     loop {
@@ -104,6 +107,57 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
             );
             let _ = out_tx.send(ServerMessage::reply(id, Err(denied))).await;
             continue;
+        }
+
+        match &request {
+            Request::StartVideo {
+                local_id,
+                max_width,
+                fps,
+                bitrate_kbps,
+            } => {
+                let local_id = *local_id;
+                let video = VideoRequest {
+                    display: 0,
+                    max_width: *max_width,
+                    fps: *fps,
+                    bitrate_kbps: *bitrate_kbps,
+                    keyframe: true,
+                };
+                // Subscribe before asking, so that the first picture is not missed.
+                let result = match shared.manager.subscribe_video(local_id) {
+                    None => Err(IpcError::invalid(format!("there is no session {local_id}"))),
+                    Some(pictures) => match shared.manager.request_video(local_id, video).await {
+                        Ok(()) => {
+                            let task = tokio::spawn(forward_video(
+                                shared.clone(),
+                                local_id,
+                                video,
+                                pictures,
+                                out_tx.clone(),
+                            ));
+                            if let Some(old) = videos.insert(local_id, task) {
+                                old.abort();
+                            }
+                            Ok(Response::Ok)
+                        }
+                        Err(e) => Err(e.into()),
+                    },
+                };
+                let _ = out_tx.send(ServerMessage::reply(id, result)).await;
+                continue;
+            }
+            Request::StopVideo { local_id } => {
+                if let Some(task) = videos.remove(local_id) {
+                    task.abort();
+                }
+                let _ = shared.manager.stop_video(*local_id).await;
+                let _ = out_tx
+                    .send(ServerMessage::reply(id, Ok(Response::Ok)))
+                    .await;
+                continue;
+            }
+            _ => {}
         }
 
         if matches!(request, Request::Subscribe) {
@@ -157,8 +211,54 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
     if let Some(task) = subscription {
         task.abort();
     }
+    // The viewer is gone: stop the remote device from capturing for it.
+    for (local_id, task) in videos {
+        task.abort();
+        let _ = shared.manager.stop_video(local_id).await;
+    }
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+}
+
+/// Forwards the pictures of a session to one control client. After a gap
+/// (the client was too slow) pictures are skipped until the next key frame,
+/// which is requested from the remote device.
+async fn forward_video(
+    shared: Arc<Shared>,
+    local_id: u64,
+    request: VideoRequest,
+    mut pictures: tokio::sync::broadcast::Receiver<Arc<tsremote_protocol::message::VideoPacket>>,
+    out: mpsc::Sender<ServerMessage>,
+) {
+    let mut need_keyframe = true;
+    loop {
+        match pictures.recv().await {
+            Ok(packet) => {
+                if need_keyframe && !packet.keyframe {
+                    continue;
+                }
+                need_keyframe = false;
+                let message = ServerMessage::Video {
+                    local_id,
+                    frame: (&*packet).into(),
+                };
+                if out.send(message).await.is_err() {
+                    break;
+                }
+            }
+            Err(RecvError::Lagged(_)) => {
+                need_keyframe = true;
+                let again = VideoRequest {
+                    keyframe: true,
+                    ..request
+                };
+                if shared.manager.request_video(local_id, again).await.is_err() {
+                    break;
+                }
+            }
+            Err(RecvError::Closed) => break,
+        }
+    }
 }
 
 fn find_trusted(shared: &Shared, query: &str) -> Result<TrustedDevice, IpcError> {
@@ -470,8 +570,14 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
                  `tsremote service stop`",
             )),
         },
+        Request::Input { local_id, events } => {
+            shared.manager.send_input(local_id, events).await?;
+            Ok(Response::Ok)
+        }
         // Handled by the connection loop.
-        Request::Subscribe => Ok(Response::Ok),
+        Request::Subscribe | Request::StartVideo { .. } | Request::StopVideo { .. } => {
+            Ok(Response::Ok)
+        }
     }
 }
 

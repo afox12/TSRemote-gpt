@@ -241,6 +241,8 @@ impl Daemon {
             agent_gone: Notify::new(),
             session_change: Notify::new(),
             activity,
+            agent_cmd: broadcast::channel(256).0,
+            capture_target: Mutex::new(None),
         });
         tracing::info!(
             version = tsremote_core::version::VERSION,

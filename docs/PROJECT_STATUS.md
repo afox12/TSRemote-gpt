@@ -16,7 +16,7 @@ column. It never means more than those tests cover.
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | foundation and single program done; **remote screen not started** |
+| Current work | **remote screen with keyboard and mouse works on one machine** (two instances over loopback). Next: clipboard, file transfer, audio, multiple monitors |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
@@ -28,24 +28,28 @@ column. It never means more than those tests cover.
 |---|---|---:|---|
 | Workspace | PASS | 100% | `cargo clippy/fmt` clean; release build of the single `tsremote.exe` (17 MB) |
 | Core | PASS | 100% | 24 unit tests |
-| Protocol | PASS | 100% (V0.1 scope) | 49 unit tests + 4 golden-vector tests |
+| Protocol | PASS | 100% (control, screen, input) | 50 unit tests + 4 golden-vector tests |
 | Tailscale | PASS (one machine) | 100% | 38 unit tests + 3 tests against the real Tailscale of the dev machine. Path detection for a real direct/DERP/relay peer under traffic: PENDING_TEST |
 | Network (QUIC) | PASS (loopback, own Tailscale address) | 100% | 3 unit + 15 integration tests; 1 test on the real Tailscale interface. Between two devices: PENDING_TEST |
 | Security | PASS | 100% | 45 unit tests (TLS, pairing, auth, DPAPI, trust store) |
-| Session | PASS (loopback) | 100% | 10 unit + 24 integration tests incl. simulated outages. Real network loss between two devices: PENDING_TEST |
+| Session | PASS (loopback) | 100% | 10 unit + 26 integration tests incl. simulated outages, pictures and input between paired devices, and their permissions. Real network loss between two devices: PENDING_TEST |
 | Platform | PASS (non-elevated paths) | 100% | 37 unit tests. Service install/start/stop and CreateProcessAsUser: PENDING_TEST |
-| IPC | PASS | 100% | 12 unit tests + daemon integration tests |
-| Single program | PASS (console mode) | 100% | 3 tests start the real `tsremote.exe` as service, agent and command line tool in separate processes; window start verified by hand |
+| IPC | PASS | 100% | 13 unit tests + daemon integration tests |
+| Single program | PASS (console mode) | 100% | 4 tests start the real `tsremote.exe` as service, agent and command line tool in separate processes; window start verified by hand |
 | Service | PENDING_TEST | 100% | console mode: daemon integration tests + real-process tests. **As an installed Windows service: never run** |
-| Agent | PENDING_TEST | 100% (foundation scope) | console mode: started by the service from the same file, attaches, reports desktop, exits with the service (automated). **Started from session 0: never run** |
-| GUI | PENDING_TEST | 100% (foundation scope) | back end tested against a real daemon; window opens and connects. Start / install / uninstall buttons: start verified by hand, **install and uninstall (UAC) never run**. **Appearance not reviewed by a person** |
+| Agent | PENDING_TEST | attach, desktop report, screen sharing, input | console mode: started by the service from the same file, attaches, reports desktop, exits with the service; capture thread tested against the real desktop (automated). **Started from session 0: never run** |
+| GUI | PENDING_TEST | devices, sessions, pairing, remote screen | back end tested against a real daemon; 11 tests of the keyboard / mouse translation; remote screen seen once in the real window (loopback, see section 5). Start / install / uninstall buttons: start verified by hand, **install and uninstall (UAC) never run**. **Clicking and typing in the window, and its appearance, not tried by a person** |
 | CLI | PASS (console mode) | 100% | 7 unit tests + real-process tests of commands and exit codes; elevated `service` commands never run |
 | Installer | PENDING_TEST | `service install` (copy, register, optional firewall rule), scripts, MSI definition | refuses cleanly without elevation (automated). **Never run elevated; firewall rule never applied; MSI never built** |
-| Capture / Codec / Input / Audio / Transfer | NOT_STARTED | 0% | empty placeholder crates (V0.2 / V1.0) |
+| Capture | PASS (this machine) | one display, DXGI Desktop Duplication | 2 tests against the real desktop (3840x2160). Secure desktop (UAC, lock screen), mode changes, several displays: PENDING_TEST |
+| Codec | PASS (this machine) | H.264, Microsoft software encoder and decoder | 4 unit + 3 round-trip tests (synthetic 42.6 dB; real desktop 4K to 1080p 48.9 dB). Hardware encoders: NOT_STARTED |
+| Input | PASS (this machine) | SendInput: mouse, wheel, keys, text | 5 tests incl. a harmless real injection. Elevated windows and the secure desktop cannot be reached (Windows rule) |
+| Remote screen, end to end | PASS (loopback, one machine) | view + control | real-process test: one `tsremote.exe` views the real desktop of another and presses a key there; input is refused once viewing stops. **Two machines: PENDING_TEST. Latency and behaviour on a real network: not measured** |
+| Audio / Transfer / Clipboard | NOT_STARTED | 0% | empty placeholder crates |
 | GitHub | PASS | 100% | private repository created, both branches pushed, history scanned for secrets |
 | CI (GitHub Actions) | BLOCKED | workflows written | no run has started (account budget); see ISSUE-011 |
 
-Automated tests: **285 passed, 0 failed**, plus 5 tests that need the real
+Automated tests: **318 passed, 0 failed**, plus 5 tests that need the real
 Tailscale of the machine (`#[ignore]` by default) - all 5 passed when last run
 (before the merge into one program; the code they cover did not change).
 
@@ -73,18 +77,31 @@ Tailscale of the machine (`#[ignore]` by default) - all 5 passed when last run
   following Tailscale state and address, control pipe with read/modify
   policy, agent pipe, agent supervision, path monitor, single-instance lock,
   ownership check of the machine data directory.
-* Agent: verifies the pipe server, hello, desktop report, state sync.
-* CLI: status, devices, sessions, trusted, ping, connect, disconnect, send,
-  pair, revoke, allow, deny, watch, service *, diagnostics, shutdown.
+* Agent: verifies the pipe server, hello, desktop report, state sync;
+  screen sharing on a thread of its own (capture, shrink by an integer
+  factor, H.264, frame-rate pacing, key frame on request, back-pressure
+  from the viewer's network); performs keyboard and mouse events.
+* Remote screen: `VideoRequest` / `VideoPacket` / `VideoStop` /
+  `InputEvents`; pictures on a QUIC stream of their own; the service
+  routes pictures agent -> session -> viewer and input the other way;
+  permissions `VIEW_SCREEN` and `CONTROL_INPUT` per paired device; input
+  is accepted only from the device that currently views the screen and
+  is never logged or sent to control-pipe clients.
+* CLI: status, devices, sessions, trusted, ping, connect, view, disconnect,
+  send, pair, revoke, allow, deny, watch, service *, diagnostics, shutdown.
 * GUI: devices, sessions, paired devices, log; pairing, connect, ping,
-  messages, allow/deny, revoke.
+  messages, allow/deny, revoke; **"Remote control"** per device: connects
+  and shows the remote screen scaled to the window, with keyboard, mouse,
+  wheel, typed text of other scripts, a "Send keys" menu (Alt+Tab, Windows
+  key, ...), picture quality presets, watch-only mode and full screen.
+  `tsremote view <device>` opens the window directly on a device.
 * Scripts: build, install, uninstall, start-service, stop-service; WiX
   package definition; three GitHub Actions workflows.
 
 ### Files
 
 Everything in the repository was created in this stage (2026-11-27/28):
-`apps/` (4 executables), `crates/` (13 libraries, 5 of them placeholders),
+`apps/` (1 executable, 3 libraries), `crates/` (13 libraries, 2 of them placeholders),
 `tests/`, `configs/default.toml`, `installer/`, `.github/workflows/`,
 `docs/`, `README.md`, `CLAUDE.md`, `LICENSE`. About 23 600 lines of Rust.
 See `git log` for the per-module commits.
@@ -113,6 +130,12 @@ See `git log` for the per-module commits.
 | Stage gates dropped | the owner wants the finished product, not a stop after each stage. Unverified parts stay marked PENDING |
 | `service install` copies the program to `%ProgramFiles%\TS Remote` and can add a firewall rule (`--firewall`, Tailscale ranges only) | one-click installation from the window; both happen only after the user confirms the UAC prompt |
 | "Start TS Remote" in the window runs the service for the current user | usable without administrator rights |
+| Pictures travel on a reliable QUIC stream, not in datagrams (differs from the brief) | no fragmentation and loss handling of our own; a slow network slows the capture down instead of corrupting pictures. Cost: on a lossy path a lost packet delays the pictures behind it. Revisit after measurements between two machines |
+| Software H.264 (Microsoft encoder / decoder) only for now | works on every Windows 10/11 with the media features; hardware encoders are asynchronous transforms and need another driving loop |
+| Pictures are shrunk by whole factors (box filter) | cheap and sharp; a 4K desktop becomes 1080p. Arbitrary sizes would need a real scaler |
+| Pictures cross the local pipes as base64 in JSON | keeps one message format on the pipes; about 33 % overhead on local memory copies only |
+| Pairing grants viewing and control together | what a remote control tool is for; separate switches per device are planned with the permission page |
+| One viewer per device at a time | a second viewer would fight over the mouse; the newest request wins |
 
 ### Changes made to the development machine
 
@@ -137,7 +160,12 @@ See `git log` for the per-module commits.
 | ISSUE-011 | CI | GitHub Actions cannot start jobs: the account has no Actions budget this month (billing message on both runs) | workflows pushed; both runs ended with 0 steps | not a code problem; the three workflow files are **unverified** until a run actually starts | when the budget is back: push without `[skip ci]` or `gh workflow run ci.yml --ref develop`, fix what the first real run shows |
 | ISSUE-012 | Installer | `tsremote service install` (copy to Program Files, firewall rule via `netsh`) and the window's install / uninstall buttons were never executed | code paths up to the elevation check are tested | needs administrator approval | part of ISSUE-002 |
 | ISSUE-013 | CLI | `tsremote.exe` is a GUI-subsystem program: an interactive PowerShell / cmd prompt returns before its output is complete | documented in README; output works when captured or with `Start-Process -Wait` | inherent to one file for window and command line | none planned; revisit only if it proves annoying |
-| ISSUE-014 | Product | **the remote screen, input, audio, clipboard and file transfer do not exist yet** | - | the main work ahead | roadmap items 3-12 |
+| ISSUE-014 | Product | audio, clipboard, file transfer and the choice between several displays do not exist yet | - | the work ahead | section 6 |
+| ISSUE-015 | Remote screen | the remote mouse pointer is not part of the picture (Desktop Duplication delivers it separately) | - | usable because the local pointer sits at the same place; its shape (text cursor, resize arrows) is not shown | draw the pointer into the picture or send its shape |
+| ISSUE-016 | Remote screen | pointer positions always refer to the primary display; only display 0 is shared | - | wrong on a second display | part of the multi-monitor work |
+| ISSUE-017 | Remote screen | UAC prompts, the lock screen and elevated windows cannot be seen or controlled by an agent in the user session | Windows rule (secure desktop, UIPI) | needs an agent that runs as SYSTEM on the secure desktop | after the installed service is verified (ISSUE-002) |
+| ISSUE-018 | Remote screen | no bit-rate adaptation; fixed presets; latency never measured | - | fine on loopback, unknown on a real network | measure between two machines (ISSUE-001), then adapt to RTT and stream back-pressure |
+| ISSUE-019 | Remote screen | Windows keeps Ctrl+Alt+Del, Win+L and (in a window) Alt+Tab / the Windows key for the local machine | "Send keys" menu sends Alt+Tab, Windows key, Ctrl+Shift+Esc; Ctrl+Alt+Del cannot be injected with SendInput | partly solved | low-level keyboard hook in full screen; Ctrl+Alt+Del needs the SYSTEM agent (ISSUE-017) |
 
 No test is failing.
 
@@ -147,7 +175,7 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 
 | What | Command | Result |
 |---|---|---|
-| Unit and integration tests | `cargo test --workspace` | 285 passed, 0 failed, 5 ignored (after the merge into one program) |
+| Unit and integration tests | `cargo test --workspace` | 318 passed, 0 failed, 5 ignored (with remote screen and input) |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check` | clean |
 | Real Tailscale (this machine) | `cargo test -p tsremote-tailscale --test real_cli -- --ignored` | 3 passed: discovery of the real tailnet (7 peers), whois, ping |
 | Real Tailscale interface | `cargo test -p tsremote-tests --test network -- --ignored` | 2 passed: QUIC handshake on the Tailscale address; no answer on 127.0.0.1 |
@@ -156,6 +184,8 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 | Release, console mode, real Tailscale | `tsremote diagnostics`, `devices`, `connect` | listener on the Tailscale address, agent connected, 8 devices listed; connect to an unpaired peer refused with instructions; connect to a peer without TS Remote times out after 10 s |
 | Local package | `installer\scripts\build.ps1 -Zip` | all checks passed, then `dist\TSRemote-0.1.0-x64.zip`; extracted copy verified (`sha256sum -c`, console-mode start). See `local-package.txt` |
 | Two instances, loopback | see `loopback-two-instances-release.txt` | pairing, wrong code, messages both ways, RTT, ping, one-way permission, restart + reconnect, revoke, single instance |
+| Remote screen, automated | `cargo test -p tsremote --test exe one_instance_views` | two real `tsremote.exe` (loopback): B receives 20 pictures of A's real desktop, they decode and are not blank; F24 pressed by B is down on A's desktop and up again; after "stop" no picture arrives and input is not performed |
+| Remote screen, in the window | release build, instances `demo-a` (agent) and `demo-b`, `tsremote view 127.0.0.1:<port>` | the window showed this machine's desktop: 3840x2160 shrunk to 1920x1080, 29 fps, about 125 kbit/s on a nearly static desktop, correct proportions. Looked at through a reduced capture of the window, not by the owner; clicking and typing in the window not tried |
 
 | Question | Answer |
 |---|---|
@@ -181,20 +211,24 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 
 Development (no waiting):
 
-1. Screen capture in the agent with DXGI Desktop Duplication; test: capture
-   real frames of this machine's desktop.
-2. H.264 encode and decode with Media Foundation; test: round trip of real
-   captured frames.
-3. Video channel: protocol messages, QUIC datagram fragmentation, key-frame
-   request, late-frame drop; agent <-> service frame path.
-4. Remote screen in the window; verify on one machine by viewing this
-   desktop through two loopback instances.
-5. Keyboard and mouse (SendInput) with per-device permission.
-6. Clipboard, file transfer, audio, multiple monitors.
+1. Clipboard (text first) in both directions, with a permission of its own.
+2. File transfer (send and receive, progress, resume) on a stream of its own.
+3. System audio of the controlled device (WASAPI loopback).
+4. Several displays: list, choose, pointer positions per display
+   (ISSUE-016); remote pointer shape (ISSUE-015).
+5. Quality: bit-rate adaptation and measurements (ISSUE-018), hardware
+   encoders, a real scaler.
+6. Permissions page (view / control / clipboard / files per paired device),
+   connection history, icon and version resource (ISSUE-010).
+7. Keyboard hook for system keys in full screen (ISSUE-019).
 
 Verification, as soon as the owner can provide it (does not block the above):
 
-* a look at the window (ISSUE-005);
+* a look at the window and a try of "Remote control" (ISSUE-005). On one
+  PC: `tsremote --instance a service console --loopback --port 49401`,
+  the same with `b` / `49402 --no-agent`, `tsremote --instance a pair`,
+  `tsremote --instance b connect 127.0.0.1:49401 --pair <code>`, then
+  `tsremote --instance b view 127.0.0.1:49401`;
 * approval to install the service on this PC from the window or with
   `tsremote service install --firewall` (ISSUE-002, -003, -012);
 * a second Windows PC in the tailnet for the two-machine scenarios of

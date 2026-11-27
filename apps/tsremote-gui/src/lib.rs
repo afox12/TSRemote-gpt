@@ -8,13 +8,16 @@
 mod app;
 mod backend;
 mod local;
+mod remote;
 
 use eframe::egui;
 
 /// Opens the window and runs until it is closed.
 ///
 /// `instance` selects the service instance to talk to (development).
-pub fn run(instance: Option<String>) -> eframe::Result {
+/// With `view`, the window connects to that device and shows its screen as
+/// soon as the service is reachable.
+pub fn run(instance: Option<String>, view: Option<String>) -> eframe::Result {
     let title = match &instance {
         Some(instance) => format!("TS Remote [{instance}]"),
         None => "TS Remote".to_owned(),
@@ -32,7 +35,7 @@ pub fn run(instance: Option<String>) -> eframe::Result {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let backend = backend::Backend::spawn(instance, move || ctx.request_repaint());
-            Ok(Box::new(app::App::new(backend)))
+            Ok(Box::new(app::App::new(backend, view)))
         }),
     )
 }

@@ -96,6 +96,11 @@ enum Command {
         #[arg(short, long)]
         watch: bool,
     },
+    /// Open the window and show the screen of a paired device.
+    View {
+        /// Device name, Tailscale address or node id.
+        device: String,
+    },
     /// End a session.
     Disconnect {
         /// Session id from `tsremote sessions`.
@@ -276,7 +281,7 @@ fn resolve_instance(explicit: Option<String>) -> anyhow::Result<Option<String>> 
 async fn run(command: Command, ctx: Context_) -> anyhow::Result<()> {
     match command {
         // The long-running roles never reach this function (see `main`).
-        Command::Agent(_) => {
+        Command::Agent(_) | Command::View { .. } => {
             unreachable!("long-running roles are dispatched before the client runtime starts")
         }
         Command::Service(command) => match command {
@@ -527,7 +532,13 @@ fn main() -> ExitCode {
     // Roles that run for the life of the process set up their own runtime.
     let command = match cli.command {
         None => {
-            return match tsremote_gui::run(instance) {
+            return match tsremote_gui::run(instance, None) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => report_error(&anyhow::anyhow!("cannot open the window: {e}")),
+            };
+        }
+        Some(Command::View { device }) => {
+            return match tsremote_gui::run(instance, Some(device)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => report_error(&anyhow::anyhow!("cannot open the window: {e}")),
             };

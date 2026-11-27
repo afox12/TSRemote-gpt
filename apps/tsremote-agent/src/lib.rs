@@ -8,10 +8,12 @@
 //! This crate is a library. The process is `tsremote.exe agent`: the same
 //! file that hosts the service, started by it in another session.
 //!
-//! In V0.1 the agent proves the architecture: it connects, identifies itself,
-//! reports the desktop it can see and stays in sync with the service. Screen
-//! capture, input injection, audio and clipboard are added to this process
-//! in later versions.
+//! The agent does what needs a desktop: it captures and encodes the screen
+//! ([`screen`]) while a paired device views it, and performs the keyboard and
+//! mouse events that device sends. It acts only on orders of the service,
+//! which decides who may view and control.
+
+mod screen;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -19,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
 use tokio::net::windows::named_pipe::NamedPipeClient;
+use tokio::sync::mpsc;
 use tsremote_core::logging::{self, LogOptions};
 use tsremote_core::paths::agent_pipe_name;
 use tsremote_core::{AppPaths, DataScope};
@@ -38,6 +41,9 @@ const CONNECT_WINDOW: Duration = Duration::from_secs(15);
 const DESKTOP_POLL: Duration = Duration::from_secs(2);
 /// The agent exits when the service is silent for this long.
 const SERVICE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
+
+/// Encoded pictures that may wait for the pipe.
+const PICTURE_QUEUE: usize = 2;
 
 /// Exit code used when the service refuses the agent.
 const EXIT_REJECTED: u8 = 2;
@@ -151,15 +157,45 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
         Err(_) => bail!("the service did not answer"),
     }
 
+    // Everything the agent sends goes through one task. The loop below
+    // therefore never waits for the pipe and always keeps reading, whatever
+    // the service is busy with. Pictures wait in a short queue (which slows
+    // the capture down when the viewer's network is slow); everything else
+    // goes first.
+    let (notices, mut notice_queue) = mpsc::unbounded_channel::<AgentMessage>();
+    let (pictures, mut picture_queue) = mpsc::channel::<AgentMessage>(PICTURE_QUEUE);
+    let mut writer_task = tokio::spawn(async move {
+        loop {
+            let message = tokio::select! {
+                biased;
+                message = notice_queue.recv() => message,
+                message = picture_queue.recv() => message,
+            };
+            let Some(message) = message else { break };
+            if writer.write(&message).await.is_err() {
+                break;
+            }
+        }
+    });
+    let screen = screen::ScreenShare::spawn(pictures, notices.clone())
+        .context("cannot start the capture thread")?;
+
     let mut poll = tokio::time::interval(DESKTOP_POLL);
     let mut last_message = Instant::now();
     loop {
         tokio::select! {
+            _ = &mut writer_task => bail!("lost the connection to the service"),
             message = reader.read::<ServiceMessage>() => {
                 last_message = Instant::now();
                 match message {
                     Ok(ServiceMessage::Ping { nonce }) => {
-                        writer.write(&AgentMessage::Pong { nonce }).await.context("cannot answer the service")?;
+                        let _ = notices.send(AgentMessage::Pong { nonce });
+                    }
+                    Ok(ServiceMessage::StartCapture { request }) => screen.start(request),
+                    Ok(ServiceMessage::StopCapture) => screen.stop(),
+                    Ok(ServiceMessage::Input { events }) => {
+                        // Never logged: the events are what the remote user types.
+                        tsremote_input::inject(&events);
                     }
                     Ok(ServiceMessage::State { active_sessions, peers }) => {
                         tracing::info!(active_sessions, ?peers, "service activity changed");
@@ -184,10 +220,7 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                 if current != desktop {
                     desktop = current;
                     tracing::info!(?desktop, "desktop changed");
-                    writer
-                        .write(&AgentMessage::DesktopChanged { desktop })
-                        .await
-                        .context("cannot report the desktop change")?;
+                    let _ = notices.send(AgentMessage::DesktopChanged { desktop });
                 }
             }
         }
@@ -211,6 +244,9 @@ pub fn run(args: AgentArgs, instance: Option<String>) -> ExitCode {
         console: false,
     })
     .ok();
+
+    // Screen sizes and pointer positions must be real pixels.
+    tsremote_input::enable_dpi_awareness();
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

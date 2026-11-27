@@ -488,6 +488,14 @@ pub fn session_event(
                 .map(|d| format!(" [{}]", d.short()))
                 .unwrap_or_default()
         )),
+        SessionEvent::VideoStopped { local_id } => {
+            Some(format!("session {local_id}: screen sharing ended"))
+        }
+        SessionEvent::Notice { local_id, message } => {
+            Some(format!("session {local_id}: {message}"))
+        }
+        // Handled inside the service; never sent to its clients.
+        SessionEvent::VideoRequested { .. } | SessionEvent::Input { .. } => None,
     }
 }
 

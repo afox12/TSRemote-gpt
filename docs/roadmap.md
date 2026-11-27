@@ -10,11 +10,11 @@ state: [PROJECT_STATUS.md](PROJECT_STATUS.md).
 |---|---|---|
 | 1 | Foundation: Tailscale discovery, QUIC, device identity, pairing, sessions, reconnect | implemented; tested on one machine |
 | 2 | One program (`tsremote.exe`): window, service, agent, command line | implemented; tested on one machine |
-| 3 | Screen capture (DXGI Desktop Duplication) in the agent | not started |
-| 4 | H.264 encoding and decoding (Media Foundation, hardware when available) | not started |
-| 5 | Video transport over QUIC datagrams: fragmentation, late-frame drop, key-frame requests, bitrate adaptation | not started |
-| 6 | Remote screen window: display, scaling, full screen | not started |
-| 7 | Keyboard and mouse control (SendInput), including the secure desktop limits | not started |
+| 3 | Screen capture (DXGI Desktop Duplication) in the agent | implemented for one display; tested on this machine's desktop |
+| 4 | H.264 encoding and decoding (Media Foundation) | software encoder and decoder implemented and tested; hardware encoders not started |
+| 5 | Video transport: pictures on a QUIC stream of their own, key-frame requests, back-pressure | implemented; tested on loopback. Bit-rate adaptation not started |
+| 6 | Remote screen window: display, scaling, full screen | implemented; seen working once on one machine, not yet tried by the owner |
+| 7 | Keyboard and mouse control (SendInput) | implemented; tested on one machine. Secure desktop and elevated windows not reachable yet |
 | 8 | Clipboard (text first, then files and images) | not started |
 | 9 | File transfer | not started |
 | 10 | System audio (WASAPI loopback) | not started |
@@ -22,7 +22,7 @@ state: [PROJECT_STATUS.md](PROJECT_STATUS.md).
 | 12 | Unattended access policy, connection history, permission management | not started |
 | 13 | Installer, icon, version resource, code signing | scripts and MSI definition exist; MSI never built |
 
-## Verification still owed for parts 1 and 2
+## Verification still owed for parts 1 to 7
 
 * two real Windows machines: same LAN, different networks, DERP or peer
   relay, real network loss, security scenarios (`docs/testing.md`);

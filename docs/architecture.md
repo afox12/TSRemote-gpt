@@ -93,7 +93,10 @@ apps/tsremote (the executable)
 | `tsremote-network` | QUIC listener / connector / connection, framed streams | forbidden |
 | `tsremote-session` | handshake, authorization, heartbeats, reconnect, resume | forbidden |
 | `tsremote-ipc` | local pipe protocol, client, server loop | forbidden |
-| `tsremote-capture`, `-codec`, `-input`, `-audio`, `-transfer` | **empty placeholders** for V0.2 / V1.0 | - |
+| `tsremote-capture` | DXGI Desktop Duplication: one display as BGRA frames | yes (Direct3D / DXGI) |
+| `tsremote-codec` | H.264 with the Media Foundation software encoder and decoder; BGRA / NV12 / RGBA conversion and shrinking | yes (Media Foundation) |
+| `tsremote-input` | keyboard and mouse events performed with `SendInput` | yes (`SendInput`) |
+| `tsremote-audio`, `-transfer` | **empty placeholders** | - |
 
 Nothing outside `tsremote-tailscale` parses Tailscale output, and nothing
 outside `tsremote-platform` calls Win32.
@@ -146,3 +149,32 @@ audio, clipboard, file transfer, multiple monitors, unattended access policy
 and connection history. The protocol reserves message types, datagram
 channels, capability bits and permission bits for them, but **no code for
 these features exists** and no build announces them.
+
+## Remote screen
+
+```text
+ controlled device                                   controlling device
+ -----------------                                   ------------------
+ agent (user session)                                window
+   capture thread: DXGI -> shrink -> H.264             decode thread: H.264 -> RGBA -> texture
+        | agent pipe (JSON, pictures as base64)             ^ control pipe (same format)
+        v                                                   |
+ service: picture -> session of the viewer  == QUIC ==>  service: session -> viewing client
+ service: input  <-  session of the viewer  <== QUIC ==  service: input from the window
+        | agent pipe
+        v
+ agent: SendInput
+```
+
+* Pictures travel on a QUIC stream of their own, opened by the controlled
+  device; control messages (requests, input, heartbeats) stay on the control
+  stream and are never delayed by pictures.
+* Every queue on the way is short. When the viewer's network is slow the
+  capture thread waits, so the frame rate drops instead of a backlog
+  building up. A picture that cannot be delivered within two seconds is
+  dropped and a key frame is requested.
+* The service decides who may view and control (`view-screen` and
+  `control-input` of the paired device); the agent only follows the service.
+  Input is performed only for the device that currently views the screen.
+* Input events are never logged and never forwarded to clients of the
+  control pipe.

@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 use tsremote_core::timeutil::unix_now_secs;
 use tsremote_core::version::exe;
@@ -28,6 +29,7 @@ use tsremote_platform::security::current_user_sid;
 use tsremote_platform::session::{
     ChildProcess, SessionUserToken, active_console_session, session_user_name, spawn_as_user,
 };
+use tsremote_protocol::message::VideoRequest;
 
 use crate::daemon::RunMode;
 use crate::state::{ExpectedAgent, Shared, lock};
@@ -38,6 +40,8 @@ const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
 const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// The agent is dropped when it does not answer pings for this long.
 const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a picture may wait for the viewer's network before it is dropped.
+const PICTURE_SEND_LIMIT: Duration = Duration::from_secs(2);
 /// `CREATE_NO_WINDOW`.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -165,6 +169,20 @@ async fn serve_agent(
     };
     shared.set_agent(view(desktop));
 
+    let mut agent_commands = shared.agent_cmd.subscribe();
+    // A viewer may have asked before the agent was (re)connected.
+    let pending = *lock(&shared.capture_target);
+    if let Some((_, request)) = pending {
+        let start = ServiceMessage::StartCapture {
+            request: VideoRequest {
+                keyframe: true,
+                ..request
+            },
+        };
+        if writer.write(&start).await.is_err() {
+            return;
+        }
+    }
     let mut activity = shared.activity.subscribe();
     activity.mark_changed();
     let mut shutdown = shared.shutdown.subscribe();
@@ -177,6 +195,39 @@ async fn serve_agent(
             message = reader.read::<AgentMessage>() => match message {
                 Ok(AgentMessage::Pong { nonce: echoed }) if echoed == nonce => last_pong = Instant::now(),
                 Ok(AgentMessage::Pong { .. }) => {}
+                Ok(AgentMessage::Video { frame }) => {
+                    let target = *lock(&shared.capture_target);
+                    let sender = target.and_then(|(id, _)| shared.manager.video_sender(id));
+                    match (target, sender) {
+                        (Some((_, request)), Some(sender)) => {
+                            // Waiting here slows the agent down when the
+                            // viewer's network cannot keep up.
+                            let sent = tokio::time::timeout(PICTURE_SEND_LIMIT, sender.send(frame.into())).await;
+                            if !matches!(sent, Ok(Ok(()))) {
+                                tracing::debug!("a picture was dropped; asking the agent for a key frame");
+                                let retry = ServiceMessage::StartCapture {
+                                    request: VideoRequest { keyframe: true, ..request },
+                                };
+                                if writer.write(&retry).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        // Nobody is watching (any more).
+                        _ => {
+                            if writer.write(&ServiceMessage::StopCapture).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(AgentMessage::CaptureFailed { reason }) => {
+                    tracing::warn!(%reason, "the desktop agent cannot capture the screen");
+                    let target = lock(&shared.capture_target).take();
+                    if let Some((local_id, _)) = target {
+                        let _ = shared.manager.stop_video(local_id).await;
+                    }
+                }
                 Ok(AgentMessage::DesktopChanged { desktop: changed }) => {
                     desktop = changed;
                     shared.set_agent(view(desktop));
@@ -199,6 +250,17 @@ async fn serve_agent(
                 if writer.write(&ServiceMessage::Ping { nonce }).await.is_err() {
                     break;
                 }
+            },
+            command = agent_commands.recv() => match command {
+                Ok(message) => {
+                    if writer.write(&message).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::debug!(skipped, "commands for the agent were skipped");
+                }
+                Err(RecvError::Closed) => break,
             },
             changed = activity.changed() => {
                 if changed.is_err() {
