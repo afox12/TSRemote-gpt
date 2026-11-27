@@ -55,3 +55,9 @@ pub const MAX_VIDEO_DATA: usize = 1_000_000;
 
 /// Upper bound of a `VideoPacket` body (picture plus a small header).
 pub const MAX_VIDEO_PAYLOAD: u32 = MAX_VIDEO_DATA as u32 + 64;
+
+/// Longest clipboard text that is synchronised, in bytes of UTF-8.
+pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+
+/// Upper bound of a `Clipboard` body.
+pub const MAX_CLIPBOARD_PAYLOAD: u32 = MAX_CLIPBOARD_BYTES as u32 + 16;

@@ -161,6 +161,15 @@ pub enum SessionEvent {
         local_id: u64,
         events: Vec<InputEvent>,
     },
+    /// Text for this device's clipboard (already authorized). Never shown
+    /// or logged.
+    Clipboard {
+        local_id: u64,
+        /// The text comes from the device that controls this one (as
+        /// opposed to the device this one controls).
+        from_controller: bool,
+        text: String,
+    },
     /// The peer reported a problem that does not end the session.
     Notice { local_id: u64, message: String },
 }

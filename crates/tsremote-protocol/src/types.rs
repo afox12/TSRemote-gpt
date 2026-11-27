@@ -178,7 +178,7 @@ flag_set! {
         INPUT = 1 << 9 => "input",
         /// Reserved for V1.0: audio streaming.
         AUDIO = 1 << 10 => "audio",
-        /// Reserved for V1.0: clipboard synchronisation.
+        /// Clipboard text between a device and its viewer.
         CLIPBOARD = 1 << 11 => "clipboard",
         /// Reserved for V1.0: file transfer.
         FILE_TRANSFER = 1 << 12 => "file-transfer",
@@ -193,7 +193,8 @@ impl Capabilities {
                 | Self::DATAGRAM_PROBE.0
                 | Self::SESSION_RESUME.0
                 | Self::VIDEO.0
-                | Self::INPUT.0,
+                | Self::INPUT.0
+                | Self::CLIPBOARD.0,
         )
     }
 }
@@ -212,7 +213,7 @@ flag_set! {
         CONTROL_INPUT = 1 << 9 => "control-input",
         /// Reserved for V1.0: receive system audio.
         AUDIO = 1 << 10 => "audio",
-        /// Reserved for V1.0: clipboard access.
+        /// The device may exchange clipboard text while it views the screen.
         CLIPBOARD = 1 << 11 => "clipboard",
         /// Reserved for V1.0: file transfer.
         FILE_TRANSFER = 1 << 12 => "file-transfer",
@@ -225,7 +226,12 @@ impl Permissions {
     /// What a device is allowed to do after it paired with a code shown
     /// on this device: connect, see the screen and control it.
     pub const fn granted_by_pairing() -> Self {
-        Self(Self::INCOMING_SESSION.0 | Self::VIEW_SCREEN.0 | Self::CONTROL_INPUT.0)
+        Self(
+            Self::INCOMING_SESSION.0
+                | Self::VIEW_SCREEN.0
+                | Self::CONTROL_INPUT.0
+                | Self::CLIPBOARD.0,
+        )
     }
 }
 
@@ -327,18 +333,17 @@ mod tests {
                 "{implemented} is implemented"
             );
         }
-        for future in [
-            Capabilities::AUDIO,
-            Capabilities::CLIPBOARD,
-            Capabilities::FILE_TRANSFER,
-        ] {
+        for future in [Capabilities::AUDIO, Capabilities::FILE_TRANSFER] {
             assert!(
                 !current.contains(future),
                 "{future} must not be announced yet"
             );
         }
         let granted = Permissions::granted_by_pairing();
-        assert!(granted.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT));
+        assert!(current.contains(Capabilities::CLIPBOARD));
+        assert!(granted.contains(
+            Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT | Permissions::CLIPBOARD
+        ));
         assert!(!granted.contains(Permissions::FILE_TRANSFER));
     }
 

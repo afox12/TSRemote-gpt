@@ -241,6 +241,7 @@ impl Daemon {
             agent_gone: Notify::new(),
             session_change: Notify::new(),
             activity,
+            clipboard_in: broadcast::channel(16).0,
             agent_cmd: broadcast::channel(256).0,
             capture_target: Mutex::new(None),
         });

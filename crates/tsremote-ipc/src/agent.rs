@@ -29,6 +29,8 @@ pub enum AgentMessage {
     Video { frame: VideoFrameMsg },
     /// Screen capture could not start or stopped with an error.
     CaptureFailed { reason: String },
+    /// Text was copied on the desktop while its screen is shared.
+    Clipboard { text: String },
 }
 
 /// Messages sent by the service.
@@ -57,6 +59,8 @@ pub enum ServiceMessage {
     StopCapture,
     /// Perform keyboard and mouse events.
     Input { events: Vec<InputEvent> },
+    /// Put this text on the clipboard of the desktop.
+    SetClipboard { text: String },
     /// The agent must exit.
     Shutdown { reason: String },
 }

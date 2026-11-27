@@ -1,0 +1,123 @@
+//! The clipboard functions against a real Windows clipboard that is not the
+//! user's.
+//!
+//! Every window station has a clipboard of its own. This test creates (or
+//! re-opens) a non-interactive window station with one desktop, moves itself
+//! there and works on that clipboard, so whatever the person at this machine
+//! has copied stays untouched. It is a test binary of its own because the window station of
+//! a process is shared by all its threads.
+
+use tsremote_platform::clipboard::{self, TextWatcher};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS,
+    GetProcessWindowStation, SetProcessWindowStation, SetThreadDesktop,
+};
+use windows::core::{PCWSTR, w};
+
+/// `WINSTA_ALL_ACCESS`.
+const WINSTA_ALL_ACCESS: u32 = 0x37F;
+/// `GENERIC_ALL`.
+const GENERIC_ALL: u32 = 0x1000_0000;
+
+#[test]
+fn text_and_watcher_on_a_private_clipboard() {
+    // SAFETY: plain calls with valid arguments. The handles are closed at
+    // the end; the process returns to its original window station first.
+    let (original, station, desktop) = unsafe {
+        let original = GetProcessWindowStation().expect("the current window station");
+        // No name: Windows picks a unique one.
+        let station = CreateWindowStationW(PCWSTR::null(), 0, WINSTA_ALL_ACCESS, None)
+            .expect("a private window station");
+        SetProcessWindowStation(station).expect("switching to the private window station");
+        let desktop = CreateDesktopW(
+            w!("tsremote-test"),
+            PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            GENERIC_ALL,
+            None,
+        )
+        .expect("a desktop in the private window station");
+        SetThreadDesktop(desktop).expect("attaching this thread to the private desktop");
+        (original, station, desktop)
+    };
+
+    // Windows names an unnamed window station after the logon session, so
+    // an earlier run in the same logon session may have used this one.
+    clipboard::clear().unwrap();
+    assert!(clipboard::is_empty());
+    assert_eq!(clipboard::read_text(1024).unwrap(), None);
+
+    let text = "TS Remote clipboard test: 你好, καλημέρα, 🙂\r\nsecond line";
+    let first = clipboard::sequence();
+    clipboard::write_text(text).unwrap();
+    assert_ne!(
+        clipboard::sequence(),
+        first,
+        "the sequence number must change"
+    );
+    assert!(!clipboard::is_empty());
+    assert_eq!(clipboard::read_text(1024).unwrap().as_deref(), Some(text));
+    // Text above the limit is not returned at all.
+    assert_eq!(clipboard::read_text(10).unwrap(), None);
+    // A limit that fits the characters but not their UTF-8 form.
+    assert_eq!(clipboard::read_text(text.len() - 1).unwrap(), None);
+    assert_eq!(
+        clipboard::read_text(text.len()).unwrap().as_deref(),
+        Some(text)
+    );
+
+    // Large text survives unchanged.
+    let large = "0123456789abcdef".repeat(16 * 1024);
+    clipboard::write_text(&large).unwrap();
+    assert_eq!(
+        clipboard::read_text(large.len()).unwrap().as_deref(),
+        Some(large.as_str())
+    );
+
+    clipboard::clear().unwrap();
+    assert!(clipboard::is_empty());
+    assert_eq!(clipboard::read_text(1024).unwrap(), None);
+
+    // The watcher reports what is copied locally, once, and never what it
+    // put on the clipboard itself.
+    clipboard::write_text("already there").unwrap();
+    let mut watcher = TextWatcher::new(1024);
+    assert_eq!(watcher.poll(), None, "existing content is not reported");
+    clipboard::write_text("copied locally").unwrap();
+    assert_eq!(watcher.poll().as_deref(), Some("copied locally"));
+    assert_eq!(watcher.poll(), None);
+    clipboard::write_text("copied locally").unwrap();
+    assert_eq!(watcher.poll(), None, "the same text is not sent twice");
+    watcher.apply("from the other device").unwrap();
+    assert_eq!(watcher.poll(), None, "applied text must not echo");
+    assert_eq!(
+        clipboard::read_text(1024).unwrap().as_deref(),
+        Some("from the other device")
+    );
+    clipboard::write_text("from the other device").unwrap();
+    assert_eq!(watcher.poll(), None);
+    clipboard::write_text("copied again").unwrap();
+    assert_eq!(watcher.poll().as_deref(), Some("copied again"));
+    // Too long for this watcher: neither applied nor reported.
+    assert!(watcher.apply(&"x".repeat(2000)).is_err());
+    clipboard::write_text(&"y".repeat(2000)).unwrap();
+    assert_eq!(watcher.poll(), None);
+    // Two watchers on one clipboard (both devices on one machine) settle
+    // instead of sending the same text back and forth.
+    let mut other = TextWatcher::new(1024);
+    clipboard::write_text("shared").unwrap();
+    let reported = watcher.poll().expect("reported once");
+    other.apply(&reported).unwrap();
+    assert_eq!(watcher.poll(), None);
+    assert_eq!(other.poll(), None);
+
+    clipboard::clear().unwrap();
+
+    // SAFETY: the handles were created above; nothing else uses them.
+    unsafe {
+        SetProcessWindowStation(original).expect("returning to the original window station");
+        let _ = CloseDesktop(desktop);
+        let _ = CloseWindowStation(station);
+    }
+}

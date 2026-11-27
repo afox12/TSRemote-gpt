@@ -1471,3 +1471,104 @@ async fn screen_and_input_need_their_own_permissions() {
         SessionEvent::VideoRequested { .. } | SessionEvent::Input { .. }
     )));
 }
+
+#[tokio::test]
+async fn clipboard_text_flows_both_ways_and_needs_its_permission() {
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let session = viewer.pair_with(&host).await;
+    wait_for("the incoming session", WAIT, || {
+        host.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+
+    // Controller -> controlled device.
+    viewer
+        .manager
+        .send_clipboard(session.local_id, "copied on the viewer 文本".into())
+        .await
+        .unwrap();
+    wait_for("the text at the host", WAIT, || {
+        host.has_event(|e| {
+            matches!(e, SessionEvent::Clipboard { local_id, from_controller: true, text }
+                if *local_id == incoming && text == "copied on the viewer 文本")
+        })
+    })
+    .await;
+
+    // Controlled device -> controller.
+    host.manager
+        .send_clipboard(incoming, "copied on the host".into())
+        .await
+        .unwrap();
+    wait_for("the text at the viewer", WAIT, || {
+        viewer.has_event(|e| {
+            matches!(e, SessionEvent::Clipboard { local_id, from_controller: false, text }
+                if *local_id == session.local_id && text == "copied on the host")
+        })
+    })
+    .await;
+
+    // Malformed text is refused before it is sent; the session survives.
+    assert!(
+        viewer
+            .manager
+            .send_clipboard(session.local_id, String::new())
+            .await
+            .is_err()
+    );
+    assert!(
+        viewer
+            .manager
+            .send_clipboard(session.local_id, "a\0b".into())
+            .await
+            .is_err()
+    );
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+
+    // Without the permission the host ignores what the viewer sends.
+    viewer.manager.close(session.local_id).await.unwrap();
+    wait_for("sessions to end", WAIT, || {
+        host.manager.sessions().is_empty()
+    })
+    .await;
+    assert!(
+        host.trust
+            .set_permissions(
+                &viewer.id(),
+                Permissions::INCOMING_SESSION | Permissions::VIEW_SCREEN
+            )
+            .unwrap()
+    );
+    let second = viewer
+        .manager
+        .connect(viewer.request(host.addr, Some(host.id())))
+        .await
+        .unwrap();
+    assert!(!second.permissions.contains(Permissions::CLIPBOARD));
+    viewer
+        .manager
+        .send_clipboard(second.local_id, "must not arrive".into())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!host.has_event(
+        |e| matches!(e, SessionEvent::Clipboard { text, .. } if text == "must not arrive")
+    ));
+    assert!(
+        viewer
+            .manager
+            .session(second.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+}

@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, RichText};
 use tsremote_core::timeutil::format_unix_local;
 use tsremote_ipc::control::{AgentView, DeviceView, ListenerView, SessionView, StatusInfo};
+use tsremote_platform::clipboard::TextWatcher;
+use tsremote_protocol::limits::MAX_CLIPBOARD_BYTES;
 use tsremote_session::{Direction, SessionState};
 
 use crate::backend::{Backend, Command, Quality, Viewing};
@@ -49,6 +51,8 @@ pub struct App {
     texture: Option<egui::TextureHandle>,
     /// Translates what happens over the picture into remote input.
     mapper: InputMapper,
+    /// Follows the local clipboard while a remote screen is controlled.
+    clipboard: Option<TextWatcher>,
     meter: RateMeter,
     /// Index of the chosen entry of [`Quality::PRESETS`].
     quality: usize,
@@ -112,6 +116,7 @@ impl App {
             viewed: None,
             texture: None,
             mapper: InputMapper::default(),
+            clipboard: None,
             meter: RateMeter::default(),
             quality: Quality::DEFAULT_PRESET,
             control: true,
@@ -606,6 +611,7 @@ impl App {
         self.mapper = InputMapper::default();
         self.meter = RateMeter::default();
         self.texture = None;
+        self.clipboard = None;
         match current {
             Some(_) => self.tab = Tab::Screen,
             None => {
@@ -662,9 +668,9 @@ impl App {
                     }
                 });
             if ui
-                .checkbox(&mut self.control, "Keyboard and mouse")
+                .checkbox(&mut self.control, "Control")
                 .on_hover_text(
-                    "Off: only watch. On: what you type and click here goes to the remote device.",
+                    "Off: only watch. On: what you type and click here goes to the remote device, and copied text is shared between the two clipboards.",
                 )
                 .changed()
                 && !self.control
@@ -753,7 +759,21 @@ impl App {
         );
 
         if !self.control {
+            // Watching only: nothing is exchanged with the remote device.
+            self.clipboard = None;
+            let _ = self.backend.take_remote_clipboard();
             return;
+        }
+        // The clipboards follow each other. Text copied here is sent before
+        // this frame's keys, so that a Ctrl+V finds it there.
+        let watcher = self
+            .clipboard
+            .get_or_insert_with(|| TextWatcher::new(MAX_CLIPBOARD_BYTES));
+        if let Some(text) = self.backend.take_remote_clipboard() {
+            let _ = watcher.apply(&text);
+        }
+        if let Some(text) = watcher.poll() {
+            self.backend.send(Command::Clipboard { local_id, text });
         }
         // The picture keeps the keyboard: Tab, arrows and Escape belong to
         // the remote device and must not move the focus in this window.

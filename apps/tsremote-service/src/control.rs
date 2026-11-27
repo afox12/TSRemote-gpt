@@ -220,9 +220,10 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
 }
 
-/// Forwards the pictures of a session to one control client. After a gap
-/// (the client was too slow) pictures are skipped until the next key frame,
-/// which is requested from the remote device.
+/// Forwards the pictures of a session to one control client, together with
+/// text copied on the remote device. After a gap (the client was too slow)
+/// pictures are skipped until the next key frame, which is requested from the
+/// remote device.
 async fn forward_video(
     shared: Arc<Shared>,
     local_id: u64,
@@ -230,33 +231,54 @@ async fn forward_video(
     mut pictures: tokio::sync::broadcast::Receiver<Arc<tsremote_protocol::message::VideoPacket>>,
     out: mpsc::Sender<ServerMessage>,
 ) {
+    let mut clipboard = shared.clipboard_in.subscribe();
     let mut need_keyframe = true;
     loop {
-        match pictures.recv().await {
-            Ok(packet) => {
-                if need_keyframe && !packet.keyframe {
-                    continue;
+        tokio::select! {
+            picture = pictures.recv() => match picture {
+                Ok(packet) => {
+                    if need_keyframe && !packet.keyframe {
+                        continue;
+                    }
+                    need_keyframe = false;
+                    let message = ServerMessage::Video {
+                        local_id,
+                        frame: (&*packet).into(),
+                    };
+                    if out.send(message).await.is_err() {
+                        break;
+                    }
                 }
-                need_keyframe = false;
-                let message = ServerMessage::Video {
-                    local_id,
-                    frame: (&*packet).into(),
-                };
-                if out.send(message).await.is_err() {
-                    break;
+                Err(RecvError::Lagged(_)) => {
+                    need_keyframe = true;
+                    let again = VideoRequest {
+                        keyframe: true,
+                        ..request
+                    };
+                    if shared
+                        .manager
+                        .request_video(local_id, again)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-            Err(RecvError::Lagged(_)) => {
-                need_keyframe = true;
-                let again = VideoRequest {
-                    keyframe: true,
-                    ..request
-                };
-                if shared.manager.request_video(local_id, again).await.is_err() {
-                    break;
+                Err(RecvError::Closed) => break,
+            },
+            copied = clipboard.recv() => match copied {
+                Ok((of, text)) if of == local_id => {
+                    let message = ServerMessage::Clipboard {
+                        local_id,
+                        text: text.to_string(),
+                    };
+                    if out.send(message).await.is_err() {
+                        break;
+                    }
                 }
-            }
-            Err(RecvError::Closed) => break,
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => break,
+            },
         }
     }
 }
@@ -572,6 +594,10 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
         },
         Request::Input { local_id, events } => {
             shared.manager.send_input(local_id, events).await?;
+            Ok(Response::Ok)
+        }
+        Request::Clipboard { local_id, text } => {
+            shared.manager.send_clipboard(local_id, text).await?;
             Ok(Response::Ok)
         }
         // Handled by the connection loop.

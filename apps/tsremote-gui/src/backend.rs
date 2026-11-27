@@ -59,6 +59,11 @@ pub enum Command {
         local_id: u64,
         events: Vec<InputEvent>,
     },
+    /// Text copied on this device, for the clipboard of the remote device.
+    Clipboard {
+        local_id: u64,
+        text: String,
+    },
     SendText {
         local_id: u64,
         text: String,
@@ -186,6 +191,9 @@ pub struct Model {
     pub pairing: Option<(PairingStarted, Instant)>,
     /// The session whose remote screen is shown.
     pub viewing: Option<Viewing>,
+    /// Text copied on the remote device that the window has not put on
+    /// the local clipboard yet.
+    pub remote_clipboard: Option<String>,
     /// Commands currently in progress.
     pub busy: Vec<String>,
     pub notice: Option<Notice>,
@@ -214,6 +222,7 @@ impl Model {
         self.trusted.clear();
         self.pairing = None;
         self.viewing = None;
+        self.remote_clipboard = None;
         self.busy.clear();
     }
 }
@@ -287,6 +296,11 @@ impl Backend {
         Some((screen.local_id, screen.image.take()?))
     }
 
+    /// Takes text that was copied on the remote device.
+    pub fn take_remote_clipboard(&self) -> Option<String> {
+        lock(&self.model).remote_clipboard.take()
+    }
+
     pub fn screen_info(&self) -> Option<ScreenInfo> {
         remote::lock_screen(&self.screen)
             .as_ref()
@@ -348,7 +362,11 @@ fn describe_event(event: &Event, states: &mut HashMap<u64, String>) -> Option<St
         // Shown by the code that follows the remote screen.
         Event::Session(SessionEvent::VideoStopped { .. }) => None,
         // Never sent to the window: they concern the desktop agent only.
-        Event::Session(SessionEvent::VideoRequested { .. } | SessionEvent::Input { .. }) => None,
+        Event::Session(
+            SessionEvent::VideoRequested { .. }
+            | SessionEvent::Input { .. }
+            | SessionEvent::Clipboard { .. },
+        ) => None,
         Event::PathChanged {
             peer_name,
             old,
@@ -643,19 +661,35 @@ async fn stop_viewing(
     repaint();
 }
 
-/// Sends keyboard and mouse events in the order they were made.
+/// What the window sends to the device it controls.
+enum Outgoing {
+    Input(Vec<InputEvent>),
+    Clipboard(String),
+}
+
+/// Sends keyboard and mouse events and copied text in the order they were
+/// made: text copied here must be on the remote clipboard before the Ctrl+V
+/// that follows it.
 async fn forward_input(
     client: Arc<ControlClient>,
-    mut queue: mpsc::UnboundedReceiver<(u64, Vec<InputEvent>)>,
+    mut queue: mpsc::UnboundedReceiver<(u64, Outgoing)>,
 ) {
-    while let Some((local_id, events)) = queue.recv().await {
-        for chunk in events.chunks(MAX_EVENTS) {
-            let request = Request::Input {
-                local_id,
-                events: chunk.to_vec(),
-            };
-            // A session that just ended is not worth a message.
-            let _ = client.call(request, REQUEST_TIMEOUT).await;
+    while let Some((local_id, outgoing)) = queue.recv().await {
+        // A session that just ended is not worth a message.
+        match outgoing {
+            Outgoing::Input(events) => {
+                for chunk in events.chunks(MAX_EVENTS) {
+                    let request = Request::Input {
+                        local_id,
+                        events: chunk.to_vec(),
+                    };
+                    let _ = client.call(request, REQUEST_TIMEOUT).await;
+                }
+            }
+            Outgoing::Clipboard(text) => {
+                let request = Request::Clipboard { local_id, text };
+                let _ = client.call(request, REQUEST_TIMEOUT).await;
+            }
         }
     }
 }
@@ -734,7 +768,8 @@ async fn execute(
         | Command::Control { .. }
         | Command::StartVideo { .. }
         | Command::StopVideo { .. }
-        | Command::Input { .. } => {
+        | Command::Input { .. }
+        | Command::Clipboard { .. } => {
             return;
         }
         Command::StartPairing => (
@@ -872,7 +907,7 @@ async fn run(
                         command = commands.recv() => match command {
                             None => return,
                             Some(Command::Refresh) => break,
-                            Some(Command::Input { .. }) => {}
+                            Some(Command::Input { .. } | Command::Clipboard { .. }) => {}
                             Some(command) => {
                                 if run_local(&model, &repaint, &instance, command).is_some() {
                                     lock(&model).notice = Some(Notice {
@@ -907,6 +942,23 @@ async fn run(
                 while let Some((local_id, frame)) = video.recv().await {
                     if jobs.send(Job::Picture(local_id, frame)).is_err() {
                         break;
+                    }
+                }
+            })
+        });
+        let clipboard_task = client.take_clipboard().await.map(|mut copied| {
+            let (model, repaint) = (model.clone(), repaint.clone());
+            tokio::spawn(async move {
+                while let Some((local_id, text)) = copied.recv().await {
+                    let mut model = lock(&model);
+                    if model
+                        .viewing
+                        .as_ref()
+                        .is_some_and(|v| v.local_id == local_id)
+                    {
+                        model.remote_clipboard = Some(text);
+                        drop(model);
+                        repaint();
                     }
                 }
             })
@@ -989,7 +1041,11 @@ async fn run(
                 command = commands.recv() => match command {
                     None => return,
                     Some(Command::Input { local_id, events }) => {
-                        let _ = input_tx.send((local_id, events));
+                        let _ = input_tx.send((local_id, Outgoing::Input(events)));
+                        continue;
+                    }
+                    Some(Command::Clipboard { local_id, text }) => {
+                        let _ = input_tx.send((local_id, Outgoing::Clipboard(text)));
                         continue;
                     }
                     Some(command) => {
@@ -1008,7 +1064,7 @@ async fn run(
             repaint();
         };
         input_task.abort();
-        if let Some(task) = video_task {
+        for task in [video_task, clipboard_task].into_iter().flatten() {
             task.abort();
         }
         let _ = jobs.send(Job::Reset);

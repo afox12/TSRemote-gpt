@@ -11,9 +11,10 @@ use tsremote_core::{DeviceId, SessionId};
 use crate::error::ProtocolError;
 use crate::input::{InputEvent, MAX_EVENTS};
 use crate::limits::{
-    MAX_CONTROL_PAYLOAD, MAX_DEVICE_NAME_BYTES, MAX_DEVICE_NAME_CHARS, MAX_HANDSHAKE_PAYLOAD,
-    MAX_PLATFORM_BYTES, MAX_REASON_BYTES, MAX_SMALL_PAYLOAD, MAX_SPAKE_MESSAGE_BYTES,
-    MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES, MAX_VIDEO_DATA, MAX_VIDEO_PAYLOAD,
+    MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_PAYLOAD, MAX_CONTROL_PAYLOAD, MAX_DEVICE_NAME_BYTES,
+    MAX_DEVICE_NAME_CHARS, MAX_HANDSHAKE_PAYLOAD, MAX_PLATFORM_BYTES, MAX_REASON_BYTES,
+    MAX_SMALL_PAYLOAD, MAX_SPAKE_MESSAGE_BYTES, MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES,
+    MAX_VIDEO_DATA, MAX_VIDEO_PAYLOAD,
 };
 use crate::types::{Capabilities, CloseReason, ErrorCode, Permissions};
 use crate::version::Version;
@@ -43,6 +44,7 @@ pub enum MessageType {
     VideoPacket = 0x0101,
     VideoStop = 0x0102,
     InputEvents = 0x0110,
+    Clipboard = 0x0130,
     Error = 0x00FF,
 }
 
@@ -50,13 +52,11 @@ pub enum MessageType {
 /// peer sending them gets a precise error, but they are not implemented.
 pub mod reserved {
     pub const AUDIO_PACKET: u16 = 0x0120;
-    pub const CLIPBOARD_DATA: u16 = 0x0130;
     pub const FILE_TRANSFER: u16 = 0x0140;
 
     /// All reserved type numbers with their names.
-    pub const ALL: [(u16, &str); 3] = [
+    pub const ALL: [(u16, &str); 2] = [
         (AUDIO_PACKET, "AudioPacket"),
-        (CLIPBOARD_DATA, "ClipboardData"),
         (FILE_TRANSFER, "FileTransfer"),
     ];
 
@@ -67,7 +67,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 19] = [
+    pub const ALL: [MessageType; 20] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -86,6 +86,7 @@ impl MessageType {
         MessageType::VideoPacket,
         MessageType::VideoStop,
         MessageType::InputEvents,
+        MessageType::Clipboard,
         MessageType::Error,
     ];
 
@@ -113,6 +114,7 @@ impl MessageType {
             MessageType::VideoPacket => "VideoPacket",
             MessageType::VideoStop => "VideoStop",
             MessageType::InputEvents => "InputEvents",
+            MessageType::Clipboard => "Clipboard",
             MessageType::Error => "Error",
         }
     }
@@ -123,6 +125,7 @@ impl MessageType {
             MessageType::Heartbeat | MessageType::HeartbeatResponse => MAX_SMALL_PAYLOAD,
             MessageType::Text | MessageType::InputEvents => MAX_CONTROL_PAYLOAD,
             MessageType::VideoPacket => MAX_VIDEO_PAYLOAD,
+            MessageType::Clipboard => MAX_CLIPBOARD_PAYLOAD,
             _ => MAX_HANDSHAKE_PAYLOAD,
         }
     }
@@ -334,6 +337,13 @@ pub struct InputEvents {
     pub events: Vec<InputEvent>,
 }
 
+/// Text copied on one device, for the clipboard of the other. Exchanged
+/// between a device and the device that views its screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardData {
+    pub text: String,
+}
+
 /// Reports a failure. When `fatal` is set the sender closes the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorMessage {
@@ -395,6 +405,7 @@ pub enum Message {
     VideoPacket(VideoPacket),
     VideoStop(VideoStop),
     InputEvents(InputEvents),
+    Clipboard(ClipboardData),
     Error(ErrorMessage),
 }
 
@@ -519,6 +530,7 @@ impl Message {
             Message::VideoPacket(_) => MessageType::VideoPacket,
             Message::VideoStop(_) => MessageType::VideoStop,
             Message::InputEvents(_) => MessageType::InputEvents,
+            Message::Clipboard(_) => MessageType::Clipboard,
             Message::Error(_) => MessageType::Error,
         }
     }
@@ -600,6 +612,16 @@ impl Message {
                 }
                 Ok(())
             }
+            Message::Clipboard(m) => {
+                check_len("text", m.text.len(), MAX_CLIPBOARD_BYTES)?;
+                if m.text.is_empty() || m.text.contains('\0') {
+                    return Err(ProtocolError::InvalidField {
+                        field: "text",
+                        reason: "empty, or contains a NUL character",
+                    });
+                }
+                Ok(())
+            }
             Message::InputEvents(m) => {
                 check_len("events", m.events.len(), MAX_EVENTS)?;
                 if m.events.is_empty() || !m.events.iter().all(InputEvent::is_valid) {
@@ -642,6 +664,7 @@ impl Message {
             Message::VideoPacket(m) => encode_body(m),
             Message::VideoStop(m) => encode_body(m),
             Message::InputEvents(m) => encode_body(m),
+            Message::Clipboard(m) => encode_body(m),
             Message::Error(m) => encode_body(m),
         }?;
         let max = self.message_type().max_body_len();
@@ -682,6 +705,7 @@ impl Message {
             MessageType::VideoPacket => Message::VideoPacket(decode_body(body)?),
             MessageType::VideoStop => Message::VideoStop(decode_body(body)?),
             MessageType::InputEvents => Message::InputEvents(decode_body(body)?),
+            MessageType::Clipboard => Message::Clipboard(decode_body(body)?),
             MessageType::Error => Message::Error(decode_body(body)?),
         };
         message.validate()?;

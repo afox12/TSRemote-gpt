@@ -16,7 +16,7 @@ column. It never means more than those tests cover.
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | **remote screen with keyboard and mouse works on one machine** (two instances over loopback). Next: clipboard, file transfer, audio, multiple monitors |
+| Current work | **remote screen with keyboard, mouse and clipboard text works on one machine** (two instances over loopback). Next: file transfer, audio, multiple monitors |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
@@ -28,12 +28,12 @@ column. It never means more than those tests cover.
 |---|---|---:|---|
 | Workspace | PASS | 100% | `cargo clippy/fmt` clean; release build of the single `tsremote.exe` (17 MB) |
 | Core | PASS | 100% | 24 unit tests |
-| Protocol | PASS | 100% (control, screen, input) | 50 unit tests + 4 golden-vector tests |
+| Protocol | PASS | 100% (control, screen, input, clipboard) | 50 unit tests + 4 golden-vector tests |
 | Tailscale | PASS (one machine) | 100% | 38 unit tests + 3 tests against the real Tailscale of the dev machine. Path detection for a real direct/DERP/relay peer under traffic: PENDING_TEST |
 | Network (QUIC) | PASS (loopback, own Tailscale address) | 100% | 3 unit + 15 integration tests; 1 test on the real Tailscale interface. Between two devices: PENDING_TEST |
 | Security | PASS | 100% | 45 unit tests (TLS, pairing, auth, DPAPI, trust store) |
-| Session | PASS (loopback) | 100% | 10 unit + 26 integration tests incl. simulated outages, pictures and input between paired devices, and their permissions. Real network loss between two devices: PENDING_TEST |
-| Platform | PASS (non-elevated paths) | 100% | 37 unit tests. Service install/start/stop and CreateProcessAsUser: PENDING_TEST |
+| Session | PASS (loopback) | 100% | 10 unit + 27 integration tests incl. simulated outages, pictures, input and clipboard text between paired devices, and their permissions. Real network loss between two devices: PENDING_TEST |
+| Platform | PASS (non-elevated paths) | 100% | 39 unit tests + 1 clipboard test on a real, separate clipboard. Service install/start/stop and CreateProcessAsUser: PENDING_TEST |
 | IPC | PASS | 100% | 13 unit tests + daemon integration tests |
 | Single program | PASS (console mode) | 100% | 4 tests start the real `tsremote.exe` as service, agent and command line tool in separate processes; window start verified by hand |
 | Service | PENDING_TEST | 100% | console mode: daemon integration tests + real-process tests. **As an installed Windows service: never run** |
@@ -45,11 +45,12 @@ column. It never means more than those tests cover.
 | Codec | PASS (this machine) | H.264, Microsoft software encoder and decoder | 4 unit + 3 round-trip tests (synthetic 42.6 dB; real desktop 4K to 1080p 48.9 dB). Hardware encoders: NOT_STARTED |
 | Input | PASS (this machine) | SendInput: mouse, wheel, keys, text | 5 tests incl. a harmless real injection. Elevated windows and the secure desktop cannot be reached (Windows rule) |
 | Remote screen, end to end | PASS (loopback, one machine) | view + control | real-process test: one `tsremote.exe` views the real desktop of another and presses a key there; input is refused once viewing stops. **Two machines: PENDING_TEST. Latency and behaviour on a real network: not measured** |
-| Audio / Transfer / Clipboard | NOT_STARTED | 0% | empty placeholder crates |
+| Clipboard (text) | PENDING_TEST | both directions while a screen is controlled | reading, writing and change detection: PASS on a real Windows clipboard of a separate window station (the owner's clipboard is never used by tests that cannot restore it). Routing and permission between devices: PASS (session test). **The whole path agent - service - viewer on the interactive clipboard: test written, skipped on this machine** because the owner's clipboard held a picture; it runs when the clipboard holds text or nothing |
+| Audio / Transfer | NOT_STARTED | 0% | empty placeholder crates |
 | GitHub | PASS | 100% | private repository created, both branches pushed, history scanned for secrets |
 | CI (GitHub Actions) | BLOCKED | workflows written | no run has started (account budget); see ISSUE-011 |
 
-Automated tests: **318 passed, 0 failed**, plus 5 tests that need the real
+Automated tests: **322 passed, 0 failed**, plus 5 tests that need the real
 Tailscale of the machine (`#[ignore]` by default) - all 5 passed when last run
 (before the merge into one program; the code they cover did not change).
 
@@ -87,6 +88,11 @@ Tailscale of the machine (`#[ignore]` by default) - all 5 passed when last run
   permissions `VIEW_SCREEN` and `CONTROL_INPUT` per paired device; input
   is accepted only from the device that currently views the screen and
   is never logged or sent to control-pipe clients.
+* Clipboard: text copied on either device appears on the other while its
+  screen is controlled (`Clipboard` message, permission `clipboard`, at
+  most 256 KiB). Only text copied after viewing started is sent; what was
+  on a clipboard before stays private. Watch-only mode exchanges nothing.
+  Pictures and copied files are not synchronised.
 * CLI: status, devices, sessions, trusted, ping, connect, view, disconnect,
   send, pair, revoke, allow, deny, watch, service *, diagnostics, shutdown.
 * GUI: devices, sessions, paired devices, log; pairing, connect, ping,
@@ -134,6 +140,7 @@ See `git log` for the per-module commits.
 | Software H.264 (Microsoft encoder / decoder) only for now | works on every Windows 10/11 with the media features; hardware encoders are asynchronous transforms and need another driving loop |
 | Pictures are shrunk by whole factors (box filter) | cheap and sharp; a 4K desktop becomes 1080p. Arbitrary sizes would need a real scaler |
 | Pictures cross the local pipes as base64 in JSON | keeps one message format on the pipes; about 33 % overhead on local memory copies only |
+| The clipboard is polled (sequence number, every 300 ms / every frame) instead of a clipboard listener window | no hidden window and message loop in the agent; the cost is one cheap call per poll |
 | Pairing grants viewing and control together | what a remote control tool is for; separate switches per device are planned with the permission page |
 | One viewer per device at a time | a second viewer would fight over the mouse; the newest request wins |
 
@@ -160,11 +167,12 @@ See `git log` for the per-module commits.
 | ISSUE-011 | CI | GitHub Actions cannot start jobs: the account has no Actions budget this month (billing message on both runs) | workflows pushed; both runs ended with 0 steps | not a code problem; the three workflow files are **unverified** until a run actually starts | when the budget is back: push without `[skip ci]` or `gh workflow run ci.yml --ref develop`, fix what the first real run shows |
 | ISSUE-012 | Installer | `tsremote service install` (copy to Program Files, firewall rule via `netsh`) and the window's install / uninstall buttons were never executed | code paths up to the elevation check are tested | needs administrator approval | part of ISSUE-002 |
 | ISSUE-013 | CLI | `tsremote.exe` is a GUI-subsystem program: an interactive PowerShell / cmd prompt returns before its output is complete | documented in README; output works when captured or with `Start-Process -Wait` | inherent to one file for window and command line | none planned; revisit only if it proves annoying |
-| ISSUE-014 | Product | audio, clipboard, file transfer and the choice between several displays do not exist yet | - | the work ahead | section 6 |
+| ISSUE-014 | Product | audio, file transfer and the choice between several displays do not exist yet; the clipboard carries text only | - | the work ahead | section 6 |
 | ISSUE-015 | Remote screen | the remote mouse pointer is not part of the picture (Desktop Duplication delivers it separately) | - | usable because the local pointer sits at the same place; its shape (text cursor, resize arrows) is not shown | draw the pointer into the picture or send its shape |
 | ISSUE-016 | Remote screen | pointer positions always refer to the primary display; only display 0 is shared | - | wrong on a second display | part of the multi-monitor work |
 | ISSUE-017 | Remote screen | UAC prompts, the lock screen and elevated windows cannot be seen or controlled by an agent in the user session | Windows rule (secure desktop, UIPI) | needs an agent that runs as SYSTEM on the secure desktop | after the installed service is verified (ISSUE-002) |
 | ISSUE-018 | Remote screen | no bit-rate adaptation; fixed presets; latency never measured | - | fine on loopback, unknown on a real network | measure between two machines (ISSUE-001), then adapt to RTT and stream back-pressure |
+| ISSUE-020 | Clipboard | the end-to-end clipboard check (`one_instance_views...` in `apps/tsremote/tests/exe.rs`) has not run on this machine: it skips itself when the clipboard holds something it cannot restore, which was the case | parts verified separately (see section 2) | **path as a whole unverified** | run `cargo test -p tsremote --test exe one_instance_views -- --nocapture` while the clipboard holds text; it must not print "clipboard part skipped" |
 | ISSUE-019 | Remote screen | Windows keeps Ctrl+Alt+Del, Win+L and (in a window) Alt+Tab / the Windows key for the local machine | "Send keys" menu sends Alt+Tab, Windows key, Ctrl+Shift+Esc; Ctrl+Alt+Del cannot be injected with SendInput | partly solved | low-level keyboard hook in full screen; Ctrl+Alt+Del needs the SYSTEM agent (ISSUE-017) |
 
 No test is failing.
@@ -175,7 +183,7 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 
 | What | Command | Result |
 |---|---|---|
-| Unit and integration tests | `cargo test --workspace` | 318 passed, 0 failed, 5 ignored (with remote screen and input) |
+| Unit and integration tests | `cargo test --workspace` | 322 passed, 0 failed, 5 ignored (with remote screen, input and clipboard). Two tests skip their clipboard part on this machine, see ISSUE-020 |
 | Lint / format | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check` | clean |
 | Real Tailscale (this machine) | `cargo test -p tsremote-tailscale --test real_cli -- --ignored` | 3 passed: discovery of the real tailnet (7 peers), whois, ping |
 | Real Tailscale interface | `cargo test -p tsremote-tests --test network -- --ignored` | 2 passed: QUIC handshake on the Tailscale address; no answer on 127.0.0.1 |
@@ -211,7 +219,7 @@ Recorded in `docs/test-results/2026-11-28-v0.1-single-machine/`.
 
 Development (no waiting):
 
-1. Clipboard (text first) in both directions, with a permission of its own.
+1. Clipboard: done for text; pictures and files later.
 2. File transfer (send and receive, progress, resume) on a stream of its own.
 3. System audio of the controlled device (WASAPI loopback).
 4. Several displays: list, choose, pointer positions per display

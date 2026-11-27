@@ -29,11 +29,13 @@ use tsremote_ipc::IPC_VERSION;
 use tsremote_ipc::agent::{AgentMessage, ServiceMessage};
 use tsremote_ipc::codec::{CodecError, MessageReader, MessageWriter};
 use tsremote_ipc::control::DesktopView;
+use tsremote_platform::clipboard::TextWatcher;
 use tsremote_platform::display::desktop_info;
 use tsremote_platform::pipe::{self, ConnectError, server_process_id};
 use tsremote_platform::process::{
     current_process_id, current_session_id, process_image_path, process_session_id, same_file,
 };
+use tsremote_protocol::limits::MAX_CLIPBOARD_BYTES;
 
 /// How long the agent waits for the service's pipe to appear.
 const CONNECT_WINDOW: Duration = Duration::from_secs(15);
@@ -42,6 +44,8 @@ const DESKTOP_POLL: Duration = Duration::from_secs(2);
 /// The agent exits when the service is silent for this long.
 const SERVICE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 
+/// How often the clipboard is checked for new text while the screen is shared.
+const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
 /// Encoded pictures that may wait for the pipe.
 const PICTURE_QUEUE: usize = 2;
 
@@ -180,6 +184,9 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
     let screen = screen::ScreenShare::spawn(pictures, notices.clone())
         .context("cannot start the capture thread")?;
 
+    // The clipboard is followed only while the screen is shared.
+    let mut clipboard: Option<TextWatcher> = None;
+    let mut clipboard_poll = tokio::time::interval(CLIPBOARD_POLL);
     let mut poll = tokio::time::interval(DESKTOP_POLL);
     let mut last_message = Instant::now();
     loop {
@@ -191,8 +198,22 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                     Ok(ServiceMessage::Ping { nonce }) => {
                         let _ = notices.send(AgentMessage::Pong { nonce });
                     }
-                    Ok(ServiceMessage::StartCapture { request }) => screen.start(request),
-                    Ok(ServiceMessage::StopCapture) => screen.stop(),
+                    Ok(ServiceMessage::StartCapture { request }) => {
+                        screen.start(request);
+                        clipboard.get_or_insert_with(|| TextWatcher::new(MAX_CLIPBOARD_BYTES));
+                    }
+                    Ok(ServiceMessage::StopCapture) => {
+                        screen.stop();
+                        clipboard = None;
+                    }
+                    Ok(ServiceMessage::SetClipboard { text }) => {
+                        // Never logged: it is what the remote user copied.
+                        if let Some(watcher) = clipboard.as_mut()
+                            && let Err(e) = watcher.apply(&text)
+                        {
+                            tracing::debug!(error = %e, "cannot set the clipboard");
+                        }
+                    }
                     Ok(ServiceMessage::Input { events }) => {
                         // Never logged: the events are what the remote user types.
                         tsremote_input::inject(&events);
@@ -210,6 +231,11 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                         return Ok(ExitCode::SUCCESS);
                     }
                     Err(e) => bail!("lost the connection to the service: {e}"),
+                }
+            }
+            _ = clipboard_poll.tick() => {
+                if let Some(text) = clipboard.as_mut().and_then(TextWatcher::poll) {
+                    let _ = notices.send(AgentMessage::Clipboard { text });
                 }
             }
             _ = poll.tick() => {

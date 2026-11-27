@@ -495,7 +495,9 @@ pub fn session_event(
             Some(format!("session {local_id}: {message}"))
         }
         // Handled inside the service; never sent to its clients.
-        SessionEvent::VideoRequested { .. } | SessionEvent::Input { .. } => None,
+        SessionEvent::VideoRequested { .. }
+        | SessionEvent::Input { .. }
+        | SessionEvent::Clipboard { .. } => None,
     }
 }
 

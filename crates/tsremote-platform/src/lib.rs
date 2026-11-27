@@ -3,6 +3,7 @@
 //! Everything that calls the Win32 API directly lives here, so that the rest
 //! of the workspace stays free of `unsafe` code:
 //!
+//! * [`clipboard`] - the text clipboard of the current session;
 //! * [`dpapi`] - protecting secrets at rest with the Data Protection API;
 //! * [`security`] - security descriptors, token and SID queries;
 //! * [`fs_security`] - ownership checks and access control of directories;
@@ -15,6 +16,7 @@
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
+pub mod clipboard;
 pub mod console;
 pub mod display;
 pub mod dpapi;

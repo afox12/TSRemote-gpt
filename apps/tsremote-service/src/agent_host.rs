@@ -228,6 +228,16 @@ async fn serve_agent(
                         let _ = shared.manager.stop_video(local_id).await;
                     }
                 }
+                Ok(AgentMessage::Clipboard { text }) => {
+                    // Copied on this desktop: for the device that views it.
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move {
+                            let _ = manager.send_clipboard(local_id, text).await;
+                        });
+                    }
+                }
                 Ok(AgentMessage::DesktopChanged { desktop: changed }) => {
                     desktop = changed;
                     shared.set_agent(view(desktop));

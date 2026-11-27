@@ -15,8 +15,8 @@ use tsremote_core::timeutil::unix_now_millis;
 use tsremote_network::{FrameReader, FrameWriter, NetworkError, PeerConnection};
 use tsremote_protocol::datagram::{Datagram, DatagramChannel};
 use tsremote_protocol::message::{
-    ErrorMessage, Heartbeat, HeartbeatResponse, InputEvents, SessionClose, Text, VideoPacket,
-    VideoStop, truncate_reason,
+    ClipboardData, ErrorMessage, Heartbeat, HeartbeatResponse, InputEvents, SessionClose, Text,
+    VideoPacket, VideoStop, truncate_reason,
 };
 use tsremote_protocol::types::CloseReason;
 use tsremote_protocol::{ErrorCode, Frame, Message, Permissions, close_code};
@@ -333,6 +333,18 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     }
                     Message::VideoStop(_) => {
                         let _ = events.send(SessionEvent::VideoStopped { local_id: entry.local_id });
+                    }
+                    Message::Clipboard(ClipboardData { text }) => {
+                        // From the device this one connected to, or from a
+                        // device that may use the clipboard here. Anything
+                        // else is dropped silently, like input.
+                        if !incoming || permissions.contains(Permissions::CLIPBOARD) {
+                            let _ = events.send(SessionEvent::Clipboard {
+                                local_id: entry.local_id,
+                                from_controller: incoming,
+                                text,
+                            });
+                        }
                     }
                     Message::InputEvents(InputEvents { events: input }) => {
                         // Input from a device without the permission is dropped

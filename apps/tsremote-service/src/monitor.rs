@@ -83,6 +83,26 @@ pub(crate) async fn forward_session_events(
                         }
                         continue;
                     }
+                    SessionEvent::Clipboard {
+                        local_id,
+                        from_controller,
+                        text,
+                    } => {
+                        if from_controller {
+                            // Only the device that views the screen may
+                            // change the clipboard of this desktop.
+                            let viewing =
+                                lock(&shared.capture_target).is_some_and(|(id, _)| id == local_id);
+                            if viewing {
+                                let _ =
+                                    shared.agent_cmd.send(ServiceMessage::SetClipboard { text });
+                            }
+                        } else {
+                            // For the client that views that device.
+                            let _ = shared.clipboard_in.send((local_id, text.into()));
+                        }
+                        continue;
+                    }
                     other => other,
                 };
                 match &event {

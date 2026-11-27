@@ -67,6 +67,9 @@ pub(crate) struct Shared {
     /// Signalled when Windows reports a logon, logoff or console change.
     pub session_change: Notify,
     pub activity: watch::Sender<Activity>,
+    /// Clipboard text from devices this device controls, with the session
+    /// it arrived on. Only clients that view that session receive it.
+    pub clipboard_in: broadcast::Sender<(u64, Arc<str>)>,
     /// Capture and input commands for the desktop agent.
     pub agent_cmd: broadcast::Sender<ServiceMessage>,
     /// The incoming session whose peer views this device's screen, with

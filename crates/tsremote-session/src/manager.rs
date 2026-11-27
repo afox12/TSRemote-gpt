@@ -16,9 +16,11 @@ use tsremote_network::{Connector, IncomingConnection, PeerConnection};
 use tsremote_protocol::input::InputEvent;
 use tsremote_protocol::limits::MAX_TEXT_BYTES;
 use tsremote_protocol::message::{
+    ClipboardData, InputEvents, VideoPacket, VideoRequest, VideoStop,
+};
+use tsremote_protocol::message::{
     ErrorMessage, ResumeRequest, SessionAccept, SessionCreate, SessionPurpose,
 };
-use tsremote_protocol::message::{InputEvents, VideoPacket, VideoRequest, VideoStop};
 use tsremote_protocol::types::CloseReason;
 use tsremote_protocol::{ErrorCode, Message, Permissions, close_code};
 use tsremote_security::secret::constant_time_eq;
@@ -1015,6 +1017,12 @@ impl SessionManager {
         events: Vec<InputEvent>,
     ) -> Result<(), SessionError> {
         self.send_control(local_id, Message::InputEvents(InputEvents { events }))
+            .await
+    }
+
+    /// Sends text for the clipboard of the peer.
+    pub async fn send_clipboard(&self, local_id: u64, text: String) -> Result<(), SessionError> {
+        self.send_control(local_id, Message::Clipboard(ClipboardData { text }))
             .await
     }
 

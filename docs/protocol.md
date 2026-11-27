@@ -106,6 +106,7 @@ over after the body are an error.
 | 0x0101 | VideoPacket | sharer → viewer, on the picture stream | 1 000 064 B (picture ≤ 1 000 000 B) |
 | 0x0102 | VideoStop | both | 4 KiB |
 | 0x0110 | InputEvents | viewer → sharer | 64 KiB (≤ 64 events) |
+| 0x0130 | Clipboard | both, between viewer and sharer | 256 KiB + 16 B |
 | 0x00FF | Error | both | 4 KiB |
 
 C = connecting device, S = accepting device. `PairConfirm`, `PairComplete`,
@@ -118,7 +119,6 @@ Reserved for later versions (recognised and rejected with a precise error):
 | Type | Name |
 |---:|---|
 | 0x0120 | AudioPacket |
-| 0x0130 | ClipboardData |
 | 0x0140 | FileTransfer |
 
 ### Field summary
@@ -149,6 +149,7 @@ Reserved for later versions (recognised and rejected with a precise error):
   key frame)
 * **VideoStop**: no fields. Ends screen sharing; also the answer to a
   request that is not permitted (after a non-fatal `Error`).
+* **Clipboard**: `text` (1 byte to 256 KiB of UTF-8, no NUL character)
 * **InputEvents**: `events`, each one of `MouseMove { x, y }` (0..65535
   across the shared display), `MouseButton { button, down }` (0 left,
   1 right, 2 middle), `MouseWheel { dx, dy }` (120 per notch),
@@ -184,12 +185,12 @@ TLS handshake; otherwise the connection is rejected (`identity_mismatch`).
 | 8 | video | view-screen |
 | 9 | input | control-input |
 | 10 | audio *(reserved)* | audio *(reserved)* |
-| 11 | clipboard *(reserved)* | clipboard *(reserved)* |
+| 11 | clipboard | clipboard |
 | 12 | file-transfer *(reserved)* | file-transfer *(reserved)* |
 | 13 | | unattended *(reserved)* |
 
-A 1.0 build announces capabilities 0-2, 8 and 9. Pairing grants the
-permissions incoming-session, view-screen and control-input.
+A 1.0 build announces capabilities 0-2, 8, 9 and 11. Pairing grants the
+permissions incoming-session, view-screen, control-input and clipboard.
 
 ## Handshake
 
@@ -266,3 +267,8 @@ the other (the sharer), and only with the `view-screen` permission.
 `InputEvents` are accepted on a session the other device opened, with the
 `control-input` permission, and performed only while that device views the
 screen. Invalid events are ignored one by one.
+
+`Clipboard` carries text copied on one device to the other. A device
+accepts it from the device it connected to, and from a device that
+connected to it only with the `clipboard` permission and while that device
+views the screen. Text that is not accepted is dropped without an answer.

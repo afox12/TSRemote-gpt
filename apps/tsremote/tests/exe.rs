@@ -418,6 +418,41 @@ fn one_instance_views_and_controls_the_desktop_of_the_other() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        // ---- the clipboard. It belongs to the person at this machine, so
+        // this part only runs when what is on it can be put back afterwards.
+        use tsremote_platform::clipboard;
+        let before = clipboard::read_text(16 << 20).unwrap();
+        let clipboard_tested = before.is_some() || clipboard::is_empty();
+        if clipboard_tested {
+            let mut copied = client.take_clipboard().await.unwrap();
+            // From the controlling device to the controlled desktop.
+            let sent = "from the controlling device 文本";
+            let request = Request::Clipboard {
+                local_id,
+                text: sent.into(),
+            };
+            client.call(request, timeout).await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while clipboard::read_text(1024).unwrap().as_deref() != Some(sent) {
+                assert!(Instant::now() < deadline, "the text did not arrive");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // Text copied on the controlled desktop reaches the viewer.
+            clipboard::write_text("copied on the controlled desktop").unwrap();
+            let (of, text) = tokio::time::timeout(Duration::from_secs(10), copied.recv())
+                .await
+                .expect("the copied text arrives")
+                .unwrap();
+            assert_eq!(
+                (of, text.as_str()),
+                (local_id, "copied on the controlled desktop")
+            );
+            // What was sent to the desktop does not come back.
+            assert!(copied.try_recv().is_err());
+        } else {
+            eprintln!("clipboard part skipped: the clipboard holds something that is not text");
+        }
+
         // ---- stopping: no more pictures, and input is no longer accepted
         // by the desktop (only the device that views the screen controls it).
         client
@@ -435,6 +470,13 @@ fn one_instance_views_and_controls_the_desktop_of_the_other() {
                 vk: VK_F24,
                 down: false,
             }]);
+        }
+        if clipboard_tested {
+            // Sharing has stopped, so this does not travel anywhere.
+            match &before {
+                Some(previous) => clipboard::write_text(previous).unwrap(),
+                None => clipboard::clear().unwrap(),
+            }
         }
         assert!(
             !leaked,

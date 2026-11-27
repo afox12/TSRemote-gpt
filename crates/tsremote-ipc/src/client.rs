@@ -61,6 +61,7 @@ pub struct ControlClient {
     next_id: AtomicU64,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
     video: Mutex<Option<mpsc::UnboundedReceiver<(u64, VideoFrameMsg)>>>,
+    clipboard: Mutex<Option<mpsc::UnboundedReceiver<(u64, String)>>>,
     reader_task: tokio::task::JoinHandle<()>,
 }
 
@@ -76,11 +77,13 @@ impl ControlClient {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (video_tx, video_rx) = mpsc::unbounded_channel();
+        let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
         let reader_task = tokio::spawn(read_loop(
             MessageReader::new(read),
             pending.clone(),
             event_tx,
             video_tx,
+            clipboard_tx,
         ));
         Ok(Self {
             writer: Mutex::new(MessageWriter::new(write)),
@@ -88,6 +91,7 @@ impl ControlClient {
             next_id: AtomicU64::new(1),
             events: Mutex::new(Some(event_rx)),
             video: Mutex::new(Some(video_rx)),
+            clipboard: Mutex::new(Some(clipboard_rx)),
             reader_task,
         })
     }
@@ -149,6 +153,14 @@ impl ControlClient {
     }
 }
 
+impl ControlClient {
+    /// Text copied on a device whose screen this connection views, with
+    /// the session it belongs to. Can be taken once.
+    pub async fn take_clipboard(&self) -> Option<mpsc::UnboundedReceiver<(u64, String)>> {
+        self.clipboard.lock().await.take()
+    }
+}
+
 impl Drop for ControlClient {
     fn drop(&mut self) {
         self.reader_task.abort();
@@ -160,6 +172,7 @@ async fn read_loop(
     pending: Pending,
     events: mpsc::UnboundedSender<Event>,
     video: mpsc::UnboundedSender<(u64, VideoFrameMsg)>,
+    clipboard: mpsc::UnboundedSender<(u64, String)>,
 ) {
     loop {
         match reader.read::<ServerMessage>().await {
@@ -178,6 +191,9 @@ async fn read_loop(
             }
             Ok(ServerMessage::Video { local_id, frame }) => {
                 let _ = video.send((local_id, frame));
+            }
+            Ok(ServerMessage::Clipboard { local_id, text }) => {
+                let _ = clipboard.send((local_id, text));
             }
             Err(e) => {
                 if !matches!(e, CodecError::Closed) {

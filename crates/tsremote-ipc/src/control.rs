@@ -69,6 +69,12 @@ pub enum Request {
         local_id: u64,
         events: Vec<InputEvent>,
     },
+    /// Text copied on this device, for the clipboard of the device whose
+    /// screen is viewed on this session.
+    Clipboard {
+        local_id: u64,
+        text: String,
+    },
     /// Asks the service to push [`Event`]s on this connection.
     Subscribe,
     /// Stops a service running in console mode.
@@ -106,6 +112,7 @@ impl Request {
             Request::StartVideo { .. } => "start_video",
             Request::StopVideo { .. } => "stop_video",
             Request::Input { .. } => "input",
+            Request::Clipboard { .. } => "clipboard",
             Request::Shutdown => "shutdown",
         }
     }
@@ -382,6 +389,11 @@ pub enum ServerMessage {
     Video {
         local_id: u64,
         frame: VideoFrameMsg,
+    },
+    /// Text copied on the device whose screen this client views.
+    Clipboard {
+        local_id: u64,
+        text: String,
     },
 }
 

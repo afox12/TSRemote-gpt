@@ -86,6 +86,14 @@ side and the TLS channel binding. Proofs are compared in constant time.
 * Keyboard and mouse events are performed only for the device that
   currently views the screen, are never written to a log, and are not
   visible to other programs on the control pipe.
+* Clipboard text is exchanged only between a device and the device that
+  currently controls its screen (permission `clipboard`, granted by
+  pairing), and only text copied after viewing started: what was on a
+  clipboard before is not sent. Watch-only mode exchanges nothing.
+  Clipboard text is never logged and is delivered only to the program
+  that shows that screen, not to other clients of the control pipe.
+  **While you control a device, anything you copy - including a password
+  from a password manager - is sent to that device.**
 * The desktop agent runs with the rights of the logged-on user. It
   cannot see or operate UAC prompts, the lock screen or windows of
   elevated programs.

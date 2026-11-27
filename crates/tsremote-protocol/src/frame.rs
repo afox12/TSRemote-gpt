@@ -247,6 +247,9 @@ mod tests {
                     },
                 ],
             }),
+            Message::Clipboard(crate::message::ClipboardData {
+                text: "copied 文本\r\nline 2".into(),
+            }),
             Message::Error(ErrorMessage::fatal(
                 ErrorCode::NOT_PAIRED,
                 "device is not paired",
