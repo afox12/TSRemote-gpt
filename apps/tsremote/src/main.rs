@@ -108,6 +108,14 @@ enum Command {
     },
     /// Send a text message on a session.
     Send { session: u64, text: String },
+    /// Send files to the device of a session; they are saved in its
+    /// `Downloads\TS Remote` folder.
+    SendFile {
+        /// Session id from `tsremote sessions`.
+        session: u64,
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+    },
     /// Let another device pair with this one: shows a one-time code.
     Pair {
         /// Switch pairing mode off again.
@@ -424,6 +432,27 @@ async fn run(command: Command, ctx: Context_) -> anyhow::Result<()> {
                 }
                 other => Err(unexpected(other)),
             }
+        }
+        Command::SendFile { session, files } => {
+            let pipe = control_pipe_name(ctx.instance.as_deref());
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let mut failed = 0;
+            for path in &files {
+                let sent =
+                    tsremote_ipc::transfer::send_file(&pipe, session, path, |_, _| {}, &never)
+                        .await;
+                match sent {
+                    Ok(answer) => println!("{}: {answer}", path.display()),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("{}: {e}", path.display());
+                    }
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} of {} file(s) were not sent", files.len());
+            }
+            Ok(())
         }
         Command::Pair { cancel: true } => {
             ctx.client()

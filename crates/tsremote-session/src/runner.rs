@@ -15,8 +15,8 @@ use tsremote_core::timeutil::unix_now_millis;
 use tsremote_network::{FrameReader, FrameWriter, NetworkError, PeerConnection};
 use tsremote_protocol::datagram::{Datagram, DatagramChannel};
 use tsremote_protocol::message::{
-    ClipboardData, ErrorMessage, Heartbeat, HeartbeatResponse, InputEvents, SessionClose, Text,
-    VideoPacket, VideoStop, truncate_reason,
+    ClipboardData, ErrorMessage, FileResult, Heartbeat, HeartbeatResponse, InputEvents,
+    SessionClose, Text, VideoPacket, VideoStop, truncate_reason,
 };
 use tsremote_protocol::types::CloseReason;
 use tsremote_protocol::{ErrorCode, Frame, Message, Permissions, close_code};
@@ -24,9 +24,13 @@ use tsremote_protocol::{ErrorCode, Frame, Message, Permissions, close_code};
 use crate::entry::{Command, Entry};
 use crate::error::{FailureKind, SessionError};
 use crate::event::{Direction, SessionEvent};
+use crate::files::{FileSource, IncomingFile, receive_file};
 
 /// Time allowed for the final frames to reach the peer.
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(750);
+
+/// Streams (pictures, files) one peer may have open at a time.
+const MAX_PEER_STREAMS: usize = 8;
 
 /// Payload size of the datagram probes.
 const PROBE_SIZE: usize = 64;
@@ -58,6 +62,8 @@ pub(crate) struct LoopContext<'a> {
     pub entry: &'a Arc<Entry>,
     pub events: &'a broadcast::Sender<SessionEvent>,
     pub commands: &'a mut mpsc::Receiver<Command>,
+    /// Where files sent by the peer are handed to the application.
+    pub files: &'a mpsc::Sender<IncomingFile>,
 }
 
 /// Aborts a task when dropped, so helper tasks never outlive the loop.
@@ -87,6 +93,7 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
         entry,
         events,
         commands,
+        files,
     } = ctx;
 
     // Frame reads are not cancellation safe, so a dedicated task performs them.
@@ -130,7 +137,10 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
     // opened when the first picture arrives. `send` on the channel waits
     // while the network is slower than the encoder, which slows the capture.
     let (video_tx, mut video_rx) = mpsc::channel::<VideoPacket>(2);
-    entry.with(|s| s.video_out = Some(video_tx));
+    entry.with(|s| {
+        s.video_out = Some(video_tx);
+        s.link = Some((connection.clone(), session_id));
+    });
     let video_connection = connection.clone();
     let _video_writer = AbortOnDrop(tokio::spawn(async move {
         let Some(first) = video_rx.recv().await else {
@@ -152,23 +162,81 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
         }
     }));
 
-    // Incoming pictures: only a device that asked for them accepts them.
+    // Further streams the peer opens: pictures (for a device that asked for
+    // them) and files (from a device that may send them). Each is served by
+    // a task of its own, all of which end with the session.
     let video_in = entry.with(|s| s.video_in.clone());
     let reader_connection = connection.clone();
-    let _video_reader = AbortOnDrop(tokio::spawn(async move {
-        while let Ok((_, mut stream)) = reader_connection.accept_control().await {
-            if incoming {
-                // The controlled device never receives pictures.
-                stream.stop(close_code::PROTOCOL_ERROR);
-                continue;
-            }
-            while let Ok(frame) = stream.recv().await {
-                match frame.message {
-                    Message::VideoPacket(packet) if frame.header.session_id == session_id => {
-                        let _ = video_in.send(Arc::new(packet));
+    let files_in = files.clone();
+    let may_send_files = incoming && permissions.contains(Permissions::FILE_TRANSFER);
+    let (local_id, peer_device_id, peer_name) = entry.with(|s| {
+        (
+            s.info.local_id,
+            s.info.peer_device_id,
+            s.info.peer_name.clone(),
+        )
+    });
+    let _stream_acceptor = AbortOnDrop(tokio::spawn(async move {
+        let mut streams = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = reader_connection.accept_control() => {
+                    let Ok((writer, mut reader)) = accepted else {
+                        break;
+                    };
+                    if streams.len() >= MAX_PEER_STREAMS {
+                        reader.stop(close_code::LIMIT);
+                        continue;
                     }
-                    _ => break,
+                    let (video_in, files_in, peer_name) =
+                        (video_in.clone(), files_in.clone(), peer_name.clone());
+                    streams.spawn(async move {
+                        let first = match reader.recv().await {
+                            Ok(frame) if frame.header.session_id == session_id => frame,
+                            _ => {
+                                reader.stop(close_code::PROTOCOL_ERROR);
+                                return;
+                            }
+                        };
+                        match first.message {
+                            // The controlled device never receives pictures.
+                            Message::VideoPacket(packet) if !incoming => {
+                                let _ = video_in.send(Arc::new(packet));
+                                while let Ok(frame) = reader.recv().await {
+                                    match frame.message {
+                                        Message::VideoPacket(packet)
+                                            if frame.header.session_id == session_id =>
+                                        {
+                                            let _ = video_in.send(Arc::new(packet));
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                            Message::FileOffer(offer) if may_send_files => {
+                                let source = FileSource {
+                                    local_id,
+                                    session_id,
+                                    peer_device_id,
+                                    peer_name,
+                                };
+                                receive_file(source, offer, writer, reader, &files_in).await;
+                            }
+                            Message::FileOffer(_) => {
+                                let mut writer = writer;
+                                let refusal = Message::FileResult(FileResult {
+                                    ok: false,
+                                    message: "this device does not accept files from you".to_owned(),
+                                });
+                                let _ = writer.send(session_id, &refusal).await;
+                                writer.finish(FLUSH_TIMEOUT).await;
+                                reader.stop(close_code::UNAUTHORIZED);
+                            }
+                            _ => reader.stop(close_code::PROTOCOL_ERROR),
+                        }
+                    });
                 }
+                Some(_) = streams.join_next() => {}
             }
         }
     }));
@@ -405,7 +473,10 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
         }
     };
 
-    entry.with(|s| s.video_out = None);
+    entry.with(|s| {
+        s.video_out = None;
+        s.link = None;
+    });
     let _ = events.send(SessionEvent::VideoStopped {
         local_id: entry.local_id,
     });

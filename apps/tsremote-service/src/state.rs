@@ -5,10 +5,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tsremote_core::config::BindMode;
 use tsremote_core::{AppPaths, Config};
 use tsremote_ipc::agent::ServiceMessage;
+
+use crate::files::AgentVerdict;
 use tsremote_ipc::control::{
     AgentView, Event, ListenerView, PairingView, SessionView, StatusInfo, TailscaleView,
     TrustedView,
@@ -70,6 +72,12 @@ pub(crate) struct Shared {
     /// Clipboard text from devices this device controls, with the session
     /// it arrived on. Only clients that view that session receive it.
     pub clipboard_in: broadcast::Sender<(u64, Arc<str>)>,
+    /// Pieces of files for the desktop agent. Unlike `agent_cmd` nothing
+    /// is ever skipped here, and a slow agent slows the sender down.
+    pub agent_data: mpsc::Sender<ServiceMessage>,
+    pub agent_data_rx: tokio::sync::Mutex<mpsc::Receiver<ServiceMessage>>,
+    /// Files handed to the agent that it has not answered yet.
+    pub file_verdicts: Mutex<HashMap<u64, oneshot::Sender<AgentVerdict>>>,
     /// Capture and input commands for the desktop agent.
     pub agent_cmd: broadcast::Sender<ServiceMessage>,
     /// The incoming session whose peer views this device's screen, with

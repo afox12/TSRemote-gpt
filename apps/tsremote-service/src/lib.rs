@@ -21,6 +21,7 @@ mod agent_host;
 pub mod console;
 mod control;
 pub mod daemon;
+mod files;
 mod listener;
 mod monitor;
 mod state;

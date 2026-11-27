@@ -180,7 +180,7 @@ flag_set! {
         AUDIO = 1 << 10 => "audio",
         /// Clipboard text between a device and its viewer.
         CLIPBOARD = 1 << 11 => "clipboard",
-        /// Reserved for V1.0: file transfer.
+        /// Files sent to the peer on streams of their own.
         FILE_TRANSFER = 1 << 12 => "file-transfer",
     }
 }
@@ -194,7 +194,8 @@ impl Capabilities {
                 | Self::SESSION_RESUME.0
                 | Self::VIDEO.0
                 | Self::INPUT.0
-                | Self::CLIPBOARD.0,
+                | Self::CLIPBOARD.0
+                | Self::FILE_TRANSFER.0,
         )
     }
 }
@@ -215,7 +216,7 @@ flag_set! {
         AUDIO = 1 << 10 => "audio",
         /// The device may exchange clipboard text while it views the screen.
         CLIPBOARD = 1 << 11 => "clipboard",
-        /// Reserved for V1.0: file transfer.
+        /// The device may send files to this device.
         FILE_TRANSFER = 1 << 12 => "file-transfer",
         /// Reserved for V1.0: connect while no user is present.
         UNATTENDED = 1 << 13 => "unattended",
@@ -230,7 +231,8 @@ impl Permissions {
             Self::INCOMING_SESSION.0
                 | Self::VIEW_SCREEN.0
                 | Self::CONTROL_INPUT.0
-                | Self::CLIPBOARD.0,
+                | Self::CLIPBOARD.0
+                | Self::FILE_TRANSFER.0,
         )
     }
 }
@@ -333,18 +335,18 @@ mod tests {
                 "{implemented} is implemented"
             );
         }
-        for future in [Capabilities::AUDIO, Capabilities::FILE_TRANSFER] {
-            assert!(
-                !current.contains(future),
-                "{future} must not be announced yet"
-            );
-        }
+        assert!(
+            !current.contains(Capabilities::AUDIO),
+            "audio must not be announced yet"
+        );
         let granted = Permissions::granted_by_pairing();
         assert!(current.contains(Capabilities::CLIPBOARD));
         assert!(granted.contains(
             Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT | Permissions::CLIPBOARD
         ));
-        assert!(!granted.contains(Permissions::FILE_TRANSFER));
+        assert!(current.contains(Capabilities::FILE_TRANSFER));
+        assert!(granted.contains(Permissions::FILE_TRANSFER));
+        assert!(!granted.contains(Permissions::UNATTENDED | Permissions::AUDIO));
     }
 
     #[test]

@@ -94,6 +94,15 @@ side and the TLS channel binding. Proofs are compared in constant time.
   that shows that screen, not to other clients of the control pipe.
   **While you control a device, anything you copy - including a password
   from a password manager - is sent to that device.**
+* Files can only be sent to a device by a device it paired (permission
+  `file-transfer`, granted by pairing), never the other way round. They
+  arrive **without anyone confirming at the receiving computer**, in
+  `Downloads\TS Remote` of the logged-on user, and are never opened or
+  run by TS Remote. The name is checked three times (sender, service,
+  agent) to be a plain file name; an existing file is never overwritten;
+  an incomplete file is deleted. There is no size limit: a paired device
+  can fill the disk. The file is written by the agent with the user's
+  rights, not by the service.
 * The desktop agent runs with the rights of the logged-on user. It
   cannot see or operate UAC prompts, the lock screen or windows of
   elevated programs.

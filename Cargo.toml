@@ -47,7 +47,7 @@ tsremote-codec = { path = "crates/tsremote-codec" }
 tsremote-input = { path = "crates/tsremote-input" }
 
 # ---- async runtime / transport --------------------------------------------
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "process", "signal"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "process", "signal"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 bytes = "1.12"

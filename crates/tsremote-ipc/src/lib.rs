@@ -23,6 +23,7 @@ pub mod codec;
 pub mod control;
 pub mod media;
 pub mod server;
+pub mod transfer;
 
 pub use client::ControlClient;
 pub use codec::{CodecError, MessageReader, MessageWriter};

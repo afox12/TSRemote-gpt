@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tsremote_core::SessionId;
+use tsremote_network::PeerConnection;
 use tsremote_protocol::Message;
 use tsremote_protocol::message::VideoPacket;
 use tsremote_protocol::types::CloseReason;
@@ -50,6 +52,9 @@ pub(crate) struct EntryState {
     pub video_out: Option<mpsc::Sender<VideoPacket>>,
     /// Pictures of the peer's screen, for whoever displays them.
     pub video_in: broadcast::Sender<Arc<VideoPacket>>,
+    /// The connection that serves the session at the moment, for opening
+    /// further streams (files).
+    pub link: Option<(PeerConnection, SessionId)>,
 }
 
 /// One session in the manager's table.
@@ -74,6 +79,7 @@ impl Entry {
                 detached_until: None,
                 video_out: None,
                 video_in: broadcast::channel(48).0,
+                link: None,
             }),
         }
     }

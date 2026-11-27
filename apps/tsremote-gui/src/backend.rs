@@ -21,6 +21,7 @@ use tsremote_protocol::input::{InputEvent, MAX_EVENTS};
 use tsremote_session::{Direction, SessionEvent};
 
 use crate::remote::{self, DecodeNote, Job, SharedScreen};
+use crate::transfers::{self, Transfers};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -243,6 +244,7 @@ pub struct Backend {
     model: Shared,
     screen: SharedScreen,
     commands: mpsc::UnboundedSender<Command>,
+    transfers: Transfers,
 }
 
 impl Backend {
@@ -254,6 +256,8 @@ impl Backend {
         let (thread_model, repaint): (Shared, Repaint) = (model.clone(), Arc::new(repaint));
         let screen = SharedScreen::default();
         let thread_screen = screen.clone();
+        let (transfers, file_jobs) = Transfers::new(repaint.clone());
+        let thread_transfers = transfers.clone();
         std::thread::Builder::new()
             .name("tsremote-gui-backend".into())
             .spawn(move || {
@@ -267,6 +271,7 @@ impl Backend {
                         repaint,
                         receiver,
                         instance,
+                        (thread_transfers, file_jobs),
                     )),
                     Err(e) => lock(&thread_model).connection_error = Some(e.to_string()),
                 }
@@ -276,6 +281,7 @@ impl Backend {
             model,
             screen,
             commands,
+            transfers,
         }
     }
 
@@ -312,6 +318,19 @@ impl Backend {
                 bytes: screen.bytes,
                 error: screen.error.clone(),
             })
+    }
+
+    /// Files being sent to other devices.
+    pub fn transfers(&self) -> &Transfers {
+        &self.transfers
+    }
+
+    /// Shows a message in the status line of the window.
+    pub fn notify(&self, ok: bool, text: impl Into<String>) {
+        lock(&self.model).notice = Some(Notice {
+            ok,
+            text: text.into(),
+        });
     }
 
     pub fn clear_notice(&self) {
@@ -880,8 +899,11 @@ async fn run(
     repaint: Repaint,
     mut commands: mpsc::UnboundedReceiver<Command>,
     instance: Option<String>,
+    (transfers, file_jobs): (Transfers, mpsc::UnboundedReceiver<transfers::Job>),
 ) {
     let pipe = control_pipe_name(instance.as_deref());
+    // Files are sent on connections of their own.
+    tokio::spawn(transfers::worker(pipe.clone(), transfers, file_jobs));
     // Pictures are decoded on a thread of their own.
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
     let jobs = remote::spawn_decoder(screen, repaint.clone(), notes_tx);

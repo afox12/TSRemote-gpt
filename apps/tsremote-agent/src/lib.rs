@@ -13,6 +13,7 @@
 //! mouse events that device sends. It acts only on orders of the service,
 //! which decides who may view and control.
 
+mod files;
 mod screen;
 
 use std::path::PathBuf;
@@ -184,6 +185,8 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
     let screen = screen::ScreenShare::spawn(pictures, notices.clone())
         .context("cannot start the capture thread")?;
 
+    // Files other devices send to this desktop.
+    let mut receiver = files::FileReceiver::default();
     // The clipboard is followed only while the screen is shared.
     let mut clipboard: Option<TextWatcher> = None;
     let mut clipboard_poll = tokio::time::interval(CLIPBOARD_POLL);
@@ -206,6 +209,29 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                         screen.stop();
                         clipboard = None;
                     }
+                    Ok(ServiceMessage::FileBegin { id, name, size, from }) => {
+                        match receiver.begin(id, &name, size) {
+                            Ok(()) => tracing::info!(%from, size, "receiving a file"),
+                            Err(message) => {
+                                tracing::warn!(%from, reason = %message, "cannot receive a file");
+                                let _ = notices.send(AgentMessage::FileDone { id, ok: false, message });
+                            }
+                        }
+                    }
+                    Ok(ServiceMessage::FileData { id, data }) => {
+                        if let Err(message) = receiver.data(id, &data) {
+                            let _ = notices.send(AgentMessage::FileDone { id, ok: false, message });
+                        }
+                    }
+                    Ok(ServiceMessage::FileEnd { id }) => {
+                        let (ok, message) = match receiver.end(id) {
+                            Ok(message) => (true, message),
+                            Err(message) => (false, message),
+                        };
+                        tracing::info!(ok, "file transfer finished");
+                        let _ = notices.send(AgentMessage::FileDone { id, ok, message });
+                    }
+                    Ok(ServiceMessage::FileAbort { id }) => receiver.abort(id),
                     Ok(ServiceMessage::SetClipboard { text }) => {
                         // Never logged: it is what the remote user copied.
                         if let Some(watcher) = clipboard.as_mut()

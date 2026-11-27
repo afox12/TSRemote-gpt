@@ -39,6 +39,12 @@ struct Service {
 
 impl Service {
     fn start(tag: &str, agent: bool) -> Self {
+        Self::start_with(tag, agent, &[])
+    }
+
+    /// Starts a service with extra environment variables, which its
+    /// desktop agent inherits.
+    fn start_with(tag: &str, agent: bool, env: &[(&str, &std::ffi::OsStr)]) -> Self {
         let instance = unique(tag);
         let dir = std::env::temp_dir().join(format!("tsremote-exe-{instance}"));
         let port = free_port();
@@ -50,6 +56,9 @@ impl Service {
             .arg(&dir);
         if !agent {
             command.arg("--no-agent");
+        }
+        for (name, value) in env {
+            command.env(name, value);
         }
         let child = command
             .stdin(Stdio::null())
@@ -495,4 +504,124 @@ fn tsremote_capture_probe() -> Result<(), String> {
     tsremote_capture::Capturer::new(0)
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// File transfer from end to end with the real program: B sends files to A,
+/// whose desktop agent saves them - into a directory of this test instead of
+/// the download folder of the person at this machine.
+#[test]
+fn files_sent_from_one_instance_are_saved_by_the_agent_of_the_other() {
+    let source = std::env::temp_dir().join(format!("tsremote-exe-{}", unique("files-src")));
+    let target = std::env::temp_dir().join(format!("tsremote-exe-{}", unique("files-dst")));
+    std::fs::create_dir_all(&source).unwrap();
+    let a = Service::start_with(
+        "files-a",
+        true,
+        &[("TSREMOTE_RECEIVE_DIR", target.as_os_str())],
+    );
+    let b = Service::start("files-b", false);
+    a.wait_until("the agent attaches", |s| {
+        s.json(&["status"])["agent"]["state"] == "connected"
+    });
+
+    let code = a.json(&["pair"])["code"].as_str().unwrap().replace(' ', "");
+    let connected = b.tool(&["connect", &a.address(), "--pair", &code]);
+    assert!(connected.status.success(), "{}", text(&connected));
+    let session = b.json(&["sessions"])[0]["local_id"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+
+    // A few megabytes (several chunks), a small file with a name in another
+    // script, and an empty file.
+    let big: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i.wrapping_mul(31) >> 3) as u8)
+        .collect();
+    let files = [
+        ("big.bin", big.as_slice()),
+        ("说明 notes.txt", "第一行\r\nsecond line".as_bytes()),
+        ("empty.dat", &[][..]),
+    ];
+    let mut args = vec!["send-file".to_owned(), session.clone()];
+    for (name, content) in files {
+        let path = source.join(name);
+        std::fs::write(&path, content).unwrap();
+        args.push(path.to_string_lossy().into_owned());
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let sent = b.tool(&args);
+    assert!(sent.status.success(), "{}", text(&sent));
+    assert_eq!(
+        text(&sent).matches("saved as").count(),
+        3,
+        "{}",
+        text(&sent)
+    );
+    for (name, content) in files {
+        let saved = std::fs::read(target.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(saved == content, "{name} changed on the way");
+    }
+
+    // Sending the same name again keeps the first file.
+    let again = source.join("说明 notes.txt");
+    std::fs::write(&again, b"changed").unwrap();
+    let sent = b.tool(&["send-file", &session, &again.to_string_lossy()]);
+    assert!(sent.status.success(), "{}", text(&sent));
+    assert!(
+        text(&sent).contains("说明 notes (2).txt"),
+        "{}",
+        text(&sent)
+    );
+    assert_eq!(
+        std::fs::read(target.join("说明 notes.txt")).unwrap(),
+        "第一行\r\nsecond line".as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(target.join("说明 notes (2).txt")).unwrap(),
+        b"changed"
+    );
+
+    // A file that does not exist is reported, with exit code 1.
+    let missing = b.tool(&[
+        "send-file",
+        &session,
+        &source.join("nope.bin").to_string_lossy(),
+    ]);
+    assert_eq!(missing.status.code(), Some(1), "{}", text(&missing));
+    assert!(text(&missing).contains("cannot open"), "{}", text(&missing));
+
+    // The controlled device cannot push files to its controller: exit code 1
+    // and nothing saved anywhere.
+    let reverse = a.json(&["sessions"])[0]["local_id"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let pushed = a.tool(&["send-file", &reverse, &again.to_string_lossy()]);
+    assert_eq!(pushed.status.code(), Some(1), "{}", text(&pushed));
+    assert!(
+        text(&pushed).contains("does not accept files"),
+        "{}",
+        text(&pushed)
+    );
+
+    // Nothing unfinished is left behind.
+    let mut names: Vec<String> = std::fs::read_dir(&target)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "big.bin",
+            "empty.dat",
+            "说明 notes (2).txt",
+            "说明 notes.txt"
+        ]
+    );
+
+    drop(a);
+    drop(b);
+    let _ = std::fs::remove_dir_all(&source);
+    let _ = std::fs::remove_dir_all(&target);
 }

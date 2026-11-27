@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use tsremote_protocol::message::VideoPacket;
 
-mod b64 {
+pub(crate) mod b64 {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use serde::{Deserialize, Deserializer, Serializer};

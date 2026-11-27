@@ -16,7 +16,7 @@ use tsremote_network::{Connector, IncomingConnection, PeerConnection};
 use tsremote_protocol::input::InputEvent;
 use tsremote_protocol::limits::MAX_TEXT_BYTES;
 use tsremote_protocol::message::{
-    ClipboardData, InputEvents, VideoPacket, VideoRequest, VideoStop,
+    ClipboardData, FileOffer, InputEvents, VideoPacket, VideoRequest, VideoStop,
 };
 use tsremote_protocol::message::{
     ErrorMessage, ResumeRequest, SessionAccept, SessionCreate, SessionPurpose,
@@ -30,6 +30,7 @@ use crate::backoff;
 use crate::entry::{Command, Entry};
 use crate::error::{FailureKind, SessionError};
 use crate::event::{Direction, RttStats, SessionEvent, SessionInfo, SessionState};
+use crate::files::{FileSender, IncomingFile};
 use crate::handshake::{
     Channel, ClientOutcome, ClientParams, ServerAuth, ServerParams, client_handshake,
     server_authenticate,
@@ -39,6 +40,8 @@ use crate::verify::{NodeInfo, NodeVerifier};
 
 /// Capacity of the event channel; slow subscribers skip older events.
 const EVENT_CAPACITY: usize = 512;
+/// Files from peers that may wait for the application at the same time.
+const INCOMING_FILE_QUEUE: usize = 4;
 
 /// How often expired, disconnected sessions are removed.
 const REAP_INTERVAL: Duration = Duration::from_millis(250);
@@ -111,6 +114,9 @@ struct Inner {
     verifier: Arc<dyn NodeVerifier>,
     settings: SessionSettings,
     events: broadcast::Sender<SessionEvent>,
+    /// Files sent by peers, until the application takes the receiving end.
+    files_tx: mpsc::Sender<IncomingFile>,
+    files_rx: Mutex<Option<mpsc::Receiver<IncomingFile>>>,
     table: Mutex<HashMap<u64, Arc<Entry>>>,
     next_local_id: AtomicU64,
     unauthenticated: AtomicU32,
@@ -344,6 +350,7 @@ impl Inner {
             entry: &entry,
             events: &self.events,
             commands: &mut commands,
+            files: &self.files_tx,
         })
         .await;
         self.finish_incoming(&entry, epoch, exit, purpose);
@@ -761,6 +768,7 @@ impl Inner {
                         entry: &entry,
                         events: &self.events,
                         commands: &mut commands,
+                        files: &self.files_tx,
                     })
                     .await;
                     exit_reason(exit)
@@ -857,6 +865,7 @@ impl SessionManager {
         settings: SessionSettings,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (files_tx, files_rx) = mpsc::channel(INCOMING_FILE_QUEUE);
         let inner = Arc::new(Inner {
             identity,
             trust,
@@ -864,6 +873,8 @@ impl SessionManager {
             verifier,
             settings,
             events,
+            files_tx,
+            files_rx: Mutex::new(Some(files_rx)),
             table: Mutex::new(HashMap::new()),
             next_local_id: AtomicU64::new(1),
             unauthenticated: AtomicU32::new(0),
@@ -1024,6 +1035,42 @@ impl SessionManager {
     pub async fn send_clipboard(&self, local_id: u64, text: String) -> Result<(), SessionError> {
         self.send_control(local_id, Message::Clipboard(ClipboardData { text }))
             .await
+    }
+
+    /// Files that peers send to this device. The application takes this
+    /// once and decides what happens with each file; while nobody reads it,
+    /// incoming files are refused.
+    pub fn take_incoming_files(&self) -> Option<mpsc::Receiver<IncomingFile>> {
+        self.inner
+            .files_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Starts sending a file to the peer of a session. `name` must be a
+    /// plain file name; exactly `size` bytes have to follow.
+    pub async fn send_file(
+        &self,
+        local_id: u64,
+        name: String,
+        size: u64,
+    ) -> Result<FileSender, SessionError> {
+        let entry = self.entry(local_id)?;
+        let Some((connection, session_id)) = entry.with(|state| state.link.clone()) else {
+            return Err(not_connected());
+        };
+        let offer = Message::FileOffer(FileOffer { name, size });
+        let invalid = |e: &dyn std::fmt::Display| {
+            SessionError::new(FailureKind::InvalidRequest, e.to_string())
+        };
+        offer.validate().map_err(|e| invalid(&e))?;
+        let (mut writer, reader) = connection.open_control().await?;
+        match writer.send(session_id, &offer).await {
+            Ok(()) => Ok(FileSender::new(writer, reader, session_id, size)),
+            Err(tsremote_network::NetworkError::Protocol(e)) => Err(invalid(&e)),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Where to put pictures of this device's screen for the peer of the

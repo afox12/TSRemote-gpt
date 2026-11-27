@@ -12,9 +12,10 @@ use crate::error::ProtocolError;
 use crate::input::{InputEvent, MAX_EVENTS};
 use crate::limits::{
     MAX_CLIPBOARD_BYTES, MAX_CLIPBOARD_PAYLOAD, MAX_CONTROL_PAYLOAD, MAX_DEVICE_NAME_BYTES,
-    MAX_DEVICE_NAME_CHARS, MAX_HANDSHAKE_PAYLOAD, MAX_PLATFORM_BYTES, MAX_REASON_BYTES,
-    MAX_SMALL_PAYLOAD, MAX_SPAKE_MESSAGE_BYTES, MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES,
-    MAX_VIDEO_DATA, MAX_VIDEO_PAYLOAD,
+    MAX_DEVICE_NAME_CHARS, MAX_FILE_CHUNK, MAX_FILE_CHUNK_PAYLOAD, MAX_FILE_NAME_BYTES,
+    MAX_HANDSHAKE_PAYLOAD, MAX_PLATFORM_BYTES, MAX_REASON_BYTES, MAX_SMALL_PAYLOAD,
+    MAX_SPAKE_MESSAGE_BYTES, MAX_TEXT_BYTES, MAX_VERSION_STRING_BYTES, MAX_VIDEO_DATA,
+    MAX_VIDEO_PAYLOAD,
 };
 use crate::types::{Capabilities, CloseReason, ErrorCode, Permissions};
 use crate::version::Version;
@@ -45,6 +46,10 @@ pub enum MessageType {
     VideoStop = 0x0102,
     InputEvents = 0x0110,
     Clipboard = 0x0130,
+    FileOffer = 0x0140,
+    FileChunk = 0x0141,
+    FileEnd = 0x0142,
+    FileResult = 0x0143,
     Error = 0x00FF,
 }
 
@@ -52,13 +57,9 @@ pub enum MessageType {
 /// peer sending them gets a precise error, but they are not implemented.
 pub mod reserved {
     pub const AUDIO_PACKET: u16 = 0x0120;
-    pub const FILE_TRANSFER: u16 = 0x0140;
 
     /// All reserved type numbers with their names.
-    pub const ALL: [(u16, &str); 2] = [
-        (AUDIO_PACKET, "AudioPacket"),
-        (FILE_TRANSFER, "FileTransfer"),
-    ];
+    pub const ALL: [(u16, &str); 1] = [(AUDIO_PACKET, "AudioPacket")];
 
     pub fn is_reserved(raw: u16) -> bool {
         ALL.iter().any(|(code, _)| *code == raw)
@@ -67,7 +68,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 20] = [
+    pub const ALL: [MessageType; 24] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -87,6 +88,10 @@ impl MessageType {
         MessageType::VideoStop,
         MessageType::InputEvents,
         MessageType::Clipboard,
+        MessageType::FileOffer,
+        MessageType::FileChunk,
+        MessageType::FileEnd,
+        MessageType::FileResult,
         MessageType::Error,
     ];
 
@@ -115,6 +120,10 @@ impl MessageType {
             MessageType::VideoStop => "VideoStop",
             MessageType::InputEvents => "InputEvents",
             MessageType::Clipboard => "Clipboard",
+            MessageType::FileOffer => "FileOffer",
+            MessageType::FileChunk => "FileChunk",
+            MessageType::FileEnd => "FileEnd",
+            MessageType::FileResult => "FileResult",
             MessageType::Error => "Error",
         }
     }
@@ -126,6 +135,7 @@ impl MessageType {
             MessageType::Text | MessageType::InputEvents => MAX_CONTROL_PAYLOAD,
             MessageType::VideoPacket => MAX_VIDEO_PAYLOAD,
             MessageType::Clipboard => MAX_CLIPBOARD_PAYLOAD,
+            MessageType::FileChunk => MAX_FILE_CHUNK_PAYLOAD,
             _ => MAX_HANDSHAKE_PAYLOAD,
         }
     }
@@ -344,6 +354,62 @@ pub struct ClipboardData {
     pub text: String,
 }
 
+/// Whether `name` can be used as a file name on the receiving device as it
+/// is: no directory, nothing Windows treats specially.
+pub fn is_safe_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_FILE_NAME_BYTES
+        || name.ends_with(['.', ' '])
+        || name.starts_with(' ')
+        || name
+            .chars()
+            .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+    {
+        return false;
+    }
+    // Device names are special with any extension ("NUL.txt").
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|rest| matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+    };
+    !(matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT"))
+}
+
+/// Announces a file. First frame on a stream of its own, opened by the
+/// sender; followed by [`FileChunk`]s and one [`FileEnd`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOffer {
+    /// File name without any directory.
+    pub name: String,
+    /// Exact size in bytes.
+    pub size: u64,
+}
+
+/// The next bytes of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChunk {
+    pub data: Vec<u8>,
+}
+
+/// All bytes of the file were sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEnd {}
+
+/// The receiver's answer, on the stream of the file: once, at the end or as
+/// soon as it gives up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileResult {
+    pub ok: bool,
+    /// Where the file was saved, or why it was not.
+    pub message: String,
+}
+
 /// Reports a failure. When `fatal` is set the sender closes the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorMessage {
@@ -406,6 +472,10 @@ pub enum Message {
     VideoStop(VideoStop),
     InputEvents(InputEvents),
     Clipboard(ClipboardData),
+    FileOffer(FileOffer),
+    FileChunk(FileChunk),
+    FileEnd(FileEnd),
+    FileResult(FileResult),
     Error(ErrorMessage),
 }
 
@@ -531,6 +601,10 @@ impl Message {
             Message::VideoStop(_) => MessageType::VideoStop,
             Message::InputEvents(_) => MessageType::InputEvents,
             Message::Clipboard(_) => MessageType::Clipboard,
+            Message::FileOffer(_) => MessageType::FileOffer,
+            Message::FileChunk(_) => MessageType::FileChunk,
+            Message::FileEnd(_) => MessageType::FileEnd,
+            Message::FileResult(_) => MessageType::FileResult,
             Message::Error(_) => MessageType::Error,
         }
     }
@@ -622,6 +696,26 @@ impl Message {
                 }
                 Ok(())
             }
+            Message::FileOffer(m) => {
+                if !is_safe_file_name(&m.name) {
+                    return Err(ProtocolError::InvalidField {
+                        field: "name",
+                        reason: "not usable as a file name",
+                    });
+                }
+                Ok(())
+            }
+            Message::FileChunk(m) => {
+                check_len("data", m.data.len(), MAX_FILE_CHUNK)?;
+                if m.data.is_empty() {
+                    return Err(ProtocolError::InvalidField {
+                        field: "data",
+                        reason: "empty",
+                    });
+                }
+                Ok(())
+            }
+            Message::FileResult(m) => check_reason("message", &m.message),
             Message::InputEvents(m) => {
                 check_len("events", m.events.len(), MAX_EVENTS)?;
                 if m.events.is_empty() || !m.events.iter().all(InputEvent::is_valid) {
@@ -637,6 +731,7 @@ impl Message {
             | Message::PairConfirm(_)
             | Message::PairComplete(_)
             | Message::VideoStop(_)
+            | Message::FileEnd(_)
             | Message::Heartbeat(_)
             | Message::HeartbeatResponse(_) => Ok(()),
         }
@@ -665,6 +760,10 @@ impl Message {
             Message::VideoStop(m) => encode_body(m),
             Message::InputEvents(m) => encode_body(m),
             Message::Clipboard(m) => encode_body(m),
+            Message::FileOffer(m) => encode_body(m),
+            Message::FileChunk(m) => encode_body(m),
+            Message::FileEnd(m) => encode_body(m),
+            Message::FileResult(m) => encode_body(m),
             Message::Error(m) => encode_body(m),
         }?;
         let max = self.message_type().max_body_len();
@@ -706,6 +805,10 @@ impl Message {
             MessageType::VideoStop => Message::VideoStop(decode_body(body)?),
             MessageType::InputEvents => Message::InputEvents(decode_body(body)?),
             MessageType::Clipboard => Message::Clipboard(decode_body(body)?),
+            MessageType::FileOffer => Message::FileOffer(decode_body(body)?),
+            MessageType::FileChunk => Message::FileChunk(decode_body(body)?),
+            MessageType::FileEnd => Message::FileEnd(decode_body(body)?),
+            MessageType::FileResult => Message::FileResult(decode_body(body)?),
             MessageType::Error => Message::Error(decode_body(body)?),
         };
         message.validate()?;
@@ -716,6 +819,52 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_that_could_leave_the_download_folder_are_refused() {
+        for good in [
+            "a.txt",
+            "报告 2026.pdf",
+            "archive.tar.gz",
+            ".gitignore",
+            "no extension",
+            "console.log",
+            "com10.txt",
+        ] {
+            assert!(is_safe_file_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "..\\x",
+            "C:x",
+            "a:b",
+            "x?",
+            "x*",
+            "a|b",
+            "<a>",
+            "a\"b",
+            "trailing.",
+            "trailing ",
+            " leading",
+            "nul",
+            "NUL.txt",
+            "con",
+            "Com1",
+            "lpt9.doc",
+            "aux.h",
+            "prn",
+            "a\nb",
+            "a\0b",
+        ] {
+            assert!(!is_safe_file_name(bad), "{bad:?}");
+        }
+        assert!(is_safe_file_name(&"x".repeat(255)));
+        assert!(!is_safe_file_name(&"x".repeat(256)));
+    }
 
     #[test]
     fn type_codes_are_unique_and_resolve() {

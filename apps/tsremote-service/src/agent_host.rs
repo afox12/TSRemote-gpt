@@ -170,6 +170,8 @@ async fn serve_agent(
     shared.set_agent(view(desktop));
 
     let mut agent_commands = shared.agent_cmd.subscribe();
+    // Only one agent is served at a time, so this never waits.
+    let mut agent_data = shared.agent_data_rx.lock().await;
     // A viewer may have asked before the agent was (re)connected.
     let pending = *lock(&shared.capture_target);
     if let Some((_, request)) = pending {
@@ -238,6 +240,11 @@ async fn serve_agent(
                         });
                     }
                 }
+                Ok(AgentMessage::FileDone { id, ok, message }) => {
+                    if let Some(waiting) = lock(&shared.file_verdicts).remove(&id) {
+                        let _ = waiting.send(if ok { Ok(message) } else { Err(message) });
+                    }
+                }
                 Ok(AgentMessage::DesktopChanged { desktop: changed }) => {
                     desktop = changed;
                     shared.set_agent(view(desktop));
@@ -258,6 +265,11 @@ async fn serve_agent(
                 }
                 nonce += 1;
                 if writer.write(&ServiceMessage::Ping { nonce }).await.is_err() {
+                    break;
+                }
+            },
+            Some(piece) = agent_data.recv() => {
+                if writer.write(&piece).await.is_err() {
                     break;
                 }
             },

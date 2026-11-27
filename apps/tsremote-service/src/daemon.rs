@@ -24,7 +24,7 @@ use tsremote_session::{
 use tsremote_tailscale::{CachingProvider, CliProvider, TailscaleProvider};
 
 use crate::state::{Activity, Shared, Tailscale};
-use crate::{agent_host, control, listener, monitor};
+use crate::{agent_host, control, files, listener, monitor};
 
 /// Time sessions get to close cleanly when the daemon stops.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -219,6 +219,7 @@ impl Daemon {
         let (shutdown, _) = watch::channel(false);
         let (stop_request, _) = watch::channel(false);
         let (activity, _) = watch::channel(Activity::default());
+        let (agent_data, agent_data_rx) = tokio::sync::mpsc::channel(4);
         let shared = Arc::new(Shared {
             mode,
             paths,
@@ -242,6 +243,9 @@ impl Daemon {
             session_change: Notify::new(),
             activity,
             clipboard_in: broadcast::channel(16).0,
+            agent_data,
+            agent_data_rx: tokio::sync::Mutex::new(agent_data_rx),
+            file_verdicts: Mutex::new(HashMap::new()),
             agent_cmd: broadcast::channel(256).0,
             capture_target: Mutex::new(None),
         });
@@ -286,6 +290,10 @@ impl Daemon {
             shared.shutdown.subscribe(),
         )));
         tasks.push(tokio::spawn(monitor::forward_session_events(
+            shared.clone(),
+            shared.shutdown.subscribe(),
+        )));
+        tasks.push(tokio::spawn(files::receive(
             shared.clone(),
             shared.shutdown.subscribe(),
         )));

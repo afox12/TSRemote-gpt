@@ -11,6 +11,7 @@
 //! * [`process`] - process queries;
 //! * [`session`] - interactive sessions and starting a process inside one;
 //! * [`display`] - desktop metrics of the current session;
+//! * [`shell`] - known folders and the file picker;
 //! * [`service`] - managing the Windows service through the SCM.
 
 #[cfg(not(windows))]
@@ -28,6 +29,7 @@ pub mod process;
 pub mod security;
 pub mod service;
 pub mod session;
+pub mod shell;
 mod util;
 
 pub use error::{PlatformError, Result};

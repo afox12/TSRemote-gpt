@@ -31,6 +31,8 @@ pub enum AgentMessage {
     CaptureFailed { reason: String },
     /// Text was copied on the desktop while its screen is shared.
     Clipboard { text: String },
+    /// A file was saved (`message` says where) or could not be.
+    FileDone { id: u64, ok: bool, message: String },
 }
 
 /// Messages sent by the service.
@@ -61,6 +63,24 @@ pub enum ServiceMessage {
     Input { events: Vec<InputEvent> },
     /// Put this text on the clipboard of the desktop.
     SetClipboard { text: String },
+    /// A device sends a file: prepare to save it.
+    FileBegin {
+        id: u64,
+        name: String,
+        size: u64,
+        /// Name of the sending device.
+        from: String,
+    },
+    /// The next bytes of a file.
+    FileData {
+        id: u64,
+        #[serde(with = "crate::media::b64")]
+        data: Vec<u8>,
+    },
+    /// The file is complete: save it and answer with `FileDone`.
+    FileEnd { id: u64 },
+    /// The transfer was cut short: discard what was received.
+    FileAbort { id: u64 },
     /// The agent must exit.
     Shutdown { reason: String },
 }

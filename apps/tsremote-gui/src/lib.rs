@@ -9,6 +9,7 @@ mod app;
 mod backend;
 mod local;
 mod remote;
+mod transfers;
 
 use eframe::egui;
 

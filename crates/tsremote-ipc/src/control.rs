@@ -75,6 +75,21 @@ pub enum Request {
         local_id: u64,
         text: String,
     },
+    /// Starts sending a file to the device of a session. This connection
+    /// then carries the file ([`Request::FileData`], [`Request::FileEnd`])
+    /// and nothing else; closing it abandons the transfer.
+    FileBegin {
+        local_id: u64,
+        name: String,
+        size: u64,
+    },
+    /// The next bytes of the file started on this connection.
+    FileData {
+        #[serde(with = "crate::media::b64")]
+        data: Vec<u8>,
+    },
+    /// The file is complete; answered with [`Response::FileSaved`].
+    FileEnd,
     /// Asks the service to push [`Event`]s on this connection.
     Subscribe,
     /// Stops a service running in console mode.
@@ -113,6 +128,9 @@ impl Request {
             Request::StopVideo { .. } => "stop_video",
             Request::Input { .. } => "input",
             Request::Clipboard { .. } => "clipboard",
+            Request::FileBegin { .. } => "file_begin",
+            Request::FileData { .. } => "file_data",
+            Request::FileEnd => "file_end",
             Request::Shutdown => "shutdown",
         }
     }
@@ -346,6 +364,10 @@ pub enum Response {
         device_id: DeviceId,
         name: String,
         sessions_closed: usize,
+    },
+    /// The remote device has the complete file; `message` says where.
+    FileSaved {
+        message: String,
     },
 }
 

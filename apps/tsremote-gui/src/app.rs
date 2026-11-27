@@ -1,5 +1,6 @@
 //! The window of TS Remote.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
@@ -11,6 +12,7 @@ use tsremote_session::{Direction, SessionState};
 
 use crate::backend::{Backend, Command, Quality, Viewing};
 use crate::remote::{self, InputMapper, RateMeter};
+use crate::transfers::TransferState;
 
 const GREEN: Color32 = Color32::from_rgb(64, 160, 88);
 const AMBER: Color32 = Color32::from_rgb(200, 140, 30);
@@ -122,6 +124,22 @@ impl App {
             control: true,
             fullscreen: false,
         }
+    }
+
+    /// The session selected in the list, when files can be sent on it.
+    fn selected_outgoing(&self) -> Option<(u64, String)> {
+        let selected = self.selected_session?;
+        self.backend.read(|m| {
+            m.sessions
+                .iter()
+                .map(|s| &s.session)
+                .find(|s| {
+                    s.local_id == selected
+                        && s.direction == Direction::Outgoing
+                        && s.state.is_active()
+                })
+                .map(|s| (s.local_id, s.peer_name.clone()))
+        })
     }
 
     fn quality(&self) -> Quality {
@@ -557,6 +575,14 @@ impl App {
                                 quality,
                             });
                         }
+                        if s.direction == Direction::Outgoing
+                            && s.state.is_active()
+                            && ui.button("Send files...").clicked()
+                        {
+                            self.backend
+                                .transfers()
+                                .pick(s.local_id, format!("Send files to {}", s.peer_name));
+                        }
                         if ui.button("Disconnect").clicked() {
                             self.backend.send(Command::Disconnect {
                                 local_id: s.local_id,
@@ -582,6 +608,8 @@ impl App {
             });
             ui.weak("Received messages appear in the Log tab.");
         }
+        ui.add_space(6.0);
+        self.transfers_strip(ui);
     }
 
     /// Sends keyboard and mouse events to the device whose screen is shown.
@@ -625,6 +653,74 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Queues files for the device of a session, or says why not.
+    fn send_files(&mut self, target: Option<(u64, String)>, paths: Vec<PathBuf>) {
+        match target {
+            Some((local_id, peer)) => {
+                self.backend
+                    .notify(true, format!("Sending {} file(s) to {peer}.", paths.len()));
+                self.backend.transfers().enqueue(local_id, paths);
+            }
+            None => self.backend.notify(
+                false,
+                "Connect to a device first; files are sent to the device you control.",
+            ),
+        }
+    }
+
+    /// The files on their way: one line each, with progress.
+    fn transfers_strip(&mut self, ui: &mut egui::Ui) {
+        let transfers = self.backend.transfers().snapshot();
+        if transfers.is_empty() {
+            return;
+        }
+        let megabytes = |bytes: u64| bytes as f64 / 1_048_576.0;
+        // The newest few; the rest is history.
+        let shown = transfers.len().saturating_sub(4);
+        for transfer in &transfers[shown..] {
+            ui.horizontal(|ui| {
+                ui.label(&transfer.name);
+                match &transfer.state {
+                    TransferState::Waiting => {
+                        ui.weak("waiting");
+                    }
+                    TransferState::Sending => {
+                        let fraction = if transfer.size == 0 {
+                            0.0
+                        } else {
+                            transfer.sent as f32 / transfer.size as f32
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_width(160.0)
+                                .show_percentage(),
+                        );
+                        ui.weak(format!(
+                            "{:.1} of {:.1} MB",
+                            megabytes(transfer.sent),
+                            megabytes(transfer.size)
+                        ));
+                    }
+                    TransferState::Done(answer) => {
+                        ui.colored_label(GREEN, answer);
+                    }
+                    TransferState::Failed(reason) => {
+                        ui.colored_label(RED, format!("not sent: {reason}"));
+                    }
+                }
+                if !transfer.state.is_finished() && ui.small_button("Cancel").clicked() {
+                    self.backend.transfers().cancel(transfer.id);
+                }
+            });
+        }
+        if transfers.iter().any(|t| t.state.is_finished())
+            && ui.small_button("Clear list").clicked()
+        {
+            self.backend.transfers().clear_finished();
+        }
+        ui.separator();
     }
 
     fn screen_tab(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
@@ -707,11 +803,21 @@ impl App {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
+            if ui
+                .button("Send files...")
+                .on_hover_text("Files are saved in the Downloads\\TS Remote folder of the remote device. You can also drop files on this window.")
+                .clicked()
+            {
+                self.backend
+                    .transfers()
+                    .pick(local_id, format!("Send files to {}", viewing.peer));
+            }
             if ui.button("Stop viewing").clicked() {
                 self.release_remote_input(local_id);
                 self.backend.send(Command::StopVideo { local_id });
             }
         });
+        self.transfers_strip(ui);
 
         // The newest picture becomes the texture that is drawn.
         if let Some((picture_of, image)) = self.backend.take_picture()
@@ -881,6 +987,23 @@ impl eframe::App for App {
         }
         let viewing = self.backend.read(|m| m.viewing.clone());
         self.follow_viewing(ui, viewing.as_ref());
+        // Files dropped on the window go to the device that is controlled,
+        // or else to the session selected in the list.
+        let dropped: Vec<PathBuf> = ui.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let target = viewing
+                .as_ref()
+                .map(|v| (v.local_id, v.peer.clone()))
+                .or_else(|| self.selected_outgoing());
+            self.send_files(target, dropped);
+        }
         // Keys must not stay pressed on the remote device while its
         // picture is not in front.
         if let Some(viewing) = &viewing

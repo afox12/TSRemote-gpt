@@ -250,6 +250,18 @@ mod tests {
             Message::Clipboard(crate::message::ClipboardData {
                 text: "copied 文本\r\nline 2".into(),
             }),
+            Message::FileOffer(crate::message::FileOffer {
+                name: "报告 final.pdf".into(),
+                size: 5_000_000_000,
+            }),
+            Message::FileChunk(crate::message::FileChunk {
+                data: vec![1, 2, 3, 0, 255],
+            }),
+            Message::FileEnd(crate::message::FileEnd {}),
+            Message::FileResult(crate::message::FileResult {
+                ok: true,
+                message: "saved as 报告 final (2).pdf".into(),
+            }),
             Message::Error(ErrorMessage::fatal(
                 ErrorCode::NOT_PAIRED,
                 "device is not paired",
@@ -382,7 +394,7 @@ mod tests {
 
     #[test]
     fn reserved_and_unknown_types_are_rejected() {
-        for raw in [reserved::AUDIO_PACKET, reserved::FILE_TRANSFER, 0x7abc] {
+        for raw in [reserved::AUDIO_PACKET, 0x7abc] {
             let header = FrameHeader {
                 version: Version::CURRENT,
                 message_type: raw,

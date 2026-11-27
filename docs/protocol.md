@@ -107,6 +107,10 @@ over after the body are an error.
 | 0x0102 | VideoStop | both | 4 KiB |
 | 0x0110 | InputEvents | viewer → sharer | 64 KiB (≤ 64 events) |
 | 0x0130 | Clipboard | both, between viewer and sharer | 256 KiB + 16 B |
+| 0x0140 | FileOffer | sender, first frame of a file stream | 4 KiB |
+| 0x0141 | FileChunk | sender, on the file stream | 256 KiB + 16 B |
+| 0x0142 | FileEnd | sender, on the file stream | 4 KiB |
+| 0x0143 | FileResult | receiver, on the file stream | 4 KiB |
 | 0x00FF | Error | both | 4 KiB |
 
 C = connecting device, S = accepting device. `PairConfirm`, `PairComplete`,
@@ -119,7 +123,6 @@ Reserved for later versions (recognised and rejected with a precise error):
 | Type | Name |
 |---:|---|
 | 0x0120 | AudioPacket |
-| 0x0140 | FileTransfer |
 
 ### Field summary
 
@@ -150,6 +153,9 @@ Reserved for later versions (recognised and rejected with a precise error):
 * **VideoStop**: no fields. Ends screen sharing; also the answer to a
   request that is not permitted (after a non-fatal `Error`).
 * **Clipboard**: `text` (1 byte to 256 KiB of UTF-8, no NUL character)
+* **FileOffer**: `name` (a plain file name, see below), `size` (bytes) ·
+  **FileChunk**: `data` (1 byte to 256 KiB) · **FileEnd**: no fields ·
+  **FileResult**: `ok`, `message` (where the file was saved, or why not)
 * **InputEvents**: `events`, each one of `MouseMove { x, y }` (0..65535
   across the shared display), `MouseButton { button, down }` (0 left,
   1 right, 2 middle), `MouseWheel { dx, dy }` (120 per notch),
@@ -186,11 +192,12 @@ TLS handshake; otherwise the connection is rejected (`identity_mismatch`).
 | 9 | input | control-input |
 | 10 | audio *(reserved)* | audio *(reserved)* |
 | 11 | clipboard | clipboard |
-| 12 | file-transfer *(reserved)* | file-transfer *(reserved)* |
+| 12 | file-transfer | file-transfer |
 | 13 | | unattended *(reserved)* |
 
-A 1.0 build announces capabilities 0-2, 8, 9 and 11. Pairing grants the
-permissions incoming-session, view-screen, control-input and clipboard.
+A 1.0 build announces capabilities 0-2, 8, 9, 11 and 12. Pairing grants
+the permissions incoming-session, view-screen, control-input, clipboard and
+file-transfer.
 
 ## Handshake
 
@@ -272,3 +279,29 @@ screen. Invalid events are ignored one by one.
 accepts it from the device it connected to, and from a device that
 connected to it only with the `clipboard` permission and while that device
 views the screen. Text that is not accepted is dropped without an answer.
+
+## File transfer
+
+A device sends a file to the device it connected to; the receiver needs to
+have granted `file-transfer`. Each file uses one bidirectional QUIC stream,
+opened by the sender:
+
+```text
+sender:    FileOffer  FileChunk ... FileChunk  FileEnd
+receiver:                                               FileResult
+```
+
+* The chunks carry exactly `size` bytes in total. More, fewer, or a stream
+  that ends without `FileEnd` make the receiver discard the file.
+* The receiver answers once with `FileResult`. It may do so early - without
+  the permission, when it cannot save the file, when it is busy - and then
+  stops reading the stream; the sender sees its writes fail and reads the
+  result.
+* `name` must be usable as a file name as it is: no path separator, none of
+  `\ / : * ? " < > |`, no control character, not empty, at most 255 bytes,
+  no leading space, no trailing space or dot, and not a Windows device name
+  (`CON`, `NUL`, `COM1`, ... with or without an extension). An offer with any
+  other name is a protocol error. The receiver chooses the directory and
+  never overwrites an existing file.
+* A device accepts at most 8 streams (pictures and files) from its peer at a
+  time; further streams are refused until one ends.

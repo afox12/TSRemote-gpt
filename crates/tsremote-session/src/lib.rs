@@ -20,6 +20,7 @@ pub mod backoff;
 mod entry;
 pub mod error;
 pub mod event;
+pub mod files;
 mod handshake;
 pub mod manager;
 mod runner;
@@ -27,5 +28,6 @@ pub mod verify;
 
 pub use error::{FailureKind, SessionError};
 pub use event::{Direction, RttStats, SessionEvent, SessionInfo, SessionState};
+pub use files::{FileEvent, FileSender, IncomingFile};
 pub use manager::{ConnectRequest, SessionManager, SessionSettings, TargetResolver};
 pub use verify::{NoNodeVerification, NodeInfo, NodeVerifier, TailscaleNodeVerifier};

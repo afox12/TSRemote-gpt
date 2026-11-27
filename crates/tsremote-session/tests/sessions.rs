@@ -1572,3 +1572,164 @@ async fn clipboard_text_flows_both_ways_and_needs_its_permission() {
             .is_active()
     );
 }
+
+/// Collects one incoming file the way an application would.
+async fn collect_file(mut file: tsremote_session::IncomingFile) -> (Vec<u8>, bool) {
+    use tsremote_session::FileEvent;
+    let mut content = Vec::new();
+    let mut complete = false;
+    while let Some(event) = file.events.recv().await {
+        match event {
+            FileEvent::Data(data) => content.extend_from_slice(&data),
+            FileEvent::End => complete = true,
+        }
+    }
+    let verdict = if complete {
+        Ok(format!("saved {} ({} bytes)", file.name, content.len()))
+    } else {
+        Err("incomplete".to_owned())
+    };
+    let _ = file.verdict.send(verdict);
+    (content, complete)
+}
+
+#[tokio::test]
+async fn files_travel_from_the_controller_to_the_controlled_device() {
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let session = viewer.pair_with(&host).await;
+    let mut incoming = host.manager.take_incoming_files().unwrap();
+    assert!(host.manager.take_incoming_files().is_none(), "taken once");
+
+    // 1. A file of several chunks arrives complete and unchanged.
+    let content: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    let mut sender = viewer
+        .manager
+        .send_file(
+            session.local_id,
+            "报告 final.bin".into(),
+            content.len() as u64,
+        )
+        .await
+        .unwrap();
+    let receiving = tokio::spawn(async move {
+        let file = incoming.recv().await.unwrap();
+        let info = (file.name.clone(), file.size, file.peer_name.clone());
+        let (content, complete) = collect_file(file).await;
+        (info, content, complete, incoming)
+    });
+    for chunk in content.chunks(200_000) {
+        sender.send(chunk.to_vec()).await.unwrap();
+    }
+    assert_eq!(sender.remaining(), 0);
+    let answer = sender.finish().await.unwrap();
+    assert_eq!(answer, "saved 报告 final.bin (700000 bytes)");
+    let ((name, size, peer), received, complete, mut incoming) = receiving.await.unwrap();
+    assert_eq!((name.as_str(), size), ("报告 final.bin", 700_000));
+    assert_eq!(peer, "viewer");
+    assert!(complete);
+    assert!(received == content, "the content changed on the way");
+
+    // 2. An empty file is a file too.
+    let sender = viewer
+        .manager
+        .send_file(session.local_id, "empty.txt".into(), 0)
+        .await
+        .unwrap();
+    let receiving = tokio::spawn(async move {
+        let file = incoming.recv().await.unwrap();
+        let outcome = collect_file(file).await;
+        (outcome, incoming)
+    });
+    assert_eq!(sender.finish().await.unwrap(), "saved empty.txt (0 bytes)");
+    let ((received, complete), mut incoming) = receiving.await.unwrap();
+    assert!(received.is_empty() && complete);
+
+    // 3. Names that could leave the download folder never leave this device.
+    for name in [r"..\evil.exe", "a/b", "NUL", ""] {
+        let error = viewer
+            .manager
+            .send_file(session.local_id, name.into(), 1)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, FailureKind::InvalidRequest, "{name:?}");
+    }
+
+    // 4. More or fewer bytes than announced are refused on the sending side.
+    let mut sender = viewer
+        .manager
+        .send_file(session.local_id, "short.bin".into(), 10)
+        .await
+        .unwrap();
+    assert!(sender.send(vec![0; 11]).await.is_err());
+    sender.send(vec![0; 4]).await.unwrap();
+    assert_eq!(
+        sender.finish().await.unwrap_err().kind,
+        FailureKind::InvalidRequest
+    );
+    // The receiver sees a transfer that was cut short and discards it.
+    let file = incoming.recv().await.unwrap();
+    let (received, complete) = collect_file(file).await;
+    assert_eq!((received.len(), complete), (4, false));
+
+    // 5. The application refuses a file: the sender learns why.
+    let mut sender = viewer
+        .manager
+        .send_file(session.local_id, "unwanted.bin".into(), 3)
+        .await
+        .unwrap();
+    let file = incoming.recv().await.unwrap();
+    let _ = file.verdict.send(Err("the disk is full".to_owned()));
+    drop(file.events);
+    sender.send(vec![1, 2, 3]).await.ok();
+    let error = sender.finish().await.unwrap_err();
+    assert!(error.message.contains("the disk is full"), "{error:?}");
+
+    // 6. The controlled device cannot push files to its controller.
+    let reverse = host.manager.sessions()[0].local_id;
+    let sender = host
+        .manager
+        .send_file(reverse, "pushed.bin".into(), 0)
+        .await
+        .unwrap();
+    let error = sender.finish().await.unwrap_err();
+    assert!(error.message.contains("does not accept files"), "{error:?}");
+
+    // 7. Without the permission nothing reaches the application.
+    viewer.manager.close(session.local_id).await.unwrap();
+    wait_for("sessions to end", WAIT, || {
+        host.manager.sessions().is_empty()
+    })
+    .await;
+    assert!(
+        host.trust
+            .set_permissions(
+                &viewer.id(),
+                Permissions::INCOMING_SESSION | Permissions::VIEW_SCREEN
+            )
+            .unwrap()
+    );
+    let second = viewer
+        .manager
+        .connect(viewer.request(host.addr, Some(host.id())))
+        .await
+        .unwrap();
+    let sender = viewer
+        .manager
+        .send_file(second.local_id, "denied.bin".into(), 0)
+        .await
+        .unwrap();
+    let error = sender.finish().await.unwrap_err();
+    assert_eq!(error.kind, FailureKind::PermissionDenied);
+    assert!(incoming.try_recv().is_err());
+    // The session survives all of this.
+    assert!(
+        viewer
+            .manager
+            .session(second.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+}

@@ -16,7 +16,7 @@ state: [PROJECT_STATUS.md](PROJECT_STATUS.md).
 | 6 | Remote screen window: display, scaling, full screen | implemented; seen working once on one machine, not yet tried by the owner |
 | 7 | Keyboard and mouse control (SendInput) | implemented; tested on one machine. Secure desktop and elevated windows not reachable yet |
 | 8 | Clipboard (text first, then files and images) | text implemented; tested in parts on one machine (see PROJECT_STATUS, ISSUE-020) |
-| 9 | File transfer | not started |
+| 9 | File transfer | sending to the controlled device implemented and tested on one machine; fetching and resume not started |
 | 10 | System audio (WASAPI loopback) | not started |
 | 11 | Multiple monitors, resolution and quality settings | not started |
 | 12 | Unattended access policy, connection history, permission management | not started |

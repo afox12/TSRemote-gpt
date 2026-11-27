@@ -34,6 +34,9 @@ const OUTBOX: usize = 256;
 /// Heartbeat interval of `ping` probes.
 const PING_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Answer to a piece of a file that belongs to no transfer.
+const NO_TRANSFER: &str = "no file transfer was started on this connection";
+
 /// Who may change state through the control pipe.
 ///
 /// * console mode: the pipe only admits the user running the instance;
@@ -72,6 +75,8 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
 
     let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     let mut subscription: Option<tokio::task::JoinHandle<()>> = None;
+    // A file this client is sending to another device.
+    let mut file: Option<tsremote_session::FileSender> = None;
     // Sessions whose remote screen this client views.
     let mut videos: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut shutdown = shared.shutdown.subscribe();
@@ -143,6 +148,53 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
                         }
                         Err(e) => Err(e.into()),
                     },
+                };
+                let _ = out_tx.send(ServerMessage::reply(id, result)).await;
+                continue;
+            }
+            // A file: this connection carries it piece by piece. Waiting
+            // for the network here is intended - it slows the sender down.
+            Request::FileBegin {
+                local_id,
+                name,
+                size,
+            } => {
+                let result = match shared
+                    .manager
+                    .send_file(*local_id, name.clone(), *size)
+                    .await
+                {
+                    Ok(sender) => {
+                        file = Some(sender);
+                        Ok(Response::Ok)
+                    }
+                    Err(e) => Err(e.into()),
+                };
+                let _ = out_tx.send(ServerMessage::reply(id, result)).await;
+                continue;
+            }
+            Request::FileData { data } => {
+                let result = match file.take() {
+                    None => Err(IpcError::invalid(NO_TRANSFER)),
+                    Some(mut sender) => match sender.send(data.clone()).await {
+                        Ok(()) => {
+                            file = Some(sender);
+                            Ok(Response::Ok)
+                        }
+                        Err(e) => Err(e.into()),
+                    },
+                };
+                let _ = out_tx.send(ServerMessage::reply(id, result)).await;
+                continue;
+            }
+            Request::FileEnd => {
+                let result = match file.take() {
+                    None => Err(IpcError::invalid(NO_TRANSFER)),
+                    Some(sender) => sender
+                        .finish()
+                        .await
+                        .map(|message| Response::FileSaved { message })
+                        .map_err(Into::into),
                 };
                 let _ = out_tx.send(ServerMessage::reply(id, result)).await;
                 continue;
@@ -601,9 +653,12 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
             Ok(Response::Ok)
         }
         // Handled by the connection loop.
-        Request::Subscribe | Request::StartVideo { .. } | Request::StopVideo { .. } => {
-            Ok(Response::Ok)
-        }
+        Request::Subscribe
+        | Request::StartVideo { .. }
+        | Request::StopVideo { .. }
+        | Request::FileBegin { .. }
+        | Request::FileData { .. }
+        | Request::FileEnd => Ok(Response::Ok),
     }
 }
 

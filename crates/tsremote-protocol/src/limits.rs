@@ -61,3 +61,12 @@ pub const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 
 /// Upper bound of a `Clipboard` body.
 pub const MAX_CLIPBOARD_PAYLOAD: u32 = MAX_CLIPBOARD_BYTES as u32 + 16;
+
+/// Longest file name accepted in a `FileOffer`, in bytes of UTF-8.
+pub const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Largest piece of a file carried in one `FileChunk`.
+pub const MAX_FILE_CHUNK: usize = 256 * 1024;
+
+/// Upper bound of a `FileChunk` body.
+pub const MAX_FILE_CHUNK_PAYLOAD: u32 = MAX_FILE_CHUNK as u32 + 16;
