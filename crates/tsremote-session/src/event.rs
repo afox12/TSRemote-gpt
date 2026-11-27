@@ -10,6 +10,14 @@ use tsremote_protocol::message::VideoRequest;
 
 use crate::error::SessionError;
 
+/// One AAC frame of the peer's sound. Frames are numbered; a gap in the
+/// numbers is sound that was lost on the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFrame {
+    pub sequence: u32,
+    pub data: Vec<u8>,
+}
+
 /// Who opened the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +178,9 @@ pub enum SessionEvent {
         from_controller: bool,
         text: String,
     },
+    /// The peer, which views this device's screen, wants to hear its
+    /// sound as well, or no longer (already authorized).
+    AudioRequested { local_id: u64, enabled: bool },
     /// The peer reported a problem that does not end the session.
     Notice { local_id: u64, message: String },
 }

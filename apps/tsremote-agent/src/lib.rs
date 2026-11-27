@@ -15,6 +15,7 @@
 
 mod files;
 mod screen;
+mod sound;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -47,6 +48,8 @@ const SERVICE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 
 /// How often the clipboard is checked for new text while the screen is shared.
 const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
+/// Sound frames that may wait for the pipe (about a third of a second).
+const SOUND_QUEUE: usize = 16;
 /// Encoded pictures that may wait for the pipe.
 const PICTURE_QUEUE: usize = 2;
 
@@ -169,11 +172,13 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
     // goes first.
     let (notices, mut notice_queue) = mpsc::unbounded_channel::<AgentMessage>();
     let (pictures, mut picture_queue) = mpsc::channel::<AgentMessage>(PICTURE_QUEUE);
+    let (sound_frames, mut sound_queue) = mpsc::channel::<AgentMessage>(SOUND_QUEUE);
     let mut writer_task = tokio::spawn(async move {
         loop {
             let message = tokio::select! {
                 biased;
                 message = notice_queue.recv() => message,
+                Some(message) = sound_queue.recv() => Some(message),
                 message = picture_queue.recv() => message,
             };
             let Some(message) = message else { break };
@@ -184,6 +189,7 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
     });
     let screen = screen::ScreenShare::spawn(pictures, notices.clone())
         .context("cannot start the capture thread")?;
+    let sound = sound::SoundShare::spawn(sound_frames).context("cannot start the sound thread")?;
 
     // Files other devices send to this desktop.
     let mut receiver = files::FileReceiver::default();
@@ -205,8 +211,11 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                         screen.start(request);
                         clipboard.get_or_insert_with(|| TextWatcher::new(MAX_CLIPBOARD_BYTES));
                     }
+                    Ok(ServiceMessage::StartAudio) => sound.start(),
+                    Ok(ServiceMessage::StopAudio) => sound.stop(),
                     Ok(ServiceMessage::StopCapture) => {
                         screen.stop();
+                        sound.stop();
                         clipboard = None;
                     }
                     Ok(ServiceMessage::FileBegin { id, name, size, from }) => {

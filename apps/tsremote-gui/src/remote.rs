@@ -216,6 +216,96 @@ impl RateMeter {
 }
 
 // ---------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------
+
+/// Work for the thread that plays the sound of the remote device.
+pub enum SoundJob {
+    /// One AAC frame.
+    Frame(Vec<u8>),
+    /// Nothing is listened to any more.
+    Reset,
+}
+
+/// Sound that waits to be played is limited to this (samples per channel,
+/// a quarter of a second): what arrives beyond it is dropped, so the sound
+/// never falls behind the picture.
+const MAX_QUEUED_SOUND: usize = tsremote_audio::SAMPLE_RATE as usize / 4;
+/// Silence put in front of sound that starts on an empty queue, so that
+/// frames arriving a little unevenly do not cause crackling.
+const SOUND_CUSHION: usize = tsremote_audio::SAMPLE_RATE as usize / 25;
+/// The output device is released after this long without sound.
+const SOUND_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Starts the thread that decodes and plays the remote sound. It ends when
+/// the returned sender is dropped.
+pub fn spawn_sound() -> mpsc::Sender<SoundJob> {
+    let (jobs, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("tsremote-sound".into())
+        .spawn(move || sound_loop(&receiver))
+        .expect("cannot start the sound thread");
+    jobs
+}
+
+fn sound_loop(jobs: &mpsc::Receiver<SoundJob>) {
+    use tsremote_audio::{CHANNELS, Player};
+    use tsremote_codec::aac::AacDecoder;
+
+    // Decoder and player must stay on this thread.
+    let mut decoder: Option<AacDecoder> = None;
+    let mut player: Option<Player> = None;
+    // When opening the output device failed, for not trying on every frame.
+    let mut failed_at: Option<Instant> = None;
+    loop {
+        let data = match jobs.recv_timeout(SOUND_IDLE) {
+            Ok(SoundJob::Frame(data)) => data,
+            Ok(SoundJob::Reset) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                decoder = None;
+                player = None;
+                continue;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        if decoder.is_none() {
+            decoder = AacDecoder::new().ok();
+        }
+        let Some(active) = decoder.as_mut() else {
+            continue;
+        };
+        let pcm = match active.decode(&data) {
+            Ok(pcm) => pcm,
+            Err(_) => {
+                // Start again with the next frame.
+                decoder = None;
+                continue;
+            }
+        };
+        if pcm.is_empty() {
+            continue;
+        }
+        if player.is_none() && failed_at.is_none_or(|at| at.elapsed() > SOUND_IDLE) {
+            player = Player::new().ok();
+            failed_at = player.is_none().then(Instant::now);
+        }
+        let Some(output) = player.as_mut() else {
+            continue;
+        };
+        let queued = output.queued();
+        if queued > MAX_QUEUED_SOUND {
+            continue;
+        }
+        if queued == 0 {
+            let _ = output.write(&vec![0i16; SOUND_CUSHION * CHANNELS]);
+        }
+        if output.write(&pcm).is_err() {
+            // The device went away (unplugged, changed): open it again.
+            player = None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Keyboard and mouse
 // ---------------------------------------------------------------------------
 

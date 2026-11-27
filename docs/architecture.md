@@ -94,9 +94,10 @@ apps/tsremote (the executable)
 | `tsremote-session` | handshake, authorization, heartbeats, reconnect, resume | forbidden |
 | `tsremote-ipc` | local pipe protocol, client, server loop | forbidden |
 | `tsremote-capture` | DXGI Desktop Duplication: one display as BGRA frames | yes (Direct3D / DXGI) |
-| `tsremote-codec` | H.264 with the Media Foundation software encoder and decoder; BGRA / NV12 / RGBA conversion and shrinking | yes (Media Foundation) |
+| `tsremote-codec` | H.264 and AAC with the Media Foundation software encoders and decoders; BGRA / NV12 / RGBA conversion and shrinking | yes (Media Foundation) |
 | `tsremote-input` | keyboard and mouse events performed with `SendInput` | yes (`SendInput`) |
-| `tsremote-audio`, `-transfer` | **empty placeholders** | - |
+| `tsremote-audio` | WASAPI: loopback capture of the default output, and playback | yes (WASAPI) |
+| `tsremote-transfer` | **empty placeholder** (file transfer lives in `tsremote-session`) | - |
 
 Nothing outside `tsremote-tailscale` parses Tailscale output, and nothing
 outside `tsremote-platform` calls Win32.

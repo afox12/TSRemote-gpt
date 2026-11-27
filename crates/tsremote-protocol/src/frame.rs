@@ -247,6 +247,7 @@ mod tests {
                     },
                 ],
             }),
+            Message::AudioRequest(crate::message::AudioRequest { enabled: true }),
             Message::Clipboard(crate::message::ClipboardData {
                 text: "copied 文本\r\nline 2".into(),
             }),
@@ -394,7 +395,7 @@ mod tests {
 
     #[test]
     fn reserved_and_unknown_types_are_rejected() {
-        for raw in [reserved::AUDIO_PACKET, 0x7abc] {
+        for raw in [reserved::FILE_REQUEST, 0x7abc] {
             let header = FrameHeader {
                 version: Version::CURRENT,
                 message_type: raw,

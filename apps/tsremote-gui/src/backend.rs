@@ -20,7 +20,7 @@ use tsremote_ipc::control::{
 use tsremote_protocol::input::{InputEvent, MAX_EVENTS};
 use tsremote_session::{Direction, SessionEvent};
 
-use crate::remote::{self, DecodeNote, Job, SharedScreen};
+use crate::remote::{self, DecodeNote, Job, SharedScreen, SoundJob};
 use crate::transfers::{self, Transfers};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -64,6 +64,11 @@ pub enum Command {
     Clipboard {
         local_id: u64,
         text: String,
+    },
+    /// Hear (or no longer hear) the sound of the device being viewed.
+    SetAudio {
+        local_id: u64,
+        enabled: bool,
     },
     SendText {
         local_id: u64,
@@ -384,6 +389,7 @@ fn describe_event(event: &Event, states: &mut HashMap<u64, String>) -> Option<St
         Event::Session(
             SessionEvent::VideoRequested { .. }
             | SessionEvent::Input { .. }
+            | SessionEvent::AudioRequested { .. }
             | SessionEvent::Clipboard { .. },
         ) => None,
         Event::PathChanged {
@@ -733,6 +739,12 @@ async fn execute(
             stop_viewing(&client, &model, &repaint, &jobs, local_id).await;
             return;
         }
+        Command::SetAudio { local_id, enabled } => {
+            // A refusal arrives as a notice from the remote device.
+            let request = Request::SetAudio { local_id, enabled };
+            let _ = client.call(request, REQUEST_TIMEOUT).await;
+            return;
+        }
         other => other,
     };
     let (label, request, timeout) = match &command {
@@ -788,6 +800,7 @@ async fn execute(
         | Command::StartVideo { .. }
         | Command::StopVideo { .. }
         | Command::Input { .. }
+        | Command::SetAudio { .. }
         | Command::Clipboard { .. } => {
             return;
         }
@@ -907,6 +920,8 @@ async fn run(
     // Pictures are decoded on a thread of their own.
     let (notes_tx, mut notes) = mpsc::unbounded_channel();
     let jobs = remote::spawn_decoder(screen, repaint.clone(), notes_tx);
+    // So is the sound.
+    let sound = remote::spawn_sound();
     loop {
         // ---- connect -------------------------------------------------------
         let connected = async {
@@ -963,6 +978,20 @@ async fn run(
             tokio::spawn(async move {
                 while let Some((local_id, frame)) = video.recv().await {
                     if jobs.send(Job::Picture(local_id, frame)).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+        let sound_task = client.take_audio().await.map(|mut frames| {
+            let (model, sound) = (model.clone(), sound.clone());
+            tokio::spawn(async move {
+                while let Some((local_id, _, data)) = frames.recv().await {
+                    let viewed = lock(&model)
+                        .viewing
+                        .as_ref()
+                        .is_some_and(|v| v.local_id == local_id);
+                    if viewed && sound.send(SoundJob::Frame(data)).is_err() {
                         break;
                     }
                 }
@@ -1086,9 +1115,13 @@ async fn run(
             repaint();
         };
         input_task.abort();
-        for task in [video_task, clipboard_task].into_iter().flatten() {
+        for task in [video_task, clipboard_task, sound_task]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
+        let _ = sound.send(SoundJob::Reset);
         let _ = jobs.send(Job::Reset);
         lock(&model).disconnected(reason);
         repaint();

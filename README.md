@@ -4,11 +4,10 @@ Peer-to-peer remote control for Windows 10/11 over [Tailscale](https://tailscale
 and QUIC, written in Rust. One program, `tsremote.exe`.
 
 > **Status: work in progress.** Pairing, sessions, and viewing and
-> controlling the remote screen (keyboard, mouse, clipboard text) and sending
-> files work - **verified on
+> controlling the remote screen (keyboard, mouse, sound, clipboard text) and
+> sending files work - **verified on
 > one computer only**, between two instances on the loopback interface.
-> Nothing has been tested between two real computers so far. Audio is not
-> implemented yet. See
+> Nothing has been tested between two real computers so far. See
 > [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md) for exactly what is done
 > and what is verified.
 
@@ -37,7 +36,8 @@ and QUIC, written in Rust. One program, `tsremote.exe`.
   scaled to fit, full screen), mouse, wheel and keyboard including text
   of other scripts, a menu for key combinations Windows keeps to itself
   (Alt+Tab, Windows key, ...), picture quality presets, watch-only mode.
-  Text you copy on one side can be pasted on the other.
+  Text you copy on one side can be pasted on the other. The sound of the
+  remote device is played here ("Sound" box).
 * **Sending files** to the device you control: "Send files...", drag and
   drop on the window, or `tsremote send-file <session> <files>`. They are
   saved in `Downloads\TS Remote` on the other device.
@@ -46,8 +46,8 @@ and QUIC, written in Rust. One program, `tsremote.exe`.
 
 ## Planned (not implemented)
 
-Audio, fetching files from the remote device, pictures and files on the
-clipboard, choosing between several monitors,
+The microphone, fetching files from the remote device, pictures and files
+on the clipboard, choosing between several monitors,
 hardware video encoders, the remote pointer shape. Known limits of the
 remote screen today: UAC prompts, the lock screen and windows of elevated
 programs can be neither seen nor controlled (see `docs/PROJECT_STATUS.md`,

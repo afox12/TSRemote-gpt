@@ -2861,6 +2861,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tsremote-agent",
+ "tsremote-audio",
  "tsremote-capture",
  "tsremote-codec",
  "tsremote-core",
@@ -2882,6 +2883,7 @@ dependencies = [
  "clap",
  "tokio",
  "tracing",
+ "tsremote-audio",
  "tsremote-capture",
  "tsremote-codec",
  "tsremote-core",
@@ -2894,6 +2896,10 @@ dependencies = [
 [[package]]
 name = "tsremote-audio"
 version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows",
+]
 
 [[package]]
 name = "tsremote-capture"
@@ -2934,6 +2940,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "tokio",
+ "tsremote-audio",
  "tsremote-codec",
  "tsremote-core",
  "tsremote-ipc",

@@ -106,6 +106,7 @@ over after the body are an error.
 | 0x0101 | VideoPacket | sharer → viewer, on the picture stream | 1 000 064 B (picture ≤ 1 000 000 B) |
 | 0x0102 | VideoStop | both | 4 KiB |
 | 0x0110 | InputEvents | viewer → sharer | 64 KiB (≤ 64 events) |
+| 0x0120 | AudioRequest | viewer → sharer | 4 KiB |
 | 0x0130 | Clipboard | both, between viewer and sharer | 256 KiB + 16 B |
 | 0x0140 | FileOffer | sender, first frame of a file stream | 4 KiB |
 | 0x0141 | FileChunk | sender, on the file stream | 256 KiB + 16 B |
@@ -122,7 +123,7 @@ Reserved for later versions (recognised and rejected with a precise error):
 
 | Type | Name |
 |---:|---|
-| 0x0120 | AudioPacket |
+| 0x0144 | FileRequest |
 
 ### Field summary
 
@@ -152,6 +153,7 @@ Reserved for later versions (recognised and rejected with a precise error):
   key frame)
 * **VideoStop**: no fields. Ends screen sharing; also the answer to a
   request that is not permitted (after a non-fatal `Error`).
+* **AudioRequest**: `enabled`
 * **Clipboard**: `text` (1 byte to 256 KiB of UTF-8, no NUL character)
 * **FileOffer**: `name` (a plain file name, see below), `size` (bytes) ·
   **FileChunk**: `data` (1 byte to 256 KiB) · **FileEnd**: no fields ·
@@ -190,14 +192,14 @@ TLS handshake; otherwise the connection is rejected (`identity_mismatch`).
 | 2 | session-resume | |
 | 8 | video | view-screen |
 | 9 | input | control-input |
-| 10 | audio *(reserved)* | audio *(reserved)* |
+| 10 | audio | audio |
 | 11 | clipboard | clipboard |
 | 12 | file-transfer | file-transfer |
 | 13 | | unattended *(reserved)* |
 
-A 1.0 build announces capabilities 0-2, 8, 9, 11 and 12. Pairing grants
-the permissions incoming-session, view-screen, control-input, clipboard and
-file-transfer.
+A 1.0 build announces capabilities 0-2 and 8-12. Pairing grants the
+permissions incoming-session, view-screen, control-input, audio, clipboard
+and file-transfer.
 
 ## Handshake
 
@@ -246,14 +248,15 @@ channel (u8) | flags (u8, 0) | reserved (u16, 0) | sequence (u32) | payload (≤
 | 0x01 | Probe | payload starts with the sender's timestamp (u64); echoed by the receiver |
 | 0x02 | ProbeReply | same sequence and payload as the probe |
 | 0x10 | Video | reserved |
-| 0x20 | Audio | reserved |
+| 0x20 | Audio | one AAC frame of the sharing device's sound; `sequence` counts the frames |
 
 Probes measure loss on the datagram path. Malformed datagrams are dropped
 silently.
 
 The payload limit of 1100 bytes fits Tailscale's tunnel MTU of 1280 bytes.
-Datagram channels 0x10 and 0x20 stay reserved: pictures are sent on a
-stream (see below), which needs no fragmentation of its own.
+Channel 0x10 stays reserved: pictures are sent on a stream (see below),
+which needs no fragmentation of its own. Probe payloads are at least 8
+bytes, audio payloads at least 1.
 
 ## Screen sharing
 
@@ -279,6 +282,21 @@ screen. Invalid events are ignored one by one.
 accepts it from the device it connected to, and from a device that
 connected to it only with the `clipboard` permission and while that device
 views the screen. Text that is not accepted is dropped without an answer.
+
+## Sound
+
+The viewer of a screen sends `AudioRequest { enabled: true }` on the control
+stream; the sharer needs to have granted `audio`. A request that is not
+permitted is answered with a non-fatal `Error`.
+
+The sound of the sharer then arrives as datagrams on channel 0x20. Each
+carries one raw AAC-LC frame: 48 kHz, stereo, 1024 samples per channel (about
+21 ms), numbered from 1 by the `sequence` field. The format is fixed, so a
+decoder needs no configuration from the stream (AudioSpecificConfig `11 90`)
+and can start with any frame. A gap in the numbers is lost sound; nothing is
+retransmitted. A frame that does not fit a datagram is not sent. While the
+sharer plays nothing, nothing is sent. Only the device that opened the
+session accepts sound.
 
 ## File transfer
 

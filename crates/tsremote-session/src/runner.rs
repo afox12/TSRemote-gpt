@@ -15,15 +15,15 @@ use tsremote_core::timeutil::unix_now_millis;
 use tsremote_network::{FrameReader, FrameWriter, NetworkError, PeerConnection};
 use tsremote_protocol::datagram::{Datagram, DatagramChannel};
 use tsremote_protocol::message::{
-    ClipboardData, ErrorMessage, FileResult, Heartbeat, HeartbeatResponse, InputEvents,
-    SessionClose, Text, VideoPacket, VideoStop, truncate_reason,
+    AudioRequest, ClipboardData, ErrorMessage, FileResult, Heartbeat, HeartbeatResponse,
+    InputEvents, SessionClose, Text, VideoPacket, VideoStop, truncate_reason,
 };
 use tsremote_protocol::types::CloseReason;
 use tsremote_protocol::{ErrorCode, Frame, Message, Permissions, close_code};
 
 use crate::entry::{Command, Entry};
 use crate::error::{FailureKind, SessionError};
-use crate::event::{Direction, SessionEvent};
+use crate::event::{AudioFrame, Direction, SessionEvent};
 use crate::files::{FileSource, IncomingFile, receive_file};
 
 /// Time allowed for the final frames to reach the peer.
@@ -111,6 +111,10 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
     // Datagram probes: echo the peer's probes, report echoes of our own.
     let (probe_tx, mut probe_rx) = mpsc::channel::<u32>(64);
     let datagram_connection = connection.clone();
+    // Sound is accepted only by the device that opened the session: the
+    // one that views the other's screen.
+    let hears_peer = entry.direction == Direction::Outgoing;
+    let audio_in = entry.with(|s| s.audio_in.clone());
     let _datagram_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             match datagram_connection.read_datagram().await {
@@ -120,6 +124,14 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     }
                     DatagramChannel::ProbeReply => {
                         let _ = probe_tx.try_send(datagram.sequence);
+                    }
+                    DatagramChannel::Audio => {
+                        if hears_peer {
+                            let _ = audio_in.send(Arc::new(AudioFrame {
+                                sequence: datagram.sequence,
+                                data: datagram.payload,
+                            }));
+                        }
                     }
                 },
                 // A malformed datagram is dropped; datagrams are unreliable anyway.
@@ -137,8 +149,20 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
     // opened when the first picture arrives. `send` on the channel waits
     // while the network is slower than the encoder, which slows the capture.
     let (video_tx, mut video_rx) = mpsc::channel::<VideoPacket>(2);
+    // Outgoing sound: one datagram per frame. A frame that cannot be sent
+    // right now is dropped - late sound is worse than a short gap.
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(16);
+    let audio_connection = connection.clone();
+    let _audio_writer = AbortOnDrop(tokio::spawn(async move {
+        let mut sequence = 0u32;
+        while let Some(frame) = audio_rx.recv().await {
+            sequence = sequence.wrapping_add(1);
+            let _ = audio_connection.send_datagram(&Datagram::audio(sequence, frame));
+        }
+    }));
     entry.with(|s| {
         s.video_out = Some(video_tx);
+        s.audio_out = Some(audio_tx);
         s.link = Some((connection.clone(), session_id));
     });
     let video_connection = connection.clone();
@@ -402,6 +426,22 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     Message::VideoStop(_) => {
                         let _ = events.send(SessionEvent::VideoStopped { local_id: entry.local_id });
                     }
+                    Message::AudioRequest(AudioRequest { enabled }) => {
+                        if incoming && permissions.contains(Permissions::AUDIO) {
+                            let _ = events.send(SessionEvent::AudioRequested {
+                                local_id: entry.local_id,
+                                enabled,
+                            });
+                        } else if enabled {
+                            let refusal = Message::Error(ErrorMessage::non_fatal(
+                                ErrorCode::PERMISSION_DENIED,
+                                "this device does not allow you to hear its sound",
+                            ));
+                            if let Err(e) = writer.send(session_id, &refusal).await {
+                                break LoopExit::Failed(e.into());
+                            }
+                        }
+                    }
                     Message::Clipboard(ClipboardData { text }) => {
                         // From the device this one connected to, or from a
                         // device that may use the clipboard here. Anything
@@ -475,6 +515,7 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
 
     entry.with(|s| {
         s.video_out = None;
+        s.audio_out = None;
         s.link = None;
     });
     let _ = events.send(SessionEvent::VideoStopped {

@@ -16,7 +16,7 @@ use tsremote_network::{Connector, IncomingConnection, PeerConnection};
 use tsremote_protocol::input::InputEvent;
 use tsremote_protocol::limits::MAX_TEXT_BYTES;
 use tsremote_protocol::message::{
-    ClipboardData, FileOffer, InputEvents, VideoPacket, VideoRequest, VideoStop,
+    AudioRequest, ClipboardData, FileOffer, InputEvents, VideoPacket, VideoRequest, VideoStop,
 };
 use tsremote_protocol::message::{
     ErrorMessage, ResumeRequest, SessionAccept, SessionCreate, SessionPurpose,
@@ -29,7 +29,7 @@ use tsremote_security::{DeviceIdentity, PairingCode, PairingManager, TrustStore,
 use crate::backoff;
 use crate::entry::{Command, Entry};
 use crate::error::{FailureKind, SessionError};
-use crate::event::{Direction, RttStats, SessionEvent, SessionInfo, SessionState};
+use crate::event::{AudioFrame, Direction, RttStats, SessionEvent, SessionInfo, SessionState};
 use crate::files::{FileSender, IncomingFile};
 use crate::handshake::{
     Channel, ClientOutcome, ClientParams, ServerAuth, ServerParams, client_handshake,
@@ -1035,6 +1035,31 @@ impl SessionManager {
     pub async fn send_clipboard(&self, local_id: u64, text: String) -> Result<(), SessionError> {
         self.send_control(local_id, Message::Clipboard(ClipboardData { text }))
             .await
+    }
+
+    /// Asks the peer, whose screen this device views, to send its sound as
+    /// well (or to stop).
+    pub async fn request_audio(&self, local_id: u64, enabled: bool) -> Result<(), SessionError> {
+        self.send_control(local_id, Message::AudioRequest(AudioRequest { enabled }))
+            .await
+    }
+
+    /// Where to put AAC frames of this device's sound for the peer of the
+    /// session. `None` while the session has no connection. Use `try_send`:
+    /// sound must never wait.
+    pub fn audio_sender(&self, local_id: u64) -> Option<mpsc::Sender<Vec<u8>>> {
+        self.entry(local_id)
+            .ok()?
+            .with(|state| state.audio_out.clone())
+    }
+
+    /// The sound of the peer's device.
+    pub fn subscribe_audio(&self, local_id: u64) -> Option<broadcast::Receiver<Arc<AudioFrame>>> {
+        Some(
+            self.entry(local_id)
+                .ok()?
+                .with(|state| state.audio_in.subscribe()),
+        )
     }
 
     /// Files that peers send to this device. The application takes this

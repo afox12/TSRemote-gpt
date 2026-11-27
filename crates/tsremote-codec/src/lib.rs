@@ -18,6 +18,7 @@
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
+pub mod aac;
 pub mod convert;
 
 use std::mem::ManuallyDrop;

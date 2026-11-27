@@ -176,7 +176,7 @@ flag_set! {
         VIDEO = 1 << 8 => "video",
         /// The device accepts keyboard and mouse events.
         INPUT = 1 << 9 => "input",
-        /// Reserved for V1.0: audio streaming.
+        /// The sound of the sharing device, as datagrams.
         AUDIO = 1 << 10 => "audio",
         /// Clipboard text between a device and its viewer.
         CLIPBOARD = 1 << 11 => "clipboard",
@@ -194,6 +194,7 @@ impl Capabilities {
                 | Self::SESSION_RESUME.0
                 | Self::VIDEO.0
                 | Self::INPUT.0
+                | Self::AUDIO.0
                 | Self::CLIPBOARD.0
                 | Self::FILE_TRANSFER.0,
         )
@@ -212,7 +213,7 @@ flag_set! {
         VIEW_SCREEN = 1 << 8 => "view-screen",
         /// The device may control keyboard and mouse.
         CONTROL_INPUT = 1 << 9 => "control-input",
-        /// Reserved for V1.0: receive system audio.
+        /// The device may hear the sound of this device while it views the screen.
         AUDIO = 1 << 10 => "audio",
         /// The device may exchange clipboard text while it views the screen.
         CLIPBOARD = 1 << 11 => "clipboard",
@@ -231,6 +232,7 @@ impl Permissions {
             Self::INCOMING_SESSION.0
                 | Self::VIEW_SCREEN.0
                 | Self::CONTROL_INPUT.0
+                | Self::AUDIO.0
                 | Self::CLIPBOARD.0
                 | Self::FILE_TRANSFER.0,
         )
@@ -335,10 +337,7 @@ mod tests {
                 "{implemented} is implemented"
             );
         }
-        assert!(
-            !current.contains(Capabilities::AUDIO),
-            "audio must not be announced yet"
-        );
+        assert!(current.contains(Capabilities::AUDIO));
         let granted = Permissions::granted_by_pairing();
         assert!(current.contains(Capabilities::CLIPBOARD));
         assert!(granted.contains(
@@ -346,7 +345,8 @@ mod tests {
         ));
         assert!(current.contains(Capabilities::FILE_TRANSFER));
         assert!(granted.contains(Permissions::FILE_TRANSFER));
-        assert!(!granted.contains(Permissions::UNATTENDED | Permissions::AUDIO));
+        assert!(granted.contains(Permissions::AUDIO));
+        assert!(!granted.contains(Permissions::UNATTENDED));
     }
 
     #[test]

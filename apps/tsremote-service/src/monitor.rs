@@ -42,7 +42,13 @@ pub(crate) async fn forward_session_events(
                                 ?request,
                                 "screen sharing requested"
                             );
-                            *lock(&shared.capture_target) = Some((local_id, request));
+                            let previous =
+                                lock(&shared.capture_target).replace((local_id, request));
+                            if previous.is_some_and(|(id, _)| id != local_id)
+                                && shared.audio_on.swap(false, Ordering::SeqCst)
+                            {
+                                let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
+                            }
                             let _ = shared
                                 .agent_cmd
                                 .send(ServiceMessage::StartCapture { request });
@@ -70,6 +76,9 @@ pub(crate) async fn forward_session_events(
                         if was_target {
                             tracing::info!(session = local_id, "screen sharing ended");
                             let _ = shared.agent_cmd.send(ServiceMessage::StopCapture);
+                            if shared.audio_on.swap(false, Ordering::SeqCst) {
+                                let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
+                            }
                         }
                         SessionEvent::VideoStopped { local_id }
                     }
@@ -80,6 +89,20 @@ pub(crate) async fn forward_session_events(
                             lock(&shared.capture_target).is_some_and(|(id, _)| id == local_id);
                         if viewing {
                             let _ = shared.agent_cmd.send(ServiceMessage::Input { events });
+                        }
+                        continue;
+                    }
+                    SessionEvent::AudioRequested { local_id, enabled } => {
+                        // Sound accompanies the screen: only its viewer gets it.
+                        let viewing =
+                            lock(&shared.capture_target).is_some_and(|(id, _)| id == local_id);
+                        if viewing && shared.audio_on.swap(enabled, Ordering::SeqCst) != enabled {
+                            tracing::info!(session = local_id, enabled, "sound sharing");
+                            let _ = shared.agent_cmd.send(if enabled {
+                                ServiceMessage::StartAudio
+                            } else {
+                                ServiceMessage::StopAudio
+                            });
                         }
                         continue;
                     }

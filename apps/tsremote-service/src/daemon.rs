@@ -242,6 +242,7 @@ impl Daemon {
             agent_gone: Notify::new(),
             session_change: Notify::new(),
             activity,
+            audio_on: AtomicBool::new(false),
             clipboard_in: broadcast::channel(16).0,
             agent_data,
             agent_data_rx: tokio::sync::Mutex::new(agent_data_rx),

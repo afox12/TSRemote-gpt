@@ -7,10 +7,11 @@
 //! +---------+---------+-----------------+-----------------------+---------
 //! ```
 //!
-//! V0.1 only uses the probe channels, which measure round-trip time and loss
-//! on the datagram path. The video and audio channel numbers are reserved so
-//! that later versions can add them without renumbering; their sub-headers
-//! (frame id, fragment index, timestamps) will follow this common header.
+//! The probe channels measure round-trip time and loss on the datagram path.
+//! The audio channel carries the sound of the controlled device: one AAC
+//! frame per datagram, numbered by the sequence field, so that a lost
+//! datagram costs 21 ms of sound and nothing waits for a retransmission.
+//! The video channel number is reserved (pictures travel on a stream).
 
 use crate::error::ProtocolError;
 use crate::limits::MAX_DATAGRAM_PAYLOAD;
@@ -26,12 +27,13 @@ pub enum DatagramChannel {
     Probe = 0x01,
     /// Echo of a probe: same sequence number and payload.
     ProbeReply = 0x02,
+    /// One AAC frame (48 kHz, stereo) of the sharing device's sound.
+    Audio = 0x20,
 }
 
 /// Channel numbers reserved for later versions.
 pub mod reserved_channel {
     pub const VIDEO: u8 = 0x10;
-    pub const AUDIO: u8 = 0x20;
 }
 
 impl TryFrom<u8> for DatagramChannel {
@@ -41,7 +43,8 @@ impl TryFrom<u8> for DatagramChannel {
         match raw {
             0x01 => Ok(DatagramChannel::Probe),
             0x02 => Ok(DatagramChannel::ProbeReply),
-            reserved_channel::VIDEO | reserved_channel::AUDIO => Err(ProtocolError::Datagram(
+            0x20 => Ok(DatagramChannel::Audio),
+            reserved_channel::VIDEO => Err(ProtocolError::Datagram(
                 "channel is reserved for a later version",
             )),
             _ => Err(ProtocolError::Datagram("unknown channel")),
@@ -68,6 +71,15 @@ impl Datagram {
             channel: DatagramChannel::Probe,
             sequence,
             payload,
+        }
+    }
+
+    /// One frame of sound. `sequence` counts the frames of a stream.
+    pub fn audio(sequence: u32, frame: Vec<u8>) -> Self {
+        Self {
+            channel: DatagramChannel::Audio,
+            sequence,
+            payload: frame,
         }
     }
 
@@ -123,10 +135,16 @@ impl Datagram {
                 max: MAX_DATAGRAM_PAYLOAD as u64,
             });
         }
-        if payload.len() < 8 {
-            return Err(ProtocolError::Datagram(
-                "probe payload shorter than 8 bytes",
-            ));
+        match channel {
+            DatagramChannel::Probe | DatagramChannel::ProbeReply if payload.len() < 8 => {
+                return Err(ProtocolError::Datagram(
+                    "probe payload shorter than 8 bytes",
+                ));
+            }
+            DatagramChannel::Audio if payload.is_empty() => {
+                return Err(ProtocolError::Datagram("empty audio frame"));
+            }
+            _ => {}
         }
         Ok(Self {
             channel,
@@ -153,6 +171,23 @@ mod tests {
         assert_eq!(reply.channel, DatagramChannel::ProbeReply);
         assert_eq!(reply.sequence, 7);
         assert_eq!(Datagram::decode(&reply.encode().unwrap()).unwrap(), reply);
+    }
+
+    #[test]
+    fn audio_round_trip() {
+        let frame = Datagram::audio(41, vec![0x21, 0x10, 0x04, 0x60]);
+        let bytes = frame.encode().unwrap();
+        assert_eq!(bytes[..8], [0x20, 0, 0, 0, 0, 0, 0, 41]);
+        assert_eq!(Datagram::decode(&bytes).unwrap(), frame);
+        // A frame may be shorter than a probe, but not empty.
+        assert!(Datagram::decode(&bytes[..9]).is_ok());
+        assert!(Datagram::decode(&bytes[..8]).is_err());
+        // Frames that do not fit a datagram are refused when sending.
+        assert!(
+            Datagram::audio(1, vec![0; MAX_DATAGRAM_PAYLOAD + 1])
+                .encode()
+                .is_err()
+        );
     }
 
     #[test]

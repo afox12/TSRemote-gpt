@@ -27,7 +27,7 @@ mod runner;
 pub mod verify;
 
 pub use error::{FailureKind, SessionError};
-pub use event::{Direction, RttStats, SessionEvent, SessionInfo, SessionState};
+pub use event::{AudioFrame, Direction, RttStats, SessionEvent, SessionInfo, SessionState};
 pub use files::{FileEvent, FileSender, IncomingFile};
 pub use manager::{ConnectRequest, SessionManager, SessionSettings, TargetResolver};
 pub use verify::{NoNodeVerification, NodeInfo, NodeVerifier, TailscaleNodeVerifier};

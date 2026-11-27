@@ -1282,6 +1282,15 @@ impl Node {
     fn has_event(&self, check: impl Fn(&SessionEvent) -> bool) -> bool {
         self.events.lock().unwrap().iter().any(check)
     }
+
+    fn count_events(&self, check: impl Fn(&SessionEvent) -> bool) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| check(event))
+            .count()
+    }
 }
 
 #[tokio::test]
@@ -1724,6 +1733,133 @@ async fn files_travel_from_the_controller_to_the_controlled_device() {
     assert_eq!(error.kind, FailureKind::PermissionDenied);
     assert!(incoming.try_recv().is_err());
     // The session survives all of this.
+    assert!(
+        viewer
+            .manager
+            .session(second.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+}
+
+#[tokio::test]
+async fn sound_flows_from_the_controlled_device_to_its_controller() {
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let session = viewer.pair_with(&host).await;
+    wait_for("the incoming session", WAIT, || {
+        host.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+
+    // The viewer asks; the host application is told.
+    let mut sound = viewer.manager.subscribe_audio(session.local_id).unwrap();
+    viewer
+        .manager
+        .request_audio(session.local_id, true)
+        .await
+        .unwrap();
+    wait_for("the request", WAIT, || {
+        host.has_event(|e| {
+            matches!(e, SessionEvent::AudioRequested { local_id, enabled: true } if *local_id == incoming)
+        })
+    })
+    .await;
+
+    // Frames arrive numbered and unchanged. Datagrams may be lost, even on
+    // one machine, so not every frame is required.
+    let out = host.manager.audio_sender(incoming).unwrap();
+    for n in 0..40u8 {
+        out.try_send(vec![n; 300 + usize::from(n)]).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut received = Vec::new();
+    while let Ok(Ok(frame)) = tokio::time::timeout(Duration::from_millis(500), sound.recv()).await {
+        received.push(frame);
+    }
+    assert!(received.len() >= 30, "only {} of 40 frames", received.len());
+    assert!(
+        received.windows(2).all(|w| w[0].sequence < w[1].sequence),
+        "frames out of order"
+    );
+    for frame in &received {
+        let n = (frame.sequence - 1) as u8;
+        assert_eq!(frame.data, vec![n; 300 + usize::from(n)]);
+    }
+
+    // A frame that does not fit a datagram is dropped; nothing breaks.
+    out.try_send(vec![0; 5000]).unwrap();
+    out.try_send(vec![7; 10]).unwrap();
+    let frame = tokio::time::timeout(WAIT, sound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frame.data, vec![7; 10]);
+
+    // Sound never flows towards the controlled device, and that device
+    // cannot ask for the sound of its controller.
+    let mut reverse = host.manager.subscribe_audio(incoming).unwrap();
+    let back = viewer.manager.audio_sender(session.local_id).unwrap();
+    back.try_send(vec![1; 100]).unwrap();
+    host.manager.request_audio(incoming, true).await.unwrap();
+    wait_for("the refusal", WAIT, || {
+        host.has_event(
+            |e| matches!(e, SessionEvent::Notice { message, .. } if message.contains("hear its sound")),
+        )
+    })
+    .await;
+    assert!(reverse.try_recv().is_err());
+    assert!(!viewer.has_event(|e| matches!(e, SessionEvent::AudioRequested { .. })));
+
+    // Switching it off is passed on too.
+    viewer
+        .manager
+        .request_audio(session.local_id, false)
+        .await
+        .unwrap();
+    wait_for("the end of the request", WAIT, || {
+        host.has_event(|e| matches!(e, SessionEvent::AudioRequested { enabled: false, .. }))
+    })
+    .await;
+
+    // Without the permission the request is refused and never reaches the
+    // host application.
+    viewer.manager.close(session.local_id).await.unwrap();
+    wait_for("sessions to end", WAIT, || {
+        host.manager.sessions().is_empty()
+    })
+    .await;
+    assert!(
+        host.trust
+            .set_permissions(
+                &viewer.id(),
+                Permissions::INCOMING_SESSION | Permissions::VIEW_SCREEN
+            )
+            .unwrap()
+    );
+    let second = viewer
+        .manager
+        .connect(viewer.request(host.addr, Some(host.id())))
+        .await
+        .unwrap();
+    let requests = |node: &Node| {
+        node.count_events(|e| matches!(e, SessionEvent::AudioRequested { enabled: true, .. }))
+    };
+    let before = requests(&host);
+    viewer
+        .manager
+        .request_audio(second.local_id, true)
+        .await
+        .unwrap();
+    wait_for("the refusal without permission", WAIT, || {
+        viewer.has_event(
+            |e| matches!(e, SessionEvent::Notice { message, .. } if message.contains("hear its sound")),
+        )
+    })
+    .await;
+    assert_eq!(requests(&host), before);
     assert!(
         viewer
             .manager

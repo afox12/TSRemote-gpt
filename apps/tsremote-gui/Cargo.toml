@@ -19,6 +19,7 @@ tsremote-platform = { workspace = true }
 tsremote-session = { workspace = true }
 tsremote-protocol = { workspace = true }
 tsremote-codec = { workspace = true }
+tsremote-audio = { workspace = true }
 tokio = { workspace = true }
 eframe = { workspace = true }
 

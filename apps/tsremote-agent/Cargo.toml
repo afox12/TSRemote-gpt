@@ -20,6 +20,7 @@ tsremote-protocol = { workspace = true }
 tsremote-capture = { workspace = true }
 tsremote-codec = { workspace = true }
 tsremote-input = { workspace = true }
+tsremote-audio = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }

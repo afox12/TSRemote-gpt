@@ -45,6 +45,7 @@ pub enum MessageType {
     VideoPacket = 0x0101,
     VideoStop = 0x0102,
     InputEvents = 0x0110,
+    AudioRequest = 0x0120,
     Clipboard = 0x0130,
     FileOffer = 0x0140,
     FileChunk = 0x0141,
@@ -56,10 +57,11 @@ pub enum MessageType {
 /// Message types reserved for later versions. They are recognised so that a
 /// peer sending them gets a precise error, but they are not implemented.
 pub mod reserved {
-    pub const AUDIO_PACKET: u16 = 0x0120;
+    /// Fetching a file from the peer.
+    pub const FILE_REQUEST: u16 = 0x0144;
 
     /// All reserved type numbers with their names.
-    pub const ALL: [(u16, &str); 1] = [(AUDIO_PACKET, "AudioPacket")];
+    pub const ALL: [(u16, &str); 1] = [(FILE_REQUEST, "FileRequest")];
 
     pub fn is_reserved(raw: u16) -> bool {
         ALL.iter().any(|(code, _)| *code == raw)
@@ -68,7 +70,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 24] = [
+    pub const ALL: [MessageType; 25] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -87,6 +89,7 @@ impl MessageType {
         MessageType::VideoPacket,
         MessageType::VideoStop,
         MessageType::InputEvents,
+        MessageType::AudioRequest,
         MessageType::Clipboard,
         MessageType::FileOffer,
         MessageType::FileChunk,
@@ -119,6 +122,7 @@ impl MessageType {
             MessageType::VideoPacket => "VideoPacket",
             MessageType::VideoStop => "VideoStop",
             MessageType::InputEvents => "InputEvents",
+            MessageType::AudioRequest => "AudioRequest",
             MessageType::Clipboard => "Clipboard",
             MessageType::FileOffer => "FileOffer",
             MessageType::FileChunk => "FileChunk",
@@ -347,6 +351,13 @@ pub struct InputEvents {
     pub events: Vec<InputEvent>,
 }
 
+/// Asks the device whose screen is viewed to send its sound as well, or
+/// to stop. The sound arrives as datagrams on the audio channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioRequest {
+    pub enabled: bool,
+}
+
 /// Text copied on one device, for the clipboard of the other. Exchanged
 /// between a device and the device that views its screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +482,7 @@ pub enum Message {
     VideoPacket(VideoPacket),
     VideoStop(VideoStop),
     InputEvents(InputEvents),
+    AudioRequest(AudioRequest),
     Clipboard(ClipboardData),
     FileOffer(FileOffer),
     FileChunk(FileChunk),
@@ -600,6 +612,7 @@ impl Message {
             Message::VideoPacket(_) => MessageType::VideoPacket,
             Message::VideoStop(_) => MessageType::VideoStop,
             Message::InputEvents(_) => MessageType::InputEvents,
+            Message::AudioRequest(_) => MessageType::AudioRequest,
             Message::Clipboard(_) => MessageType::Clipboard,
             Message::FileOffer(_) => MessageType::FileOffer,
             Message::FileChunk(_) => MessageType::FileChunk,
@@ -731,6 +744,7 @@ impl Message {
             | Message::PairConfirm(_)
             | Message::PairComplete(_)
             | Message::VideoStop(_)
+            | Message::AudioRequest(_)
             | Message::FileEnd(_)
             | Message::Heartbeat(_)
             | Message::HeartbeatResponse(_) => Ok(()),
@@ -759,6 +773,7 @@ impl Message {
             Message::VideoPacket(m) => encode_body(m),
             Message::VideoStop(m) => encode_body(m),
             Message::InputEvents(m) => encode_body(m),
+            Message::AudioRequest(m) => encode_body(m),
             Message::Clipboard(m) => encode_body(m),
             Message::FileOffer(m) => encode_body(m),
             Message::FileChunk(m) => encode_body(m),
@@ -804,6 +819,7 @@ impl Message {
             MessageType::VideoPacket => Message::VideoPacket(decode_body(body)?),
             MessageType::VideoStop => Message::VideoStop(decode_body(body)?),
             MessageType::InputEvents => Message::InputEvents(decode_body(body)?),
+            MessageType::AudioRequest => Message::AudioRequest(decode_body(body)?),
             MessageType::Clipboard => Message::Clipboard(decode_body(body)?),
             MessageType::FileOffer => Message::FileOffer(decode_body(body)?),
             MessageType::FileChunk => Message::FileChunk(decode_body(body)?),

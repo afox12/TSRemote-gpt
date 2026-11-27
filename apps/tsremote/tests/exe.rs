@@ -427,6 +427,60 @@ fn one_instance_views_and_controls_the_desktop_of_the_other() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        // ---- the sound. A tone 66 dB below full scale - too quiet to hear -
+        // is played on this machine's output; the agent of A captures and
+        // encodes what the machine plays, and B receives frames that decode.
+        match tsremote_audio::Player::new() {
+            Err(e) => eprintln!("sound part skipped: {e}"),
+            Ok(mut player) => {
+                let mut frames = client.take_audio().await.unwrap();
+                let switch = |enabled| Request::SetAudio { local_id, enabled };
+                client.call(switch(true), timeout).await.unwrap();
+                let mut decoder = tsremote_codec::aac::AacDecoder::new().unwrap();
+                let (mut received, mut samples, mut position) = (0u32, 0usize, 0usize);
+                let mut last_sequence = 0u32;
+                let started = Instant::now();
+                while received < 40 {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "only {received} sound frame(s) arrived"
+                    );
+                    if player.queued() < 4800 {
+                        let pcm: Vec<i16> = (position..position + 4800)
+                            .flat_map(|n| {
+                                let phase =
+                                    2.0 * std::f32::consts::PI * 3000.0 * n as f32 / 48_000.0;
+                                let value = (phase.sin() * 16.0) as i16;
+                                [value, value]
+                            })
+                            .collect();
+                        position += player.write(&pcm).unwrap();
+                    }
+                    let Ok(next) =
+                        tokio::time::timeout(Duration::from_millis(20), frames.recv()).await
+                    else {
+                        continue;
+                    };
+                    let (of, sequence, data) = next.expect("the sound channel stays open");
+                    assert_eq!(of, local_id);
+                    assert!(sequence > last_sequence, "sound frames out of order");
+                    last_sequence = sequence;
+                    received += 1;
+                    samples += decoder.decode(&data).unwrap().len();
+                }
+                assert!(samples >= 20 * 1024 * 2, "only {samples} samples decoded");
+                // Switched off, the stream ends.
+                client.call(switch(false), timeout).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                while frames.try_recv().is_ok() {}
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(
+                    frames.try_recv().is_err(),
+                    "sound arrived after it was switched off"
+                );
+            }
+        }
+
         // ---- the clipboard. It belongs to the person at this machine, so
         // this part only runs when what is on it can be put back afterwards.
         use tsremote_platform::clipboard;

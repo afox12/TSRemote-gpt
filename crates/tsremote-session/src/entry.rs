@@ -11,7 +11,7 @@ use tsremote_protocol::message::VideoPacket;
 use tsremote_protocol::types::CloseReason;
 
 use crate::error::SessionError;
-use crate::event::{Direction, SessionInfo};
+use crate::event::{AudioFrame, Direction, SessionInfo};
 
 /// Requests sent to the task that owns a session's connection.
 pub(crate) enum Command {
@@ -52,6 +52,11 @@ pub(crate) struct EntryState {
     pub video_out: Option<mpsc::Sender<VideoPacket>>,
     /// Pictures of the peer's screen, for whoever displays them.
     pub video_in: broadcast::Sender<Arc<VideoPacket>>,
+    /// Where the application puts AAC frames of this device's sound for
+    /// the peer; present while a connection serves the session.
+    pub audio_out: Option<mpsc::Sender<Vec<u8>>>,
+    /// The peer's sound, for whoever plays it.
+    pub audio_in: broadcast::Sender<Arc<AudioFrame>>,
     /// The connection that serves the session at the moment, for opening
     /// further streams (files).
     pub link: Option<(PeerConnection, SessionId)>,
@@ -79,6 +84,8 @@ impl Entry {
                 detached_until: None,
                 video_out: None,
                 video_in: broadcast::channel(48).0,
+                audio_out: None,
+                audio_in: broadcast::channel(64).0,
                 link: None,
             }),
         }

@@ -60,6 +60,8 @@ pub struct App {
     quality: usize,
     /// Send keyboard and mouse to the remote device (off: only watch).
     control: bool,
+    /// Play the sound of the remote device.
+    sound: bool,
     fullscreen: bool,
 }
 
@@ -122,6 +124,7 @@ impl App {
             meter: RateMeter::default(),
             quality: Quality::DEFAULT_PRESET,
             control: true,
+            sound: false,
             fullscreen: false,
         }
     }
@@ -641,7 +644,25 @@ impl App {
         self.texture = None;
         self.clipboard = None;
         match current {
-            Some(_) => self.tab = Tab::Screen,
+            Some(local_id) => {
+                self.tab = Tab::Screen;
+                // With both ends on this computer the sound would be
+                // captured again and again, so it starts switched off.
+                let same_computer = self.backend.read(|m| {
+                    m.sessions
+                        .iter()
+                        .find(|s| s.session.local_id == local_id)
+                        .and_then(|s| s.session.remote_addr)
+                        .is_some_and(|addr| addr.ip().is_loopback())
+                });
+                self.sound = !same_computer;
+                if self.sound {
+                    self.backend.send(Command::SetAudio {
+                        local_id,
+                        enabled: true,
+                    });
+                }
+            }
             None => {
                 if self.tab == Tab::Screen {
                     self.tab = Tab::Devices;
@@ -772,6 +793,16 @@ impl App {
                 && !self.control
             {
                 self.release_remote_input(local_id);
+            }
+            if ui
+                .checkbox(&mut self.sound, "Sound")
+                .on_hover_text("Hear what the remote device plays. Starts switched off when both ends are this computer, where the sound would feed back into itself.")
+                .changed()
+            {
+                self.backend.send(Command::SetAudio {
+                    local_id,
+                    enabled: self.sound,
+                });
             }
             ui.add_enabled_ui(self.control, |ui| {
                 ui.menu_button("Send keys", |ui| {

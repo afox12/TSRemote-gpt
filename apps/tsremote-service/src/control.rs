@@ -284,6 +284,7 @@ async fn forward_video(
     out: mpsc::Sender<ServerMessage>,
 ) {
     let mut clipboard = shared.clipboard_in.subscribe();
+    let mut sound = shared.manager.subscribe_audio(local_id);
     let mut need_keyframe = true;
     loop {
         tokio::select! {
@@ -317,6 +318,23 @@ async fn forward_video(
                     }
                 }
                 Err(RecvError::Closed) => break,
+            },
+            frame = async {
+                match sound.as_mut() {
+                    Some(sound) => sound.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match frame {
+                // Sound never waits for a slow client.
+                Ok(frame) => {
+                    let _ = out.try_send(ServerMessage::Audio {
+                        local_id,
+                        sequence: frame.sequence,
+                        data: frame.data.clone(),
+                    });
+                }
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => sound = None,
             },
             copied = clipboard.recv() => match copied {
                 Ok((of, text)) if of == local_id => {
@@ -650,6 +668,10 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
         }
         Request::Clipboard { local_id, text } => {
             shared.manager.send_clipboard(local_id, text).await?;
+            Ok(Response::Ok)
+        }
+        Request::SetAudio { local_id, enabled } => {
+            shared.manager.request_audio(local_id, enabled).await?;
             Ok(Response::Ok)
         }
         // Handled by the connection loop.

@@ -497,6 +497,7 @@ pub fn session_event(
         // Handled inside the service; never sent to its clients.
         SessionEvent::VideoRequested { .. }
         | SessionEvent::Input { .. }
+        | SessionEvent::AudioRequested { .. }
         | SessionEvent::Clipboard { .. } => None,
     }
 }

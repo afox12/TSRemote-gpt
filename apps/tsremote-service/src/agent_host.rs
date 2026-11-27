@@ -185,6 +185,12 @@ async fn serve_agent(
             return;
         }
     }
+    if pending.is_some()
+        && shared.audio_on.load(Ordering::SeqCst)
+        && writer.write(&ServiceMessage::StartAudio).await.is_err()
+    {
+        return;
+    }
     let mut activity = shared.activity.subscribe();
     activity.mark_changed();
     let mut shutdown = shared.shutdown.subscribe();
@@ -238,6 +244,23 @@ async fn serve_agent(
                         tokio::spawn(async move {
                             let _ = manager.send_clipboard(local_id, text).await;
                         });
+                    }
+                }
+                Ok(AgentMessage::Audio { data }) => {
+                    let target = *lock(&shared.capture_target);
+                    match target.filter(|_| shared.audio_on.load(Ordering::SeqCst)) {
+                        // Sound never waits: a frame that cannot go out
+                        // now is dropped.
+                        Some((local_id, _)) => {
+                            if let Some(sender) = shared.manager.audio_sender(local_id) {
+                                let _ = sender.try_send(data);
+                            }
+                        }
+                        None => {
+                            if writer.write(&ServiceMessage::StopAudio).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 Ok(AgentMessage::FileDone { id, ok, message }) => {

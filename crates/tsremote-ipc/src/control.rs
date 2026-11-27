@@ -69,6 +69,13 @@ pub enum Request {
         local_id: u64,
         events: Vec<InputEvent>,
     },
+    /// Switches the sound of the device whose screen is viewed on or off.
+    /// Frames arrive as [`ServerMessage::Audio`] on the connection that
+    /// views the screen.
+    SetAudio {
+        local_id: u64,
+        enabled: bool,
+    },
     /// Text copied on this device, for the clipboard of the device whose
     /// screen is viewed on this session.
     Clipboard {
@@ -128,6 +135,7 @@ impl Request {
             Request::StopVideo { .. } => "stop_video",
             Request::Input { .. } => "input",
             Request::Clipboard { .. } => "clipboard",
+            Request::SetAudio { .. } => "set_audio",
             Request::FileBegin { .. } => "file_begin",
             Request::FileData { .. } => "file_data",
             Request::FileEnd => "file_end",
@@ -411,6 +419,14 @@ pub enum ServerMessage {
     Video {
         local_id: u64,
         frame: VideoFrameMsg,
+    },
+    /// One AAC frame of the sound of the device this client views. A gap
+    /// in `sequence` is sound that was lost.
+    Audio {
+        local_id: u64,
+        sequence: u32,
+        #[serde(with = "crate::media::b64")]
+        data: Vec<u8>,
     },
     /// Text copied on the device whose screen this client views.
     Clipboard {

@@ -31,6 +31,11 @@ pub enum AgentMessage {
     CaptureFailed { reason: String },
     /// Text was copied on the desktop while its screen is shared.
     Clipboard { text: String },
+    /// One AAC frame of the sound of the desktop.
+    Audio {
+        #[serde(with = "crate::media::b64")]
+        data: Vec<u8>,
+    },
     /// A file was saved (`message` says where) or could not be.
     FileDone { id: u64, ok: bool, message: String },
 }
@@ -61,6 +66,10 @@ pub enum ServiceMessage {
     StopCapture,
     /// Perform keyboard and mouse events.
     Input { events: Vec<InputEvent> },
+    /// Start sending the sound of the desktop.
+    StartAudio,
+    /// Stop sending the sound.
+    StopAudio,
     /// Put this text on the clipboard of the desktop.
     SetClipboard { text: String },
     /// A device sends a file: prepare to save it.

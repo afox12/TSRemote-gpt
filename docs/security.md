@@ -94,6 +94,11 @@ side and the TLS channel binding. Proofs are compared in constant time.
   that shows that screen, not to other clients of the control pipe.
   **While you control a device, anything you copy - including a password
   from a password manager - is sent to that device.**
+* The sound a device plays is sent only to the device that currently
+  views its screen and asked for it (permission `audio`, granted by
+  pairing), never in the other direction. It is what the loudspeakers
+  play - a call or a video running on the controlled device is heard by
+  the controlling one. The microphone is not captured.
 * Files can only be sent to a device by a device it paired (permission
   `file-transfer`, granted by pairing), never the other way round. They
   arrive **without anyone confirming at the receiving computer**, in
