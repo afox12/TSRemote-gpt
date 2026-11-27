@@ -1,0 +1,49 @@
+name: Windows build
+
+# Builds the release binaries for x86_64-pc-windows-msvc and keeps them as a
+# workflow artifact. These are unsigned development builds; a successful run
+# only shows that the project builds, not that it works between two machines.
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  build:
+    name: release build (x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: build-${{ runner.os }}-
+
+      - name: Build and package
+        shell: pwsh
+        run: ./installer/scripts/build.ps1 -SkipChecks -Zip
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsremote-windows-x64-${{ github.sha }}
+          path: dist/TSRemote-*-x64/
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,66 @@
+name: Release
+
+# Runs when a version tag (v0.1.0, ...) is pushed. It builds the binaries,
+# runs the automated checks and creates a DRAFT GitHub release with the
+# archive and its SHA-256 checksum.
+#
+# The release stays a draft on purpose: a version may only be published after
+# the stage acceptance tests in docs/testing.md (real two-machine tests) have
+# passed. Publishing is a manual step.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release:
+    name: build and draft release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that the tag matches the crate version
+        shell: pwsh
+        run: |
+          $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object { $_.name -eq 'tsremote-core' }).version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match the workspace version $version."
+          }
+
+      - name: Check, build and package
+        shell: pwsh
+        run: ./installer/scripts/build.ps1 -Zip
+
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter *.zip | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower()
+            "$hash  $($_.Name)" | Out-File -Append -Encoding ascii dist/SHA256SUMS.txt
+          }
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          Automated build of ${{ github.ref_name }} (unsigned).
+
+          Before publishing this draft: complete the stage acceptance tests in
+          docs/testing.md and replace this text with the release notes
+          (features, known issues, test results). Features that were not
+          verified on two real machines must be marked as unverified.
+          "@
+          $assets = @(Get-ChildItem dist -Filter *.zip | ForEach-Object { $_.FullName }) + 'dist/SHA256SUMS.txt'
+          gh release create "${{ github.ref_name }}" @assets --draft --title "TS Remote ${{ github.ref_name }}" --notes $notes

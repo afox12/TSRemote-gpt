@@ -1,0 +1,99 @@
+# Two service instances on ONE machine, loopback development mode, release binaries
+# 2026-11-27T17:40:48Z - instance A: 127.0.0.1:50121, instance B: 127.0.0.1:50122
+# This is NOT a two-machine test and does not involve Tailscale for the connections.
+
+### 1. unpaired device is refused
+> B connect 127.0.0.1:50121
+error: this device is not paired with the remote device
+exit=2
+
+### 2. A enables pairing
+> A pair
+(code of 8 digits obtained; not recorded)
+
+### 3. wrong pairing code is refused
+> B connect 127.0.0.1:50121 --pair <wrong code>
+error: the pairing code does not match the code shown on the remote device
+exit=2
+
+### 4. pairing with the right code, message B -> A
+> B connect 127.0.0.1:50121 --pair <code> -m 'hello from B'
+Connected.
+Session          3 (outgoing, interactive)
+Session id       <session-id>
+Peer             <computer> (TS Remote 0.1.0)
+Peer device id   <device-fingerprint>
+State            active
+Remote address   127.0.0.1:50121
+Tailscale path   unknown
+Round trip       no samples yet
+QUIC RTT         0.00 ms
+Permissions      incoming-session
+Sent message #1.
+The session stays open in the service. `tsremote sessions` shows it; `tsremote disconnect 3` ends it.
+exit=0
+
+### 5. message A -> B on the incoming session
+> A send 1 'hello from A'
+Sent message #1.
+
+### 6. sessions with RTT on both sides
+> A sessions ; B sessions
+ID  PEER             DIRECTION  STATE   RTT      RTT AVG  TAILSCALE PATH  RECONNECTS  REMOTE
+1   <computer>  incoming   active  0.18 ms  0.14 ms  unknown         0           127.0.0.1:64073
+ID  PEER             DIRECTION  STATE   RTT      RTT AVG  TAILSCALE PATH  RECONNECTS  REMOTE
+3   <computer>  outgoing   active  0.29 ms  0.25 ms  unknown         0           127.0.0.1:50121
+
+### 7. text counters prove delivery in both directions
+> (json) texts_sent / texts_received
+A: texts_sent=1 texts_received=1 heartbeats_acked=2
+B: texts_sent=1 texts_received=1 heartbeats_acked=2
+
+### 8. ping
+> B ping 127.0.0.1:50121 -c 5
+Peer             <computer> [<device>]
+Remote address   127.0.0.1:50121
+TLS identity     verified (pinned device key)
+Round trip       last 0.29 ms / min 0.18 ms / avg 0.22 ms / max 0.30 ms (5 samples)
+QUIC RTT         0.29 ms
+Heartbeats       5/5 answered (0% loss)
+Datagrams        5/5 answered (0% loss)
+Tailscale path   unknown
+
+### 9. reverse direction was never granted
+> A connect 127.0.0.1:50122
+error: the remote device answered: the device is paired but not allowed to open sessions on this device (permission_denied)
+exit=2
+
+### 10. A stops; B detects the loss and retries
+> A shutdown ; (4 s) ; B sessions
+The service is shutting down.
+ID  PEER             DIRECTION  STATE                                     RTT      RTT AVG  TAILSCALE PATH  RECONNECTS  REMOTE
+3   <computer>  outgoing   reconnecting (attempt 1, next in 400 ms)  0.29 ms  0.25 ms  unknown         0           127.0.0.1:50121
+
+### 11. A restarts with the same data: B reconnects without pairing
+> B sessions ; A trusted
+ID  PEER             DIRECTION  STATE   RTT      RTT AVG  TAILSCALE PATH  RECONNECTS  REMOTE
+3   <computer>  outgoing   active  0.16 ms  0.23 ms  unknown         1           127.0.0.1:50121
+NAME             DEVICE ID  MAY CONNECT HERE  TAILSCALE NODE  PAIRED               LAST SEEN
+<computer>  <device>   yes               -               2026-11-28 01:40:48  2026-11-28 01:41:00
+
+### 12. revoke ends the session and blocks reconnects
+> A revoke <B> ; A sessions ; B sessions ; B connect
+Revoked <computer> [<device>]; 1 session(s) closed. The device must pair again to connect.
+No sessions.
+No sessions.
+error: the remote device answered: this device is not paired with the connecting device (not_paired)
+exit=2
+
+### 13. a second instance with the same name refuses to start
+> tsremote-service console --instance lo-a ...
+error: another TS Remote service instance is already running (\\.\pipe\tsremote-control-lo-a)
+
+### 14. files at rest
+> first bytes of identity.dpapi
+0000000   T   S   R   S 001
+
+### 15. no process left behind
+> tasklist | find tsremote
+remaining tsremote processes: 0

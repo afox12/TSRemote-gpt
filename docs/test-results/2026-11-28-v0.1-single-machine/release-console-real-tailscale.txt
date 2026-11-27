@@ -1,0 +1,57 @@
+# Release binaries, console mode, real Tailscale (2026-11-27T17:38:16Z)
+# > tsremote diagnostics --redact
+TS Remote diagnostics
+=====================
+version           0.1.0
+windows           Windows_NT
+process           Windows session 1, not elevated
+instance          evidence
+
+[Tailscale]
+backend           Tailscale CLI at C:\Program Files\Tailscale\tailscale.exe
+state             running (v1.104.7-tfb3b9b296-g0651cc45e)
+this node         <computer> (100.x.y.z)
+tailnet           <tailnet> - 7 devices, 2 online
+
+[Windows service]
+Windows service   TSRemoteService: not installed
+
+[TS Remote service]
+control pipe      \\.\pipe\tsremote-control-evidence
+TS Remote        0.1.0 (console mode, pid 42172)
+Instance         evidence
+Device name      <computer>
+Device id        <device-fingerprint>
+Uptime           5s
+Data directory   C:\Users\t\AppData\Local\Temp\tsr-ev2.WroA89\data
+Listener         listening on 100.x.y.z:49321 (QUIC/UDP)
+Network policy   Tailscale address only; peers must be nodes of this tailnet
+Tailscale        running (v1.104.7-tfb3b9b296-g0651cc45e)
+Tailscale node   <computer> (100.x.y.z)
+Tailnet          <tailnet> - 7 devices, 2 online
+Desktop agent    connected (pid 4248, Windows session 1, user <user>, v0.1.0); desktop 1920x1080, 1 monitor(s)
+Pairing          not active
+Sessions         0
+Paired devices   0
+
+[Sessions]
+No sessions.
+
+[Paired devices]
+No paired devices.
+
+[Files]
+machine data      C:\ProgramData\TSRemote\instances\evidence (not created)
+user data         C:\Users\t\AppData\Local\TSRemote\instances\evidence (not created)
+
+Result: no problems found.
+
+# > tsremote devices   (names removed; one line per device)
+device-0  os=windows  self=True  online=True  key_expired=False path=unknown  paired=False
+device-1  os=windows  self=False online=False key_expired=True  path=unknown  paired=False
+device-2  os=iOS      self=False online=False key_expired=True  path=unknown  paired=False
+device-3  os=windows  self=False online=True  key_expired=False path=unknown  paired=False
+device-4  os=windows  self=False online=False key_expired=True  path=unknown  paired=False
+device-5  os=android  self=False online=False key_expired=False path=unknown  paired=False
+device-6  os=windows  self=False online=False key_expired=True  path=unknown  paired=False
+device-7  os=windows  self=False online=True  key_expired=False path=direct   paired=False

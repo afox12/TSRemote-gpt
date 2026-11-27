@@ -1,0 +1,19 @@
+# cargo test -p tsremote-tailscale --test real_cli -- --ignored --nocapture --test-threads=1
+running 3 tests
+test real_ping_reports_local_and_unknown_targets ... ping: local target recognised, foreign target refused (Some("no matching peer"))
+ok
+test real_status_reports_this_machine_and_its_tailnet ... provider: Tailscale CLI at C:\Program Files\Tailscale\tailscale.exe
+backend=running version=1.104.7-tfb3b9b296-g0651cc45e peers=7 online_peers=2 warnings=0 health=0
+ok
+test real_whois_identifies_this_machine_and_rejects_foreign_addresses ... whois: self resolved, foreign address rejected
+ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+# cargo test -p tsremote-tests --test network -- --ignored --nocapture --test-threads=1
+running 2 tests
+test the_daemon_binds_to_the_real_tailscale_address_and_lists_the_real_tailnet ... daemon lists 8 tailnet devices (3 online)
+ok
+test the_listener_is_reachable_on_the_tailscale_address_only ... QUIC handshake over the Tailscale address: ok (rtt 1.6595ms)
+same port on 127.0.0.1: no answer, as intended
+ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s

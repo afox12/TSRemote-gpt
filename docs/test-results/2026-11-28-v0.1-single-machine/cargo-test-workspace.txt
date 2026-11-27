@@ -1,0 +1,403 @@
+# cargo test --workspace   (2026-11-27T17:37:27Z, rustc 1.100.0, profile: dev)
+     Running unittests src\main.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\lib.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\lib.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\main.rs 
+running 4 tests
+test output::tests::loss_ignores_the_probe_in_flight ... ok
+test output::tests::millisecond_formatting ... ok
+test output::tests::redaction ... ok
+test output::tests::table_alignment ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\lib.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\lib.rs 
+running 24 tests
+test config::tests::configured_device_name_wins ... ok
+test config::tests::empty_text_gives_defaults ... ok
+test config::tests::partial_file_overrides_only_given_keys ... ok
+test ids::tests::slice_conversion_checks_length ... ok
+test config::tests::validation_catches_bad_ranges ... ok
+test config::tests::serialisation_round_trips ... ok
+test config::tests::missing_file_gives_defaults ... ok
+test ids::tests::hex_round_trip ... ok
+test ids::tests::rejects_bad_input ... ok
+test config::tests::wildcard_bind_is_not_available ... ok
+test config::tests::unknown_keys_are_rejected ... ok
+test paths::tests::instance_gets_its_own_sub_directory ... ok
+test config::tests::shipped_default_file_matches_builtin_defaults ... ok
+test logging::tests::default_filter_is_valid ... ok
+test paths::tests::instance_names_are_validated ... ok
+test paths::tests::layout_is_derived_from_data_dir ... ok
+test ids::tests::fingerprint_is_grouped_and_parses_back ... ok
+test timeutil::tests::duration_formatting ... ok
+test timeutil::tests::zero_formats_as_dash ... ok
+test ids::tests::zero_detection ... ok
+test timeutil::tests::now_is_after_2026 ... ok
+test paths::tests::pipe_names_include_instance ... ok
+test timeutil::tests::formats_known_timestamp ... ok
+test paths::tests::atomic_write_replaces_content ... ok
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\main.rs 
+running 1 test
+test backend::tests::gui_backend_talks_to_a_running_service ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.29s
+     Running unittests src\lib.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\lib.rs 
+running 12 tests
+test agent::tests::messages_round_trip ... ok
+test control::tests::unknown_methods_are_rejected ... ok
+test control::tests::only_queries_are_read_only ... ok
+test control::tests::requests_have_a_stable_json_form ... ok
+test control::tests::every_request_round_trips ... ok
+test control::tests::session_errors_keep_their_kind ... ok
+test control::tests::replies_round_trip ... ok
+test codec::tests::several_messages_in_one_chunk_and_blank_lines ... ok
+test codec::tests::round_trip_including_newlines_inside_strings ... ok
+test codec::tests::malformed_truncated_and_oversized_input ... ok
+test codec::tests::oversized_messages_are_not_written ... ok
+test codec::tests::reading_is_cancellation_safe ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running unittests src\lib.rs 
+running 3 tests
+test error::tests::tls_alerts_are_classified ... ok
+test error::tests::transient_errors ... ok
+test transport::tests::default_configuration_is_accepted ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests\quic.rs 
+running 15 tests
+test wildcard_addresses_are_refused ... ok
+test a_port_in_use_is_reported ... ok
+test refused_connection_is_reported ... ok
+test pinned_connect_rejects_a_different_device ... ok
+test unpinned_connect_reports_the_actual_identity ... ok
+test datagrams_travel_in_both_directions ... ok
+test handshake_proves_both_identities_and_shares_a_channel_binding ... ok
+test oversized_frame_is_rejected_before_its_payload_is_read ... ok
+test close_code_and_reason_reach_the_peer ... ok
+test channel_binding_differs_between_connections ... ok
+test frames_travel_in_both_directions ... ok
+test garbage_and_truncated_frames_are_protocol_errors ... ok
+test many_connections_are_served_concurrently ... ok
+test connecting_to_a_silent_port_times_out ... ok
+test keep_alive_holds_an_idle_connection_open ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.02s
+     Running unittests src\lib.rs 
+running 37 tests
+test fs_security::tests::owner_of_missing_path_is_an_error ... ok
+test fs_security::tests::owner_of_a_new_directory_is_known ... ok
+test pipe::tests::pipe_names_are_validated ... ok
+test display::tests::metrics_are_consistent ... ok
+test pipe::tests::connecting_to_a_missing_pipe_reports_not_found ... ok
+test process::tests::unknown_process_is_an_error ... ok
+test pipe::tests::access_policies_produce_valid_sddl ... ok
+test pipe::tests::a_pipe_for_another_account_denies_this_user ... ok
+test pipe::tests::a_second_listener_cannot_take_over_the_name ... ok
+test fs_security::tests::invalid_inputs_are_rejected ... ok
+test process::tests::same_file_comparison ... ok
+test process::tests::current_process_facts ... ok
+test pipe::tests::round_trip_and_peer_identity ... ok
+test security::tests::current_token_is_readable ... ok
+test security::tests::descriptor_without_dacl_is_rejected_for_dacl_use ... ok
+test security::tests::admin_controlled_sids ... ok
+test security::tests::sddl_parsing ... ok
+test security::tests::sid_text_validation ... ok
+test dpapi::tests::empty_input_round_trips ... ok
+test dpapi::tests::wrong_entropy_is_rejected ... ok
+test service::tests::recovery_restarts_the_service ... ok
+test dpapi::tests::each_protection_is_randomised ... ok
+test service::tests::spec_validation ... ok
+test session::tests::argument_quoting_follows_windows_rules ... ok
+test session::tests::command_line_assembly ... ok
+test service::tests::installing_without_elevation_is_refused_with_a_clear_message ... ok
+test service::tests::missing_service_is_reported_as_not_installed ... ok
+test dpapi::tests::round_trip ... ok
+test dpapi::tests::tampered_data_is_rejected ... ok
+test service::tests::controlling_a_missing_service_fails_cleanly ... ok
+test session::tests::user_token_needs_system_privileges ... ok
+test service::tests::an_existing_system_service_can_be_queried_without_elevation ... ok
+test util::tests::embedded_nul_is_rejected ... ok
+test util::tests::wide_strings_are_nul_terminated ... ok
+test fs_security::tests::protected_dacl_keeps_owner_access_and_applies_to_children ... ok
+test session::tests::session_queries_do_not_fail_for_the_current_session ... ok
+test pipe::tests::busy_pipe_times_out ... ok
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+     Running unittests src\lib.rs 
+running 49 tests
+test datagram::tests::malformed_datagrams_are_rejected ... ok
+test datagram::tests::oversized_payload_cannot_be_encoded ... ok
+test datagram::tests::probe_size_is_clamped ... ok
+test frame::tests::no_type_may_exceed_the_global_frame_limit ... ok
+test extension::tests::duplicates_are_rejected ... ok
+test extension::tests::round_trip ... ok
+test extension::tests::too_many_extensions ... ok
+test extension::tests::unknown_critical_is_rejected ... ok
+test extension::tests::unknown_non_critical_is_kept ... ok
+test extension::tests::wrong_trace_id_length_is_rejected ... ok
+test datagram::tests::probe_round_trip ... ok
+test frame::tests::every_message_round_trips ... ok
+test frame::tests::huge_inner_length_does_not_allocate ... ok
+test frame::tests::invalid_fields_are_rejected ... ok
+test extension::tests::oversized_block_is_rejected_before_parsing ... ok
+test frame::tests::every_truncation_is_rejected ... ok
+test frame::tests::invalid_utf8_is_rejected ... ok
+test frame::tests::oversized_length_is_rejected_from_the_header_alone ... ok
+test extension::tests::empty_block ... ok
+test extension::tests::truncated_inputs ... ok
+test frame::tests::oversized_text_is_rejected_on_both_sides ... ok
+test frame::tests::reserved_and_unknown_types_are_rejected ... ok
+test frame::tests::trailing_bytes_inside_payload_are_rejected ... ok
+test frame::tests::two_frames_in_one_buffer ... ok
+test header::tests::accepts_newer_minor_version ... ok
+test frame::tests::round_trip_with_extensions ... ok
+test header::tests::layout_is_stable ... ok
+test header::tests::payload_length_limit ... ok
+test header::tests::rejects_bad_magic ... ok
+test header::tests::rejects_unknown_flags_and_reserved_bits ... ok
+test header::tests::rejects_unsupported_version ... ok
+test header::tests::round_trip ... ok
+test header::tests::short_slice_is_truncated ... ok
+test message::tests::error_constructors_produce_valid_messages ... ok
+test message::tests::reason_truncation_respects_char_boundaries ... ok
+test message::tests::reserved_and_unknown_types_are_distinguished ... ok
+test message::tests::type_codes_are_unique_and_resolve ... ok
+test types::tests::current_capabilities_exclude_future_features ... ok
+test types::tests::error_codes_are_unique ... ok
+test types::tests::flag_labels ... ok
+test types::tests::flag_operations ... ok
+test types::tests::open_enum_names ... ok
+test types::tests::unknown_flag_bits_survive ... ok
+test version::tests::inverted_ranges_are_rejected ... ok
+test version::tests::negotiation_fails_without_overlap ... ok
+test version::tests::negotiation_picks_highest_common ... ok
+test version::tests::ordering_is_major_then_minor ... ok
+test version::tests::support_check ... ok
+test frame::tests::corrupted_and_random_input_never_panics ... ok
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running unittests src\lib.rs 
+running 45 tests
+test auth::tests::every_context_field_is_covered ... ok
+test auth::tests::roles_are_not_interchangeable ... ok
+test auth::tests::wrong_secret_fails ... ok
+test auth::tests::proofs_verify_with_the_same_secret_and_context ... ok
+test pairing::tests::manager_code_is_single_use ... ok
+test pairing::tests::a_new_code_replaces_the_old_one ... ok
+test auth::tests::truncated_or_empty_proofs_fail ... ok
+test pairing::tests::code_generation ... ok
+test pairing::tests::manager_limits_attempts ... ok
+test pairing::tests::code_parsing_and_display ... ok
+test pairing::tests::manager_locks_when_attempts_are_abandoned ... ok
+test identity::tests::debug_output_has_no_key_material ... ok
+test random::tests::values_differ ... ok
+test secret::tests::comparison ... ok
+test identity::tests::certificate_carries_the_same_public_key ... ok
+test tls::tests::garbage_is_not_a_certificate ... ok
+test random::tests::below_respects_the_bound ... ok
+test secret::tests::debug_never_reveals_the_secret ... ok
+test secret::tests::serde_round_trip ... ok
+test identity::tests::restoring_the_key_restores_the_identity ... ok
+test identity::tests::identities_are_unique ... ok
+test storage::tests::missing_file_is_none ... ok
+test trust::tests::add_get_revoke ... ok
+test trust::tests::find_by_name_or_id_prefix ... ok
+test trust::tests::re_pairing_replaces_the_secret ... ok
+test trust::tests::updates ... ok
+test tls::tests::non_ed25519_keys_are_not_accepted ... ok
+test tls::tests::client_without_certificate_is_rejected ... ok
+test tls::tests::mutual_authentication_reveals_both_identities ... ok
+test tls::tests::certificate_for_a_key_the_peer_does_not_hold_is_rejected ... ok
+test tls::tests::wrong_server_key_aborts_the_handshake ... ok
+test tls::tests::unpinned_client_accepts_any_device_key ... ok
+test storage::tests::round_trip_and_no_plaintext_on_disk ... ok
+test identity::tests::load_or_create_persists_and_protects_the_key ... ok
+test storage::tests::purpose_mismatch_and_damage_are_errors ... ok
+test trust::tests::failed_write_rolls_the_change_back ... ok
+test trust::tests::damaged_store_is_an_error_and_is_kept ... ok
+test trust::tests::persistence_round_trip_without_plaintext_secrets ... ok
+test pairing::tests::a_forged_client_confirmation_is_rejected ... ok
+test pairing::tests::wrong_code_fails_on_both_sides ... ok
+test pairing::tests::matching_codes_yield_the_same_secret ... ok
+test pairing::tests::malformed_messages_are_rejected ... ok
+test pairing::tests::each_pairing_produces_a_different_secret ... ok
+test pairing::tests::manager_expires_codes ... ok
+test pairing::tests::exchange_is_bound_to_identities_and_tls_session ... ok
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+     Running unittests src\lib.rs 
+running 4 tests
+test control::tests::console_mode_admits_its_only_possible_client ... ok
+test targets::tests::explicit_addresses ... ok
+test control::tests::service_mode_restricts_changes ... ok
+test targets::tests::family_matching ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\main.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\lib.rs 
+running 10 tests
+test backoff::tests::grows_exponentially_until_the_cap ... ok
+test backoff::tests::jitter_stays_within_twenty_percent_and_below_the_cap ... ok
+test error::tests::close_codes_map_to_kinds ... ok
+test error::tests::peer_errors_map_to_kinds ... ok
+test error::tests::retryable_kinds ... ok
+test event::tests::rtt_statistics ... ok
+test error::tests::serialises_with_snake_case_kind ... ok
+test event::tests::state_is_flattened_into_the_session_json ... ok
+test verify::tests::no_verification_knows_nobody ... ok
+test verify::tests::tailscale_verifier_maps_addresses_to_nodes ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests\sessions.rs 
+running 24 tests
+test connecting_to_a_different_device_than_expected_fails ... ok
+test pairing_without_an_active_code_is_refused ... ok
+test a_peer_that_skips_the_handshake_is_rejected ... ok
+test garbage_instead_of_a_handshake_is_rejected ... ok
+test a_device_that_was_never_paired_is_rejected ... ok
+test pairing_creates_trust_on_both_sides_and_an_active_session ... ok
+test a_wrong_pairing_secret_fails_authentication ... ok
+test shutdown_closes_sessions_and_refuses_new_ones ... ok
+test revoking_a_device_ends_its_session_and_blocks_reconnects ... ok
+test a_paired_device_without_permission_cannot_open_a_session ... ok
+test text_messages_flow_in_both_directions ... ok
+test paired_devices_authenticate_without_a_code ... ok
+test the_number_of_incoming_sessions_is_limited ... ok
+test the_tailscale_node_of_a_connection_is_verified ... ok
+test wrong_pairing_codes_are_counted_and_lock_the_code ... ok
+test heartbeats_measure_round_trip_time_on_both_sides ... ok
+test a_probe_session_ends_without_reconnecting ... ok
+test sessions_of_different_devices_are_isolated ... ok
+test a_silent_peer_is_disconnected_after_the_authentication_deadline ... ok
+test pending_handshakes_are_limited ... ok
+test an_outage_longer_than_the_resume_window_starts_a_new_session ... ok
+test an_outage_is_detected_and_the_session_resumes_afterwards ... ok
+test reconnect_attempts_can_be_limited ... ok
+test closing_a_session_while_it_reconnects_stops_the_retries ... ok
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.40s
+     Running unittests src\lib.rs 
+running 38 tests
+test cli::tests::configured_path_is_exclusive ... ok
+test model::tests::path_labels ... ok
+test cli::tests::configured_path_is_used_when_it_exists ... ok
+test cli::tests::candidates_are_absolute_and_unique ... ok
+test model::tests::backend_state_mapping ... ok
+test cli::tests::failure_classification ... ok
+test model::tests::ping_report_summary ... ok
+test model::tests::path_serialises_with_a_kind_tag ... ok
+test model::tests::preferred_address_is_ipv4 ... ok
+test parse::tests::a_broken_peer_does_not_hide_the_others ... ok
+test parse::tests::go_durations ... ok
+test parse::tests::control_characters_are_removed_from_names ... ok
+test cli::tests::missing_cli_is_reported_as_not_installed ... ok
+test parse::tests::logged_out_status ... ok
+test model::tests::device_matching ... ok
+test parse::tests::connection_paths_follow_the_official_rules ... ok
+test parse::tests::offline_peer_details ... ok
+test parse::tests::parses_peers_and_hides_sharee_nodes ... ok
+test parse::tests::parses_top_level_fields ... ok
+test parse::tests::path_rule_table ... ok
+test parse::tests::ping_failures ... ok
+test parse::tests::lookup_helpers ... ok
+test parse::tests::ping_output_variants ... ok
+test parse::tests::ping_output_with_path_upgrade ... ok
+test parse::tests::parses_self ... ok
+test parse::tests::service_unreachable_detection ... ok
+test parse::tests::rejects_output_that_is_not_a_status ... ok
+test parse::tests::starting_status_with_placeholder_self ... ok
+test parse::tests::unknown_backend_state_is_preserved ... ok
+test parse::tests::whois_output ... ok
+test provider::tests::errors_are_cached_too ... ok
+test provider::tests::status_is_cached_within_the_ttl ... ok
+test provider::tests::whois_is_never_cached ... ok
+test provider::tests::zero_ttl_disables_the_cache ... ok
+test testing::tests::ping_behaviour ... ok
+test testing::tests::serves_and_updates_the_snapshot ... ok
+test provider::tests::concurrent_callers_share_one_fetch ... ok
+test cli::tests::output_that_is_not_a_status_is_an_error ... ok
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running tests\real_cli.rs 
+running 3 tests
+test real_ping_reports_local_and_unknown_targets ... ignored, requires a local Tailscale installation that is running
+test real_status_reports_this_machine_and_its_tailnet ... ignored, requires a local Tailscale installation
+test real_whois_identifies_this_machine_and_rejects_foreign_addresses ... ignored, requires a local Tailscale installation that is running
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests lib.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running integration\daemon.rs 
+running 7 tests
+test a_second_daemon_for_the_same_instance_is_refused ... ok
+test malformed_control_input_is_answered_and_does_not_disturb_other_clients ... ok
+test identity_and_pairings_survive_a_restart_and_sessions_reconnect ... ok
+test devices_are_addressed_by_name_and_pairings_are_bound_to_tailscale_nodes ... ok
+test pair_connect_message_ping_and_revoke_through_the_control_pipe ... ok
+test the_listener_follows_the_state_and_address_of_tailscale ... ok
+test tailscale_path_changes_are_reported_for_active_sessions ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.15s
+     Running network\tailscale_interface.rs 
+running 2 tests
+test the_daemon_binds_to_the_real_tailscale_address_and_lists_the_real_tailnet ... ignored, requires a running Tailscale
+test the_listener_is_reachable_on_the_tailscale_address_only ... ignored, requires a running Tailscale
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running protocol\wire_format.rs 
+running 4 tests
+test constants ... ok
+test client_hello_layout_is_frozen ... ok
+test heartbeat_frame_bytes ... ok
+test message_bodies ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src\lib.rs 
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_audio
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_capture
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_codec
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_core
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_input
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_ipc
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_network
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_platform
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_protocol
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_security
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_service
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_session
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_tailscale
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_tests
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests tsremote_transfer
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

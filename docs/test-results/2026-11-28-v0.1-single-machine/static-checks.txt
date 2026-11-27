@@ -1,0 +1,5 @@
+# cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.40s
+exit=0
+# cargo fmt --all --check
+exit=0

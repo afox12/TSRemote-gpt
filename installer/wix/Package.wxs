@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  TS Remote MSI package (WiX Toolset v4+ syntax).
+
+  Build:  installer\wix\build-msi.ps1
+          (wraps: wix build -arch x64 -d SourceDir=... -d ProductVersion=... Package.wxs)
+
+  What the package does
+    * installs the four programs to %ProgramFiles%\TS Remote;
+    * registers the Windows service TSRemoteService (LocalSystem, automatic
+      start, restart on failure) and starts it;
+    * adds a Start menu shortcut for the window.
+
+  What it deliberately does NOT do
+    * no firewall rule (see installer\scripts\install.ps1 -AddFirewallRule);
+    * no change to Tailscale;
+    * no removal of %ProgramData%\TSRemote on uninstall, so that the device
+      identity and pairings survive an upgrade or re-installation.
+
+  STATUS: the package definition has not been built or installed yet on the
+  development machine (WiX is not installed there). See docs/PROJECT_STATUS.md.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef ProductVersion ?>
+  <?define ProductVersion = "0.1.0" ?>
+  <?endif ?>
+  <?ifndef SourceDir ?>
+  <?define SourceDir = "..\..\target\x86_64-pc-windows-msvc\release" ?>
+  <?endif ?>
+
+  <!-- The UpgradeCode identifies the product across versions. Never change it. -->
+  <Package Name="TS Remote"
+           Manufacturer="TS Remote contributors"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="79E3B2B4-5FB1-4F3D-870C-8BB292D2B3A6"
+           Scope="perMachine"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <SummaryInformation Description="Peer-to-peer remote control over Tailscale" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of TS Remote is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Launch Condition="VersionNT64 &gt;= 603"
+            Message="TS Remote requires 64-bit Windows 10 or Windows 11." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="TS Remote" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="TS Remote" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <!-- The service executable is the key path of the service component. -->
+      <Component Id="ServiceComponent" Guid="5C8E5E0B-0D5B-4A53-9E0B-2F1B7C1A9D41">
+        <File Id="ServiceExe" Source="$(var.SourceDir)\tsremote-service.exe" KeyPath="yes" />
+        <ServiceInstall Id="ServiceInstaller"
+                        Name="TSRemoteService"
+                        DisplayName="TS Remote Service"
+                        Description="Peer-to-peer remote control over Tailscale (QUIC). Handles networking, device authentication and sessions for TS Remote."
+                        Type="ownProcess"
+                        Start="auto"
+                        ErrorControl="normal"
+                        Account="LocalSystem"
+                        Vital="yes">
+          <!-- Restart after a crash: twice quickly, then every 30 seconds. -->
+          <ServiceConfig DelayedAutoStart="no" OnInstall="yes" OnReinstall="yes" />
+          <ServiceConfigFailureActions ResetPeriod="86400" OnInstall="yes" OnReinstall="yes">
+            <Failure Action="restartService" Delay="5000" />
+            <Failure Action="restartService" Delay="5000" />
+            <Failure Action="restartService" Delay="30000" />
+          </ServiceConfigFailureActions>
+        </ServiceInstall>
+        <ServiceControl Id="ServiceController"
+                        Name="TSRemoteService"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <Component Id="AgentComponent" Guid="A0B7D3B4-7B0F-4D6E-8C51-6B7D1F0C2E52">
+        <File Id="AgentExe" Source="$(var.SourceDir)\tsremote-agent.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="CliComponent" Guid="E4E1B0C9-3A0B-4C29-A0E4-0C3F5E9D6B63">
+        <File Id="CliExe" Source="$(var.SourceDir)\tsremote.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="GuiComponent" Guid="2B9F6D7A-4C1E-4E0C-B7A3-9D1E8F2A4C74">
+        <File Id="GuiExe" Source="$(var.SourceDir)\tsremote-gui.exe" KeyPath="yes">
+          <Shortcut Id="GuiShortcut"
+                    Directory="ProgramMenuDir"
+                    Name="TS Remote"
+                    Description="TS Remote"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="yes" />
+        </File>
+        <RemoveFolder Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" On="uninstall" />
+      </Component>
+
+      <Component Id="ConfigComponent" Guid="7D2C4E8F-5B6A-4F1D-9C3E-1A2B3C4D5E85">
+        <File Id="DefaultConfig" Source="..\..\configs\default.toml" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="TS Remote" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+  </Package>
+</Wix>

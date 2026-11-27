@@ -1,0 +1,231 @@
+# TSRP - Tailscale Remote Protocol, version 1.0
+
+TSRP is the application protocol two TS Remote devices speak over QUIC. This
+document matches `crates/tsremote-protocol`; the golden vectors in
+`tests/protocol/wire_format.rs` pin the encoding.
+
+## Transport
+
+| Item | Value |
+|---|---|
+| Transport | QUIC over UDP, default port **49321**, inside the Tailscale network |
+| TLS | 1.3 only, mutual authentication, ALPN `tsrp/1`, no resumption, no 0-RTT |
+| Control channel | the first bidirectional stream opened by the connecting device |
+| Datagrams | QUIC unreliable datagrams (RFC 9221) |
+| Other streams | up to 8 bidirectional streams may be opened; only the control stream is used in 1.0. Unidirectional streams are not allowed |
+
+Control messages, video, audio and file data are meant to use separate
+streams or datagrams so that they cannot block each other. In 1.0 only the
+control stream and the probe datagrams exist.
+
+### QUIC close codes
+
+| Code | Meaning |
+|---:|---|
+| 0 | normal |
+| 1 | protocol error |
+| 2 | unauthorized (not paired, revoked, authentication or node check failed) |
+| 3 | timeout (authentication or heartbeat deadline) |
+| 4 | shutting down |
+| 5 | replaced by a newer connection of the same session |
+| 6 | limit exceeded |
+
+## Stream frames
+
+```text
+frame   = header (32 bytes) | [extension block] | body
+```
+
+All header integers are big-endian.
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | magic `TSRP` |
+| 4 | 1 | protocol major |
+| 5 | 1 | protocol minor |
+| 6 | 2 | message type |
+| 8 | 2 | flags (bit 0: extension block present; other bits must be 0) |
+| 10 | 2 | reserved, must be 0 |
+| 12 | 16 | session id (all zero before a session exists) |
+| 28 | 4 | payload length (extension block + body) |
+
+A receiver validates the header **before** reading the payload: unknown
+magic, unsupported major version, unknown flags, non-zero reserved bytes,
+unknown or reserved message types and a payload length above the limit of the
+message type are rejected without allocating memory for the payload.
+
+### Versions
+
+A different major version is incompatible. A higher minor version only adds
+message types or extensions. The connecting device announces the range it
+supports; the accepting device answers with the highest version both support
+or with `unsupported_version`. Hello messages are frozen for major version 1
+and may only be extended through the extension block.
+
+### Extension block
+
+```text
+block     = block_len (u16) | extension*
+extension = type (u16) | len (u16) | data
+```
+
+An extension type with the high bit set is *critical*: a receiver that does
+not know it rejects the frame. Unknown non-critical extensions are ignored.
+Limits: 16 extensions, 1024 bytes each, 4096 bytes in total, no duplicates.
+
+| Type | Name | Content |
+|---:|---|---|
+| 0x0001 | trace id | 16 random bytes sent with `ClientHello` to correlate the logs of both devices |
+
+### Bodies
+
+Bodies are encoded with [postcard](https://postcard.jamesmunns.com/wire-format)
+(variable-length integers, length-prefixed strings and byte arrays, fields in
+declaration order). After decoding, every message is validated; bytes left
+over after the body are an error.
+
+## Messages
+
+| Type | Name | Direction | Max body |
+|---:|---|---|---:|
+| 0x0001 | ClientHello | C → S | 4 KiB |
+| 0x0002 | ServerHello | S → C | 4 KiB |
+| 0x0010 | AuthRequest | C → S | 4 KiB |
+| 0x0011 | AuthResponse | S → C | 4 KiB |
+| 0x0020 | PairRequest | C → S | 4 KiB |
+| 0x0021 | PairResponse | S → C | 4 KiB |
+| 0x0022 | PairConfirm | C → S | 4 KiB |
+| 0x0023 | PairComplete | S → C | 4 KiB |
+| 0x0030 | SessionCreate | C → S | 4 KiB |
+| 0x0031 | SessionAccept | S → C | 4 KiB |
+| 0x0032 | SessionClose | both | 4 KiB |
+| 0x0040 | Heartbeat | both | 256 B |
+| 0x0041 | HeartbeatResponse | both | 256 B |
+| 0x0050 | Text | both | 64 KiB (text ≤ 16 KiB) |
+| 0x00FF | Error | both | 4 KiB |
+
+C = connecting device, S = accepting device. `PairConfirm`, `PairComplete`,
+`SessionAccept` and `Text` are additions to the list in the project brief:
+pairing needs key confirmation in both directions, and `Text` is the
+two-way payload used to verify V0.1.
+
+Reserved for later versions (recognised and rejected with a precise error):
+
+| Type | Name | | Type | Name |
+|---:|---|---|---:|---|
+| 0x0100 | VideoConfig | | 0x0120 | AudioPacket |
+| 0x0101 | VideoPacket | | 0x0130 | ClipboardData |
+| 0x0110 | InputEvent | | 0x0140 | FileTransfer |
+
+### Field summary
+
+* **ClientHello**: `min_version`, `max_version`, `device_id`, `device_name`,
+  `app_version`, `platform`, `capabilities`, `nonce[32]`
+* **ServerHello**: `version`, `device_id`, `device_name`, `app_version`,
+  `platform`, `capabilities`, `nonce[32]`, `paired`, `pairing_available`
+* **AuthRequest**: `proof[32]` · **AuthResponse**: `proof[32]`, `granted`
+* **PairRequest**: `spake_message` · **PairResponse**: `spake_message`,
+  `confirmation[32]` · **PairConfirm**: `confirmation[32]` ·
+  **PairComplete**: `granted`
+* **SessionCreate**: `purpose` (1 interactive, 2 probe), optional
+  `resume { session_id, token[32] }`
+* **SessionAccept** (session id in the header): `resume_token[32]`,
+  `resumed`, `heartbeat_interval_ms`, `heartbeat_timeout_ms`,
+  `resume_ttl_ms`, `permissions`
+* **SessionClose**: `reason`, `message`
+* **Heartbeat**: `seq`, `timestamp_micros` · **HeartbeatResponse**: `seq`,
+  `echo_timestamp_micros`
+* **Text**: `seq` (starts at 1 per direction), `text`
+* **Error**: `code`, `message`, `fatal`
+
+Limits: device name ≤ 64 characters, no control characters in names or
+reasons, reason ≤ 512 bytes, SPAKE2 message ≤ 64 bytes.
+
+`device_id` in a hello must equal the SHA-256 of the public key proven by the
+TLS handshake; otherwise the connection is rejected (`identity_mismatch`).
+
+### Error codes
+
+1 protocol_violation · 2 unsupported_version · 3 not_paired · 4 auth_failed ·
+5 permission_denied · 6 pairing_unavailable · 7 pairing_failed ·
+8 pairing_locked · 9 pairing_expired · 10 session_not_found ·
+11 limit_reached · 12 timeout · 13 shutting_down · 14 internal ·
+15 tailscale_identity · 16 message_too_large · 17 unexpected_message ·
+18 identity_mismatch
+
+### Close reasons
+
+1 user · 2 shutdown · 3 revoked · 4 timeout · 5 replaced · 6 error · 7 completed
+
+### Capability and permission bits
+
+| Bit | Capability | Permission |
+|---:|---|---|
+| 0 | text | incoming-session |
+| 1 | datagram-probe | |
+| 2 | session-resume | |
+| 8 | video *(reserved)* | view-screen *(reserved)* |
+| 9 | input *(reserved)* | control-input *(reserved)* |
+| 10 | audio *(reserved)* | audio *(reserved)* |
+| 11 | clipboard *(reserved)* | clipboard *(reserved)* |
+| 12 | file-transfer *(reserved)* | file-transfer *(reserved)* |
+| 13 | | unattended *(reserved)* |
+
+A 1.0 build announces capabilities 0-2 only.
+
+## Handshake
+
+```text
+C                                                   S
+│ ClientHello (+ trace id) ───────────────────────► │ identity = TLS key? version? Tailscale node?
+│ ◄─────────────────────────────────── ServerHello  │
+│                                                   │
+│ paired devices:                                   │
+│ AuthRequest { proof } ──────────────────────────► │ verify with the pairing secret
+│ ◄──────────────────────── AuthResponse { proof }  │
+│                                                   │
+│ first contact:                                    │
+│ PairRequest { A } ──────────────────────────────► │ attempt counted
+│ ◄───────────────────── PairResponse { B, confB }  │
+│ PairConfirm { confA } ──────────────────────────► │
+│ ◄─────────────────────────────────── PairComplete │
+│                                                   │
+│ SessionCreate ──────────────────────────────────► │ authorization
+│ ◄────────────────────────────────── SessionAccept │
+│ ◄──────── Heartbeat / Text / SessionClose ──────► │
+```
+
+If the session named in `SessionCreate.resume` is unknown, the accepting
+device answers with a non-fatal `Error(session_not_found)` and the connecting
+device sends a second `SessionCreate` without `resume`.
+
+The cryptographic details are in [security.md](security.md).
+
+## Heartbeats
+
+Both devices send `Heartbeat` every `heartbeat_interval_ms` and answer the
+peer's heartbeats. The round-trip time is the difference between sending a
+heartbeat and receiving its echo, measured on the sender's own monotonic
+clock. A device that receives nothing for `heartbeat_timeout_ms` treats the
+connection as lost.
+
+## Datagrams
+
+```text
+channel (u8) | flags (u8, 0) | reserved (u16, 0) | sequence (u32) | payload (≤ 1100 bytes)
+```
+
+| Channel | Name | |
+|---:|---|---|
+| 0x01 | Probe | payload starts with the sender's timestamp (u64); echoed by the receiver |
+| 0x02 | ProbeReply | same sequence and payload as the probe |
+| 0x10 | Video | reserved |
+| 0x20 | Audio | reserved |
+
+Probes measure loss on the datagram path, which is what video will use.
+Malformed datagrams are dropped silently.
+
+The payload limit of 1100 bytes fits Tailscale's tunnel MTU of 1280 bytes.
+Video frames will therefore need fragmentation, frame ids, timestamps and a
+policy for late frames; that sub-header is part of V0.2 and **not designed
+here**.
