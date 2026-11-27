@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 tsremote-core = { workspace = true }
 tsremote-platform = { workspace = true }
+tsremote-protocol = { workspace = true }
+subtle = { workspace = true }
 ring = { workspace = true }
 rcgen = { workspace = true }
 rustls = { workspace = true }
