@@ -994,8 +994,27 @@ impl SessionManager {
     /// Ends every session with `device`. Call after revoking its pairing so
     /// that the revocation takes effect immediately.
     pub async fn disconnect_device(&self, device: DeviceId, reason: CloseReason) -> usize {
+        self.disconnect_matching(device, reason, false).await
+    }
+
+    /// Ends the sessions `device` opened to this device, leaving sessions
+    /// this device opened to it untouched. Call after withdrawing its
+    /// permission to connect.
+    pub async fn disconnect_incoming(&self, device: DeviceId, reason: CloseReason) -> usize {
+        self.disconnect_matching(device, reason, true).await
+    }
+
+    async fn disconnect_matching(
+        &self,
+        device: DeviceId,
+        reason: CloseReason,
+        incoming_only: bool,
+    ) -> usize {
         let mut closed = 0;
         for entry in self.inner.entries() {
+            if incoming_only && entry.direction != Direction::Incoming {
+                continue;
+            }
             if entry.with(|state| state.info.peer_device_id == device) {
                 self.close_entry(&entry, reason).await;
                 closed += 1;

@@ -1,0 +1,522 @@
+//! The control pipe: requests from the GUI and the CLI.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Semaphore, mpsc};
+use tsremote_ipc::IpcError;
+use tsremote_ipc::codec::{CodecError, MessageReader, MessageWriter};
+use tsremote_ipc::control::{
+    ClientMessage, DeviceView, Event, PairingStarted, PingResult, Request, Response, ServerMessage,
+};
+use tsremote_platform::pipe::PeerIdentity;
+use tsremote_platform::session::active_console_session;
+use tsremote_protocol::Permissions;
+use tsremote_protocol::message::SessionPurpose;
+use tsremote_protocol::types::CloseReason;
+use tsremote_security::{PairingCode, TrustedDevice};
+use tsremote_session::{ConnectRequest, Direction};
+use tsremote_tailscale::TailscaleProvider;
+
+use crate::daemon::RunMode;
+use crate::state::{Shared, lock};
+use crate::targets;
+
+/// Requests one connection may have in flight at the same time.
+const MAX_CONCURRENT_REQUESTS: usize = 8;
+
+/// Messages queued for a client before events are dropped.
+const OUTBOX: usize = 256;
+
+/// Heartbeat interval of `ping` probes.
+const PING_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Who may change state through the control pipe.
+///
+/// * console mode: the pipe only admits the user running the instance;
+/// * service mode: elevated administrators, LocalSystem, and the user logged
+///   on at the physical console. Everybody else who can open the pipe (other
+///   interactive users, for example over Remote Desktop) may only read.
+fn may_modify(mode: RunMode, peer: &PeerIdentity, console_session: Option<u32>) -> bool {
+    match mode {
+        RunMode::Console => true,
+        RunMode::Service => {
+            peer.elevated
+                || peer.user_sid == tsremote_platform::security::SID_LOCAL_SYSTEM
+                || console_session == Some(peer.session_id)
+        }
+    }
+}
+
+pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, peer: PeerIdentity) {
+    tracing::debug!(
+        pid = peer.process_id,
+        session = peer.session_id,
+        "control client connected"
+    );
+    let (read, write) = tokio::io::split(pipe);
+    let mut reader = MessageReader::new(read);
+    let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(OUTBOX);
+
+    let writer_task = tokio::spawn(async move {
+        let mut writer = MessageWriter::new(write);
+        while let Some(message) = out_rx.recv().await {
+            if writer.write(&message).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    let mut subscription: Option<tokio::task::JoinHandle<()>> = None;
+    let mut shutdown = shared.shutdown.subscribe();
+
+    loop {
+        let message = tokio::select! {
+            message = reader.read::<ClientMessage>() => message,
+            _ = shutdown.changed() => break,
+        };
+        let ClientMessage { id, request } = match message {
+            Ok(message) => message,
+            Err(CodecError::Closed) => break,
+            Err(e) => {
+                let _ = out_tx
+                    .send(ServerMessage::reply(
+                        0,
+                        Err(IpcError::invalid(e.to_string())),
+                    ))
+                    .await;
+                break;
+            }
+        };
+
+        if !request.is_read_only() && !may_modify(shared.mode, &peer, active_console_session()) {
+            tracing::warn!(
+                pid = peer.process_id,
+                request = request.name(),
+                "request denied"
+            );
+            let denied = IpcError::access_denied(
+                "only an administrator or the user at this computer's console may change \
+                 TS Remote; run the command from an elevated prompt",
+            );
+            let _ = out_tx.send(ServerMessage::reply(id, Err(denied))).await;
+            continue;
+        }
+
+        if matches!(request, Request::Subscribe) {
+            if subscription.is_none() {
+                let (mut events, out) = (shared.events.subscribe(), out_tx.clone());
+                subscription = Some(tokio::spawn(async move {
+                    loop {
+                        match events.recv().await {
+                            // A client that cannot keep up misses events
+                            // instead of blocking the service.
+                            Ok(event) => {
+                                if out.try_send(ServerMessage::Event { event }).is_err()
+                                    && out.is_closed()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }));
+            }
+            let _ = out_tx
+                .send(ServerMessage::reply(id, Ok(Response::Ok)))
+                .await;
+            continue;
+        }
+
+        let Ok(permit) = limiter.clone().try_acquire_owned() else {
+            let busy = IpcError::new(
+                "busy",
+                "too many requests are in progress on this connection",
+            );
+            let _ = out_tx.send(ServerMessage::reply(id, Err(busy))).await;
+            continue;
+        };
+        let (shared, out) = (shared.clone(), out_tx.clone());
+        tokio::spawn(async move {
+            let name = request.name();
+            let result = handle_request(&shared, request).await;
+            if let Err(e) = &result {
+                tracing::debug!(request = name, kind = %e.kind, "request failed: {}", e.message);
+            }
+            let _ = out.send(ServerMessage::reply(id, result)).await;
+            drop(permit);
+        });
+    }
+
+    if let Some(task) = subscription {
+        task.abort();
+    }
+    drop(out_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
+}
+
+fn find_trusted(shared: &Shared, query: &str) -> Result<TrustedDevice, IpcError> {
+    let matches = shared.trust.find(query);
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().expect("one element")),
+        0 => Err(IpcError::new(
+            "device_not_found",
+            format!("no paired device matches {query:?}; see `tsremote trusted`"),
+        )),
+        _ => Err(IpcError::invalid(format!(
+            "{query:?} matches several paired devices; use the device id instead"
+        ))),
+    }
+}
+
+fn storage_error(e: impl std::fmt::Display) -> IpcError {
+    IpcError::new(
+        "internal",
+        format!("cannot update the list of paired devices: {e}"),
+    )
+}
+
+/// Looks up the path Tailscale currently uses for a session's peer.
+async fn refresh_path(shared: &Shared, local_id: u64, node_id: Option<&str>) {
+    let Some(node_id) = node_id else { return };
+    if let Ok(snapshot) = shared.tailscale.status_fresh().await {
+        if let Some(device) = snapshot.peer_by_stable_id(node_id) {
+            lock(&shared.session_paths).insert(local_id, device.path.clone());
+        }
+    }
+}
+
+async fn list_devices(shared: &Shared, refresh: bool) -> Result<Response, IpcError> {
+    let snapshot = if refresh {
+        shared.tailscale.status_fresh().await
+    } else {
+        shared.tailscale.status().await
+    }
+    .map_err(|e| IpcError::new("tailscale_unavailable", e.to_string()))?;
+
+    let trusted = shared.trust.list();
+    let sessions = shared.manager.sessions();
+    let views = snapshot
+        .self_device
+        .iter()
+        .chain(snapshot.peers.iter())
+        .map(|device| {
+            let bound: Vec<&TrustedDevice> = trusted
+                .iter()
+                .filter(|t| t.tailscale_node_id.as_deref() == Some(device.stable_id.as_str()))
+                .collect();
+            let session = sessions.iter().find(|s| {
+                s.tailscale_node_id.as_deref() == Some(device.stable_id.as_str())
+                    || bound.iter().any(|t| t.device_id == s.peer_device_id)
+            });
+            DeviceView {
+                device: device.clone(),
+                paired: !bound.is_empty(),
+                paired_device_id: bound.first().map(|t| t.device_id),
+                incoming_allowed: bound
+                    .iter()
+                    .any(|t| t.permissions.contains(Permissions::INCOMING_SESSION)),
+                session_local_id: session.map(|s| s.local_id),
+                session_state: session.map(|s| s.state.name().to_owned()),
+            }
+        })
+        .collect();
+    Ok(Response::Devices(views))
+}
+
+async fn connect(
+    shared: &Shared,
+    target: &str,
+    pairing_code: Option<String>,
+) -> Result<Response, IpcError> {
+    let code = pairing_code
+        .as_deref()
+        .map(PairingCode::parse)
+        .transpose()
+        .map_err(|e| IpcError::invalid(e.to_string()))?;
+    let resolved = targets::resolve(shared, target).await?;
+
+    if code.is_none() && !shared.loopback() && resolved.paired_on_node == 0 {
+        return Err(IpcError::new(
+            "not_paired",
+            format!(
+                "{name} is not paired with this device. On {name}, run `tsremote pair` (or use \
+                 \"Allow pairing\" in the app) and then connect with the code it shows: \
+                 `tsremote connect {name} --pair <code>`",
+                name = resolved.display
+            ),
+        ));
+    }
+    if let Some(expected) = resolved.expected.filter(|_| code.is_none()) {
+        let existing = shared.manager.sessions().into_iter().find(|s| {
+            s.direction == Direction::Outgoing
+                && s.peer_device_id == expected
+                && s.purpose == SessionPurpose::INTERACTIVE.name()
+        });
+        if let Some(existing) = existing {
+            return Err(IpcError::new(
+                "already_connected",
+                format!(
+                    "there is already a session with {} (session {}, {})",
+                    resolved.display,
+                    existing.local_id,
+                    existing.state.name()
+                ),
+            ));
+        }
+    }
+
+    let request = ConnectRequest {
+        // When pairing, the device behind the node may have a new identity
+        // (reinstalled); the pairing code authenticates it instead.
+        expected_device: if code.is_some() {
+            None
+        } else {
+            resolved.expected
+        },
+        pairing_code: code,
+        node: resolved.node.clone(),
+        resolver: resolved.resolver.clone(),
+        ..ConnectRequest::new(resolved.remote, resolved.local_ip)
+    };
+    tracing::info!(target = %resolved.display, remote = %resolved.remote, "connecting");
+    let session = shared.manager.connect(request).await?;
+    refresh_path(
+        shared,
+        session.local_id,
+        session.tailscale_node_id.as_deref(),
+    )
+    .await;
+    Ok(Response::Session(Box::new(shared.session_view(session))))
+}
+
+async fn ping(shared: &Shared, target: &str, count: u32) -> Result<Response, IpcError> {
+    let count = u64::from(count.clamp(1, 20));
+    let resolved = targets::resolve(shared, target).await?;
+    if !shared.loopback() && resolved.expected.is_none() {
+        return Err(IpcError::new(
+            "not_paired",
+            format!(
+                "{} is not paired with this device; `tsremote ping` measures the TS Remote \
+                 connection and needs a paired device (use `tailscale ping` for the network path)",
+                resolved.display
+            ),
+        ));
+    }
+    let request = ConnectRequest {
+        expected_device: resolved.expected,
+        purpose: SessionPurpose::PROBE,
+        auto_reconnect: false,
+        heartbeat_interval: Some(PING_INTERVAL),
+        node: resolved.node.clone(),
+        ..ConnectRequest::new(resolved.remote, resolved.local_ip)
+    };
+    let session = shared.manager.connect(request).await?;
+    let deadline = Instant::now() + PING_INTERVAL * (count as u32) + Duration::from_secs(4);
+    let mut last = session.clone();
+    loop {
+        match shared.manager.session(session.local_id) {
+            Some(info) => {
+                let done = info.rtt.samples >= count;
+                last = info;
+                if done || Instant::now() >= deadline {
+                    break;
+                }
+            }
+            // The probe ended early (connection lost).
+            None => break,
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    refresh_path(shared, session.local_id, last.tailscale_node_id.as_deref()).await;
+    let path = shared.session_view(last.clone()).path;
+    let _ = shared.manager.close(session.local_id).await;
+    lock(&shared.session_paths).remove(&session.local_id);
+
+    if last.rtt.samples == 0 {
+        return Err(IpcError::new(
+            "timeout",
+            format!(
+                "{} accepted the connection but did not answer any heartbeat",
+                resolved.display
+            ),
+        ));
+    }
+    Ok(Response::Ping(Box::new(PingResult {
+        peer_name: last.peer_name,
+        peer_device_id: last.peer_device_id,
+        remote_addr: last.remote_addr,
+        rtt: last.rtt,
+        quic_rtt_micros: last.quic_rtt_micros,
+        heartbeats_sent: last.heartbeats_sent,
+        heartbeats_acked: last.heartbeats_acked,
+        probes_sent: last.probes_sent,
+        probes_acked: last.probes_acked,
+        path,
+    })))
+}
+
+async fn handle_request(shared: &Shared, request: Request) -> Result<Response, IpcError> {
+    match request {
+        Request::GetStatus => Ok(Response::Status(Box::new(shared.status().await))),
+        Request::ListDevices { refresh } => list_devices(shared, refresh).await,
+        Request::ListSessions => Ok(Response::Sessions(
+            shared
+                .manager
+                .sessions()
+                .into_iter()
+                .map(|s| shared.session_view(s))
+                .collect(),
+        )),
+        Request::ListTrusted => Ok(Response::Trusted(
+            shared
+                .trust
+                .list()
+                .iter()
+                .map(Shared::trusted_view)
+                .collect(),
+        )),
+        Request::Connect {
+            target,
+            pairing_code,
+        } => connect(shared, &target, pairing_code).await,
+        Request::Disconnect { local_id } => {
+            shared.manager.close(local_id).await?;
+            Ok(Response::Ok)
+        }
+        Request::SendText { local_id, text } => {
+            let seq = shared.manager.send_text(local_id, text).await?;
+            Ok(Response::TextSent { seq })
+        }
+        Request::Ping { target, count } => ping(shared, &target, count).await,
+        Request::StartPairing => {
+            let security = &shared.config.security;
+            let code = shared.pairing.start(
+                security.pairing_code_ttl(),
+                security.pairing_max_attempts,
+                security.pairing_code_digits,
+            );
+            // The code is returned to the requesting user and never logged.
+            tracing::info!(
+                ttl_secs = security.pairing_code_ttl_secs,
+                "pairing mode enabled"
+            );
+            shared.emit(Event::PairingChanged { active: true });
+            Ok(Response::Pairing(PairingStarted {
+                code: code.display_grouped(),
+                expires_in_secs: security.pairing_code_ttl_secs,
+                max_attempts: security.pairing_max_attempts,
+            }))
+        }
+        Request::CancelPairing => {
+            if shared.pairing.cancel() {
+                tracing::info!("pairing mode cancelled");
+                shared.emit(Event::PairingChanged { active: false });
+            }
+            Ok(Response::Ok)
+        }
+        Request::Revoke { device } => {
+            let trusted = find_trusted(shared, &device)?;
+            shared
+                .trust
+                .revoke(&trusted.device_id)
+                .map_err(storage_error)?;
+            let sessions_closed = shared
+                .manager
+                .disconnect_device(trusted.device_id, CloseReason::REVOKED)
+                .await;
+            tracing::info!(device = %trusted.device_id, name = %trusted.name, sessions_closed, "pairing revoked");
+            shared.emit(Event::TrustChanged);
+            Ok(Response::Revoked {
+                device_id: trusted.device_id,
+                name: trusted.name,
+                sessions_closed,
+            })
+        }
+        Request::SetIncomingAllowed { device, allowed } => {
+            let trusted = find_trusted(shared, &device)?;
+            let permissions = if allowed {
+                trusted.permissions.union(Permissions::INCOMING_SESSION)
+            } else {
+                trusted.permissions.without(Permissions::INCOMING_SESSION)
+            };
+            shared
+                .trust
+                .set_permissions(&trusted.device_id, permissions)
+                .map_err(storage_error)?;
+            if !allowed {
+                shared
+                    .manager
+                    .disconnect_incoming(trusted.device_id, CloseReason::REVOKED)
+                    .await;
+            }
+            tracing::info!(device = %trusted.device_id, allowed, "incoming permission changed");
+            shared.emit(Event::TrustChanged);
+            Ok(Response::Ok)
+        }
+        Request::Shutdown => match shared.mode {
+            RunMode::Console => {
+                tracing::info!("shutdown requested through the control pipe");
+                let _ = shared.stop_request.send(true);
+                Ok(Response::Ok)
+            }
+            RunMode::Service => Err(IpcError::invalid(
+                "the installed service is stopped through the service manager: \
+                 `tsremote service stop`",
+            )),
+        },
+        // Handled by the connection loop.
+        Request::Subscribe => Ok(Response::Ok),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(session_id: u32, elevated: bool, sid: &str) -> PeerIdentity {
+        PeerIdentity {
+            process_id: 1,
+            user_sid: sid.into(),
+            session_id,
+            elevated,
+        }
+    }
+
+    #[test]
+    fn console_mode_admits_its_only_possible_client() {
+        assert!(may_modify(
+            RunMode::Console,
+            &peer(3, false, "S-1-5-21-1-2-3-1001"),
+            None
+        ));
+    }
+
+    #[test]
+    fn service_mode_restricts_changes() {
+        let user = "S-1-5-21-1-2-3-1001";
+        // The user at the console.
+        assert!(may_modify(RunMode::Service, &peer(1, false, user), Some(1)));
+        // Another interactive user (e.g. Remote Desktop session 2).
+        assert!(!may_modify(
+            RunMode::Service,
+            &peer(2, false, user),
+            Some(1)
+        ));
+        // ... unless elevated.
+        assert!(may_modify(RunMode::Service, &peer(2, true, user), Some(1)));
+        // Nobody at the console.
+        assert!(!may_modify(RunMode::Service, &peer(1, false, user), None));
+        // LocalSystem.
+        assert!(may_modify(
+            RunMode::Service,
+            &peer(0, false, "S-1-5-18"),
+            Some(1)
+        ));
+    }
+}

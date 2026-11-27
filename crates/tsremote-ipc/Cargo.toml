@@ -11,6 +11,9 @@ publish.workspace = true
 [dependencies]
 tsremote-core = { workspace = true }
 tsremote-platform = { workspace = true }
+tsremote-protocol = { workspace = true }
+tsremote-session = { workspace = true }
+tsremote-tailscale = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

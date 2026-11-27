@@ -2786,6 +2786,8 @@ dependencies = [
  "tsremote-core",
  "tsremote-ipc",
  "tsremote-platform",
+ "tsremote-protocol",
+ "tsremote-session",
  "tsremote-tailscale",
 ]
 
@@ -2842,6 +2844,9 @@ dependencies = [
  "tracing",
  "tsremote-core",
  "tsremote-platform",
+ "tsremote-protocol",
+ "tsremote-session",
+ "tsremote-tailscale",
 ]
 
 [[package]]

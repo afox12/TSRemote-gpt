@@ -1,0 +1,503 @@
+//! Messages of the control pipe (GUI / CLI ↔ service).
+
+use std::net::SocketAddr;
+
+use serde::{Deserialize, Serialize};
+use tsremote_core::DeviceId;
+use tsremote_protocol::Permissions;
+use tsremote_session::{RttStats, SessionError, SessionEvent, SessionInfo};
+use tsremote_tailscale::{ConnectionPath, Device};
+
+/// A request from a client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params", rename_all = "snake_case")]
+pub enum Request {
+    GetStatus,
+    /// Devices of the tailnet, annotated with pairing and session state.
+    ListDevices {
+        refresh: bool,
+    },
+    ListSessions,
+    ListTrusted,
+    /// Opens a session to a device (name, Tailscale address, node id or an
+    /// explicit `ip:port`). With a pairing code the devices are paired first.
+    Connect {
+        target: String,
+        pairing_code: Option<String>,
+    },
+    Disconnect {
+        local_id: u64,
+    },
+    SendText {
+        local_id: u64,
+        text: String,
+    },
+    /// Measures the round-trip time to a paired device over QUIC.
+    Ping {
+        target: String,
+        count: u32,
+    },
+    /// Makes this device accept one pairing; returns the code to show.
+    StartPairing,
+    CancelPairing,
+    /// Removes a paired device and ends its sessions.
+    Revoke {
+        device: String,
+    },
+    /// Allows or forbids a paired device to open sessions to this device.
+    SetIncomingAllowed {
+        device: String,
+        allowed: bool,
+    },
+    /// Asks the service to push [`Event`]s on this connection.
+    Subscribe,
+    /// Stops a service running in console mode.
+    Shutdown,
+}
+
+impl Request {
+    /// Requests that only read state. Everything else changes it.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Request::GetStatus
+                | Request::ListDevices { .. }
+                | Request::ListSessions
+                | Request::ListTrusted
+                | Request::Subscribe
+        )
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Request::GetStatus => "get_status",
+            Request::ListDevices { .. } => "list_devices",
+            Request::ListSessions => "list_sessions",
+            Request::ListTrusted => "list_trusted",
+            Request::Connect { .. } => "connect",
+            Request::Disconnect { .. } => "disconnect",
+            Request::SendText { .. } => "send_text",
+            Request::Ping { .. } => "ping",
+            Request::StartPairing => "start_pairing",
+            Request::CancelPairing => "cancel_pairing",
+            Request::Revoke { .. } => "revoke",
+            Request::SetIncomingAllowed { .. } => "set_incoming_allowed",
+            Request::Subscribe => "subscribe",
+            Request::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Envelope of a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientMessage {
+    /// Chosen by the client; echoed in the reply.
+    pub id: u64,
+    pub request: Request,
+}
+
+/// A failed request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{message}")]
+pub struct IpcError {
+    /// Stable machine readable category (`not_paired`, `access_denied`, ...).
+    pub kind: String,
+    pub message: String,
+}
+
+impl IpcError {
+    pub fn new(kind: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new("invalid_request", message)
+    }
+
+    pub fn access_denied(message: impl Into<String>) -> Self {
+        Self::new("access_denied", message)
+    }
+}
+
+impl From<SessionError> for IpcError {
+    fn from(error: SessionError) -> Self {
+        let kind = serde_json::to_value(error.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "internal".to_owned());
+        Self {
+            kind,
+            message: error.message,
+        }
+    }
+}
+
+/// State of the QUIC listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ListenerView {
+    Starting,
+    Listening {
+        addr: SocketAddr,
+    },
+    /// Not listening; the service retries periodically.
+    Waiting {
+        reason: String,
+    },
+}
+
+/// What the service knows about Tailscale.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TailscaleView {
+    /// Tailscale could be queried.
+    pub available: bool,
+    /// Why it could not, if so.
+    pub error: Option<String>,
+    /// `running`, `stopped`, `needs-login`, ...
+    pub backend: String,
+    pub hint: String,
+    pub version: String,
+    pub tailnet: Option<String>,
+    pub self_name: Option<String>,
+    pub self_address: Option<String>,
+    pub self_node_id: Option<String>,
+    pub peers_total: usize,
+    pub peers_online: usize,
+    pub health: Vec<String>,
+}
+
+/// Geometry of the interactive desktop as seen by the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DesktopView {
+    pub primary_width: u32,
+    pub primary_height: u32,
+    pub virtual_width: u32,
+    pub virtual_height: u32,
+    pub monitor_count: u32,
+    pub remote_session: bool,
+}
+
+/// State of the desktop agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AgentView {
+    /// The service does not start agents (configuration).
+    Disabled,
+    /// No user is logged on to the console.
+    NoInteractiveSession,
+    /// The agent is being started.
+    Starting { windows_session: u32 },
+    Connected {
+        windows_session: u32,
+        process_id: u32,
+        user: String,
+        version: String,
+        desktop: DesktopView,
+        connected_at_unix: u64,
+    },
+    /// The agent could not be started or keeps failing.
+    Failed { reason: String },
+}
+
+/// The pairing code is active; the code itself is never part of the status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingView {
+    pub expires_in_secs: u64,
+    pub attempts_left: u32,
+}
+
+/// Overall state of the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusInfo {
+    pub ipc_version: u32,
+    pub app_version: String,
+    pub device_id: DeviceId,
+    pub fingerprint: String,
+    pub device_name: String,
+    /// `service` (started by the service manager) or `console`.
+    pub mode: String,
+    pub instance: Option<String>,
+    pub process_id: u32,
+    pub uptime_secs: u64,
+    pub data_dir: String,
+    pub port: u16,
+    pub bind: String,
+    pub require_tailscale_identity: bool,
+    pub listener: ListenerView,
+    pub tailscale: TailscaleView,
+    pub agent: AgentView,
+    pub pairing: Option<PairingView>,
+    pub sessions: usize,
+    pub trusted_devices: usize,
+}
+
+/// A tailnet device with TS Remote specific annotations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceView {
+    #[serde(flatten)]
+    pub device: Device,
+    /// A paired TS Remote device is bound to this Tailscale node.
+    pub paired: bool,
+    pub paired_device_id: Option<DeviceId>,
+    /// The paired device may open sessions to this device.
+    pub incoming_allowed: bool,
+    /// Local handle of a session with this device, if one exists.
+    pub session_local_id: Option<u64>,
+    pub session_state: Option<String>,
+}
+
+/// A session with the network path Tailscale currently uses for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionView {
+    #[serde(flatten)]
+    pub session: SessionInfo,
+    pub path: ConnectionPath,
+}
+
+/// A paired device. Never contains the shared secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedView {
+    pub device_id: DeviceId,
+    pub fingerprint: String,
+    pub name: String,
+    pub paired_at_unix: u64,
+    pub last_seen_unix: u64,
+    pub permissions: Permissions,
+    pub incoming_allowed: bool,
+    pub tailscale_node_id: Option<String>,
+    pub tailscale_name: Option<String>,
+}
+
+/// Result of [`Request::Ping`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PingResult {
+    pub peer_name: String,
+    pub peer_device_id: DeviceId,
+    pub remote_addr: Option<SocketAddr>,
+    /// Round-trip time of application heartbeats over the QUIC stream.
+    pub rtt: RttStats,
+    pub quic_rtt_micros: u64,
+    pub heartbeats_sent: u64,
+    pub heartbeats_acked: u64,
+    pub probes_sent: u64,
+    pub probes_acked: u64,
+    /// Path reported by Tailscale for the peer.
+    pub path: ConnectionPath,
+}
+
+/// Result of [`Request::StartPairing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingStarted {
+    /// The code to read to the person at the other device.
+    pub code: String,
+    pub expires_in_secs: u64,
+    pub max_attempts: u32,
+}
+
+/// A successful reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Response {
+    Ok,
+    Status(Box<StatusInfo>),
+    Devices(Vec<DeviceView>),
+    Sessions(Vec<SessionView>),
+    Trusted(Vec<TrustedView>),
+    Session(Box<SessionView>),
+    TextSent {
+        seq: u64,
+    },
+    Ping(Box<PingResult>),
+    Pairing(PairingStarted),
+    Revoked {
+        device_id: DeviceId,
+        name: String,
+        sessions_closed: usize,
+    },
+}
+
+/// Something that happened in the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum Event {
+    Session(SessionEvent),
+    /// Tailscale switched the path used for a session's peer.
+    PathChanged {
+        local_id: u64,
+        peer_name: String,
+        old: ConnectionPath,
+        new: ConnectionPath,
+    },
+    Listener(ListenerView),
+    Agent(AgentView),
+    /// The list of paired devices changed.
+    TrustChanged,
+    /// Pairing mode was switched on or off.
+    PairingChanged {
+        active: bool,
+    },
+}
+
+/// A message from the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "message", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Reply {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<Response>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<IpcError>,
+    },
+    Event {
+        event: Event,
+    },
+}
+
+impl ServerMessage {
+    pub fn reply(id: u64, result: Result<Response, IpcError>) -> Self {
+        match result {
+            Ok(response) => ServerMessage::Reply {
+                id,
+                ok: Some(response),
+                error: None,
+            },
+            Err(error) => ServerMessage::Reply {
+                id,
+                ok: None,
+                error: Some(error),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tsremote_session::FailureKind;
+
+    use super::*;
+
+    #[test]
+    fn requests_have_a_stable_json_form() {
+        let json = serde_json::to_string(&ClientMessage {
+            id: 3,
+            request: Request::GetStatus,
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"id":3,"request":{"method":"get_status"}}"#);
+        let json = serde_json::to_string(&Request::Connect {
+            target: "laptop".into(),
+            pairing_code: None,
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"method":"connect","params":{"target":"laptop","pairing_code":null}}"#
+        );
+    }
+
+    #[test]
+    fn every_request_round_trips() {
+        let requests = [
+            Request::GetStatus,
+            Request::ListDevices { refresh: true },
+            Request::ListSessions,
+            Request::ListTrusted,
+            Request::Connect {
+                target: "a".into(),
+                pairing_code: Some("12345678".into()),
+            },
+            Request::Disconnect { local_id: 1 },
+            Request::SendText {
+                local_id: 1,
+                text: "hi\n".into(),
+            },
+            Request::Ping {
+                target: "a".into(),
+                count: 4,
+            },
+            Request::StartPairing,
+            Request::CancelPairing,
+            Request::Revoke { device: "a".into() },
+            Request::SetIncomingAllowed {
+                device: "a".into(),
+                allowed: false,
+            },
+            Request::Subscribe,
+            Request::Shutdown,
+        ];
+        let mut names = std::collections::HashSet::new();
+        for request in requests {
+            let json = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+            assert!(json.contains(request.name()), "{json}");
+            assert!(names.insert(request.name()));
+        }
+    }
+
+    #[test]
+    fn only_queries_are_read_only() {
+        assert!(Request::GetStatus.is_read_only());
+        assert!(Request::Subscribe.is_read_only());
+        for request in [
+            Request::StartPairing,
+            Request::CancelPairing,
+            Request::Shutdown,
+            Request::Revoke { device: "a".into() },
+            Request::Connect {
+                target: "a".into(),
+                pairing_code: None,
+            },
+            Request::SendText {
+                local_id: 1,
+                text: String::new(),
+            },
+            Request::Ping {
+                target: "a".into(),
+                count: 1,
+            },
+            Request::Disconnect { local_id: 1 },
+            Request::SetIncomingAllowed {
+                device: "a".into(),
+                allowed: true,
+            },
+        ] {
+            assert!(!request.is_read_only(), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn replies_round_trip() {
+        let ok = ServerMessage::reply(1, Ok(Response::TextSent { seq: 9 }));
+        let json = serde_json::to_string(&ok).unwrap();
+        assert_eq!(
+            json,
+            r#"{"message":"reply","id":1,"ok":{"type":"text_sent","data":{"seq":9}}}"#
+        );
+        assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), ok);
+
+        let err = ServerMessage::reply(2, Err(IpcError::invalid("nope")));
+        let json = serde_json::to_string(&err).unwrap();
+        assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), err);
+
+        let event = ServerMessage::Event {
+            event: Event::PairingChanged { active: true },
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), event);
+    }
+
+    #[test]
+    fn session_errors_keep_their_kind() {
+        let error: IpcError = SessionError::new(FailureKind::NotPaired, "not paired").into();
+        assert_eq!(error, IpcError::new("not_paired", "not paired"));
+    }
+
+    #[test]
+    fn unknown_methods_are_rejected() {
+        assert!(serde_json::from_str::<Request>(r#"{"method":"format_disk"}"#).is_err());
+    }
+}

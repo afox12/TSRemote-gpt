@@ -1,0 +1,94 @@
+//! Messages of the agent pipe (desktop agent ↔ service).
+
+use serde::{Deserialize, Serialize};
+
+use crate::control::DesktopView;
+
+/// Messages sent by the desktop agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentMessage {
+    /// First message after connecting.
+    Hello {
+        ipc_version: u32,
+        app_version: String,
+        process_id: u32,
+        /// Windows session the agent runs in.
+        windows_session: u32,
+        desktop: DesktopView,
+    },
+    /// The desktop geometry changed (resolution, monitors).
+    DesktopChanged { desktop: DesktopView },
+    /// Answer to [`ServiceMessage::Ping`].
+    Pong { nonce: u64 },
+}
+
+/// Messages sent by the service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServiceMessage {
+    /// The agent was accepted.
+    Welcome {
+        ipc_version: u32,
+        app_version: String,
+        device_name: String,
+    },
+    /// The agent was refused; the service closes the pipe afterwards.
+    Rejected { reason: String },
+    /// Liveness check; must be answered with [`AgentMessage::Pong`].
+    Ping { nonce: u64 },
+    /// Current activity of the service, kept in sync with the agent.
+    State {
+        active_sessions: u32,
+        peers: Vec<String>,
+    },
+    /// The agent must exit.
+    Shutdown { reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_round_trip() {
+        let hello = AgentMessage::Hello {
+            ipc_version: 1,
+            app_version: "0.1.0".into(),
+            process_id: 4242,
+            windows_session: 1,
+            desktop: DesktopView {
+                primary_width: 1920,
+                primary_height: 1080,
+                monitor_count: 1,
+                ..Default::default()
+            },
+        };
+        let json = serde_json::to_string(&hello).unwrap();
+        assert!(json.starts_with(r#"{"type":"hello""#), "{json}");
+        assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), hello);
+
+        for message in [
+            ServiceMessage::Welcome {
+                ipc_version: 1,
+                app_version: "0.1.0".into(),
+                device_name: "d".into(),
+            },
+            ServiceMessage::Rejected { reason: "r".into() },
+            ServiceMessage::Ping { nonce: 7 },
+            ServiceMessage::State {
+                active_sessions: 2,
+                peers: vec!["laptop".into()],
+            },
+            ServiceMessage::Shutdown {
+                reason: "stop".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&message).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ServiceMessage>(&json).unwrap(),
+                message
+            );
+        }
+    }
+}

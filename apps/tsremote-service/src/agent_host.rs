@@ -1,0 +1,462 @@
+//! The desktop agent: starting it in the interactive session and talking to
+//! it over the agent pipe.
+//!
+//! A Windows service runs in session 0 and cannot see or control any
+//! desktop. The agent is an ordinary process of the logged-on user; the
+//! service starts it with that user's token and accepts exactly that process
+//! on the agent pipe.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::watch;
+use tsremote_core::timeutil::unix_now_secs;
+use tsremote_core::version::exe;
+use tsremote_ipc::IPC_VERSION;
+use tsremote_ipc::agent::{AgentMessage, ServiceMessage};
+use tsremote_ipc::codec::{MessageReader, MessageWriter};
+use tsremote_ipc::control::AgentView;
+use tsremote_platform::pipe::PeerIdentity;
+use tsremote_platform::process::{current_session_id, process_image_path, same_file};
+use tsremote_platform::security::current_user_sid;
+use tsremote_platform::session::{
+    ChildProcess, SessionUserToken, active_console_session, session_user_name, spawn_as_user,
+};
+
+use crate::daemon::RunMode;
+use crate::state::{ExpectedAgent, Shared, lock};
+
+/// Time the agent has to connect after it was started.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
+/// Interval of liveness pings on the agent pipe.
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// The agent is dropped when it does not answer pings for this long.
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+/// `CREATE_NO_WINDOW`.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub(crate) fn default_agent_exe() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join(exe::AGENT))
+}
+
+/// Checks that the pipe client is the agent process this service started.
+fn validate(
+    shared: &Shared,
+    peer: &PeerIdentity,
+    agent_exe: &Option<PathBuf>,
+) -> Result<ExpectedAgent, String> {
+    let Some(expected) = lock(&shared.expected_agent).clone() else {
+        return Err("no agent is expected at the moment".to_owned());
+    };
+    if peer.process_id != expected.process_id {
+        return Err(format!(
+            "process {} is not the agent this service started",
+            peer.process_id
+        ));
+    }
+    if peer.session_id != expected.windows_session {
+        return Err("the client runs in an unexpected Windows session".to_owned());
+    }
+    if peer.user_sid != expected.user_sid {
+        return Err("the client runs as an unexpected user".to_owned());
+    }
+    // A process id can be reused, so the executable is checked as well.
+    if let Some(agent_exe) = agent_exe {
+        match process_image_path(peer.process_id) {
+            Ok(image) if same_file(&image, agent_exe) => {}
+            Ok(image) => return Err(format!("{} is not the agent executable", image.display())),
+            Err(e) => return Err(format!("cannot inspect the client process: {e}")),
+        }
+    }
+    Ok(expected)
+}
+
+pub(crate) async fn handle_agent(
+    shared: Arc<Shared>,
+    agent_exe: Option<PathBuf>,
+    pipe: NamedPipeServer,
+    peer: PeerIdentity,
+) {
+    let (read, write) = tokio::io::split(pipe);
+    let mut reader = MessageReader::new(read);
+    let mut writer = MessageWriter::new(write);
+
+    let expected = match validate(&shared, &peer, &agent_exe) {
+        Ok(expected) => expected,
+        Err(reason) => {
+            tracing::warn!(pid = peer.process_id, %reason, "agent pipe client rejected");
+            let _ = writer.write(&ServiceMessage::Rejected { reason }).await;
+            return;
+        }
+    };
+    if shared.agent_connected.swap(true, Ordering::SeqCst) {
+        let reason = "an agent is already connected".to_owned();
+        let _ = writer.write(&ServiceMessage::Rejected { reason }).await;
+        return;
+    }
+    serve_agent(&shared, &mut reader, &mut writer, &peer, &expected).await;
+    shared.agent_connected.store(false, Ordering::SeqCst);
+    shared.agent_gone.notify_waiters();
+}
+
+async fn serve_agent(
+    shared: &Shared,
+    reader: &mut MessageReader<tokio::io::ReadHalf<NamedPipeServer>>,
+    writer: &mut MessageWriter<tokio::io::WriteHalf<NamedPipeServer>>,
+    peer: &PeerIdentity,
+    expected: &ExpectedAgent,
+) {
+    let hello = tokio::time::timeout(Duration::from_secs(10), reader.read::<AgentMessage>()).await;
+    let (version, mut desktop) = match hello {
+        Ok(Ok(AgentMessage::Hello {
+            ipc_version,
+            app_version,
+            process_id,
+            windows_session,
+            desktop,
+        })) => {
+            // What the agent says about itself must match what Windows says.
+            let problem = if ipc_version != IPC_VERSION {
+                Some(format!(
+                    "IPC version {ipc_version} is not supported (expected {IPC_VERSION})"
+                ))
+            } else if process_id != peer.process_id || windows_session != peer.session_id {
+                Some("the agent's self-description does not match its process".to_owned())
+            } else {
+                None
+            };
+            if let Some(reason) = problem {
+                tracing::warn!(%reason, "agent rejected");
+                let _ = writer.write(&ServiceMessage::Rejected { reason }).await;
+                return;
+            }
+            (app_version, desktop)
+        }
+        _ => {
+            tracing::warn!("the agent did not introduce itself");
+            return;
+        }
+    };
+    let welcome = ServiceMessage::Welcome {
+        ipc_version: IPC_VERSION,
+        app_version: tsremote_core::version::VERSION.to_owned(),
+        device_name: shared.device_name.clone(),
+    };
+    if writer.write(&welcome).await.is_err() {
+        return;
+    }
+    let connected_at_unix = unix_now_secs();
+    let view = |desktop| AgentView::Connected {
+        windows_session: peer.session_id,
+        process_id: peer.process_id,
+        user: expected.user.clone(),
+        version: version.clone(),
+        desktop,
+        connected_at_unix,
+    };
+    shared.set_agent(view(desktop));
+
+    let mut activity = shared.activity.subscribe();
+    activity.mark_changed();
+    let mut shutdown = shared.shutdown.subscribe();
+    let mut ticker = tokio::time::interval(PING_INTERVAL);
+    let mut last_pong = Instant::now();
+    let mut nonce = 0u64;
+
+    loop {
+        tokio::select! {
+            message = reader.read::<AgentMessage>() => match message {
+                Ok(AgentMessage::Pong { nonce: echoed }) if echoed == nonce => last_pong = Instant::now(),
+                Ok(AgentMessage::Pong { .. }) => {}
+                Ok(AgentMessage::DesktopChanged { desktop: changed }) => {
+                    desktop = changed;
+                    shared.set_agent(view(desktop));
+                }
+                Ok(AgentMessage::Hello { .. }) => {
+                    tracing::warn!("unexpected second hello from the agent");
+                    break;
+                }
+                Err(e) => {
+                    tracing::info!(reason = %e, "the agent disconnected");
+                    break;
+                }
+            },
+            _ = ticker.tick() => {
+                if last_pong.elapsed() > PONG_TIMEOUT {
+                    tracing::warn!("the agent stopped answering; dropping it");
+                    break;
+                }
+                nonce += 1;
+                if writer.write(&ServiceMessage::Ping { nonce }).await.is_err() {
+                    break;
+                }
+            },
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let state = activity.borrow_and_update().clone();
+                let message = ServiceMessage::State {
+                    active_sessions: state.active_sessions,
+                    peers: state.peers,
+                };
+                if writer.write(&message).await.is_err() {
+                    break;
+                }
+            },
+            _ = shutdown.changed() => {
+                let _ = writer.write(&ServiceMessage::Shutdown { reason: "service stopping".into() }).await;
+                break;
+            }
+        }
+    }
+}
+
+/// A started agent process.
+enum Child {
+    /// Started in a user session with that user's token (service mode).
+    AsUser(ChildProcess),
+    /// Started as a child of this process (console mode).
+    Local(tokio::process::Child),
+}
+
+impl Child {
+    fn exited(&mut self) -> bool {
+        match self {
+            Child::AsUser(child) => !child.is_running(),
+            Child::Local(child) => !matches!(child.try_wait(), Ok(None)),
+        }
+    }
+
+    fn terminate(&mut self) {
+        match self {
+            Child::AsUser(child) => {
+                let _ = child.terminate();
+            }
+            Child::Local(child) => {
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
+struct Started {
+    child: Child,
+    expected: ExpectedAgent,
+}
+
+fn agent_arguments(shared: &Shared) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(instance) = &shared.paths.instance {
+        args.extend(["--instance".to_owned(), instance.clone()]);
+    }
+    args
+}
+
+fn start_in_user_session(
+    shared: &Shared,
+    agent_exe: &PathBuf,
+    session: u32,
+) -> Result<Started, String> {
+    let user = session_user_name(session)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let token = SessionUserToken::query(session).map_err(|e| e.to_string())?;
+    let info = token.info().map_err(|e| e.to_string())?;
+    let child =
+        spawn_as_user(&token, agent_exe, &agent_arguments(shared)).map_err(|e| e.to_string())?;
+    Ok(Started {
+        expected: ExpectedAgent {
+            process_id: child.process_id(),
+            windows_session: session,
+            user,
+            user_sid: info.user_sid,
+        },
+        child: Child::AsUser(child),
+    })
+}
+
+fn start_as_child(shared: &Shared, agent_exe: &PathBuf) -> Result<Started, String> {
+    let mut command = tokio::process::Command::new(agent_exe);
+    command
+        .args(agent_arguments(shared))
+        // Console-mode specifics: where to log and which process to trust.
+        .arg("--log-dir")
+        .arg(shared.paths.log_dir())
+        .arg("--server-pid")
+        .arg(std::process::id().to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .creation_flags(CREATE_NO_WINDOW);
+    let child = command
+        .spawn()
+        .map_err(|e| format!("{}: {e}", agent_exe.display()))?;
+    let process_id = child.id().ok_or("the agent exited immediately")?;
+    Ok(Started {
+        expected: ExpectedAgent {
+            process_id,
+            windows_session: current_session_id().map_err(|e| e.to_string())?,
+            user: std::env::var("USERNAME").unwrap_or_default(),
+            user_sid: current_user_sid().map_err(|e| e.to_string())?,
+        },
+        child: Child::Local(child),
+    })
+}
+
+/// Waits for `duration`, a Windows session change or shutdown.
+/// Returns `true` when the service is shutting down.
+async fn pause(shared: &Shared, shutdown: &mut watch::Receiver<bool>, duration: Duration) -> bool {
+    tokio::select! {
+        () = tokio::time::sleep(duration) => {}
+        () = shared.session_change.notified() => {}
+        _ = shutdown.changed() => {}
+    }
+    *shutdown.borrow()
+}
+
+/// Keeps one agent running in the interactive session.
+pub(crate) async fn supervise(
+    shared: Arc<Shared>,
+    agent_exe: Option<PathBuf>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    if !shared.config.agent.auto_start {
+        shared.set_agent(AgentView::Disabled);
+        return;
+    }
+    let restart_delay = shared.config.agent.restart_delay();
+    let mut failures = 0u32;
+
+    while !*shutdown.borrow() {
+        let Some(agent_exe) = agent_exe.as_ref().filter(|path| path.is_file()) else {
+            shared.set_agent(AgentView::Failed {
+                reason: format!(
+                    "{} was not found next to the service executable",
+                    exe::AGENT
+                ),
+            });
+            if pause(&shared, &mut shutdown, Duration::from_secs(30)).await {
+                break;
+            }
+            continue;
+        };
+
+        // Which session should host the agent?
+        let target_session = match shared.mode {
+            RunMode::Console => None,
+            RunMode::Service => {
+                let session = active_console_session()
+                    .filter(|s| matches!(session_user_name(*s), Ok(Some(_))));
+                match session {
+                    Some(session) => Some(session),
+                    None => {
+                        shared.set_agent(AgentView::NoInteractiveSession);
+                        if pause(&shared, &mut shutdown, Duration::from_secs(5)).await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let started = match target_session {
+            Some(session) => start_in_user_session(&shared, agent_exe, session),
+            None => start_as_child(&shared, agent_exe),
+        };
+        let Started {
+            mut child,
+            expected,
+        } = match started {
+            Ok(started) => started,
+            Err(reason) => {
+                failures += 1;
+                tracing::warn!(%reason, "cannot start the desktop agent");
+                shared.set_agent(AgentView::Failed { reason });
+                if pause(&shared, &mut shutdown, restart_delay * failures.min(10)).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        tracing::info!(
+            pid = expected.process_id,
+            session = expected.windows_session,
+            "desktop agent started"
+        );
+        shared.set_agent(AgentView::Starting {
+            windows_session: expected.windows_session,
+        });
+        *lock(&shared.expected_agent) = Some(expected.clone());
+
+        // Watch the agent until it exits, its session goes away or we stop.
+        let started_at = Instant::now();
+        let mut ever_connected = false;
+        let outcome = loop {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                () = shared.session_change.notified() => {}
+                () = shared.agent_gone.notified() => {}
+                _ = shutdown.changed() => {}
+            }
+            if *shutdown.borrow() {
+                break "shutdown";
+            }
+            ever_connected |= shared.agent_connected.load(Ordering::SeqCst);
+            if child.exited() {
+                break "exited";
+            }
+            if target_session.is_some() && active_console_session() != target_session {
+                break "session changed";
+            }
+            if !ever_connected && started_at.elapsed() > CONNECT_DEADLINE {
+                break "did not connect";
+            }
+            // The agent lost its pipe connection but keeps running.
+            if ever_connected && !shared.agent_connected.load(Ordering::SeqCst) {
+                break "disconnected";
+            }
+        };
+
+        *lock(&shared.expected_agent) = None;
+        if outcome == "shutdown" {
+            // The pipe handler asks the agent to exit; give it a moment.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !child.exited() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        if !child.exited() {
+            child.terminate();
+        }
+        if outcome == "shutdown" {
+            break;
+        }
+        tracing::info!(pid = expected.process_id, outcome, "desktop agent stopped");
+        failures = if ever_connected && started_at.elapsed() > Duration::from_secs(30) {
+            0
+        } else {
+            failures + 1
+        };
+        match outcome {
+            "session changed" => shared.set_agent(AgentView::NoInteractiveSession),
+            _ => shared.set_agent(AgentView::Failed {
+                reason: format!("the agent {outcome}; restarting"),
+            }),
+        }
+        let delay = if outcome == "session changed" {
+            Duration::from_millis(500)
+        } else {
+            restart_delay * failures.clamp(1, 10)
+        };
+        if pause(&shared, &mut shutdown, delay).await {
+            break;
+        }
+    }
+    shared.set_agent(AgentView::Disabled);
+}
