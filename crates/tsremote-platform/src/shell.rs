@@ -31,10 +31,16 @@ unsafe fn take_shell_string(text: PWSTR) -> Option<String> {
 
 /// The download folder of the user this process runs as.
 pub fn downloads_dir() -> Option<PathBuf> {
+    downloads_dir_with_token(None)
+}
+
+pub(crate) fn downloads_dir_with_token(
+    token: Option<windows::Win32::Foundation::HANDLE>,
+) -> Option<PathBuf> {
     // SAFETY: the folder id is a live constant; the returned string is
     // freed by `take_shell_string`.
     let path = unsafe {
-        let text = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let text = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, token).ok()?;
         take_shell_string(text)?
     };
     (!path.is_empty()).then(|| PathBuf::from(path))

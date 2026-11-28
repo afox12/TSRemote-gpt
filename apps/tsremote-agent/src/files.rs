@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use tsremote_platform::session::SessionUserToken;
 use tsremote_protocol::message::is_safe_file_name;
 
 /// Sub-directory of the user's download folder that receives files.
@@ -67,22 +68,14 @@ impl Receiving {
 
 /// The files being received at the moment.
 #[derive(Default)]
-pub(crate) struct FileReceiver {
+struct RawReceiver {
     /// Replaces [`receive_dir`] (tests).
     dir: Option<PathBuf>,
     active: HashMap<u64, Receiving>,
 }
 
-impl FileReceiver {
+impl RawReceiver {
     /// A receiver that saves into `dir`.
-    #[cfg(test)]
-    fn in_dir(dir: PathBuf) -> Self {
-        Self {
-            dir: Some(dir),
-            active: HashMap::new(),
-        }
-    }
-
     /// Prepares to receive a file. An error is the answer for the sender.
     pub(crate) fn begin(&mut self, id: u64, name: &str, size: u64) -> Result<(), String> {
         // Checked by the sender and by the service already; this process is
@@ -187,17 +180,102 @@ impl FileReceiver {
     }
 }
 
-impl Drop for FileReceiver {
-    fn drop(&mut self) {
+impl RawReceiver {
+    fn discard_all(&mut self) {
         for (_, receiving) in self.active.drain() {
             receiving.discard();
         }
     }
 }
 
+/// Desktop capture may run as SYSTEM; file writes always use the signed-in
+/// user's restricted token and Downloads folder, including cleanup.
+pub(crate) struct FileReceiver {
+    inner: RawReceiver,
+    user: Result<Option<SessionUserToken>, String>,
+}
+
+impl Default for FileReceiver {
+    fn default() -> Self {
+        let mut inner = RawReceiver::default();
+        let user = (|| {
+            let info =
+                tsremote_platform::security::current_token_info().map_err(|e| e.to_string())?;
+            if !info.is_system() {
+                return Ok(None);
+            }
+            let token = SessionUserToken::query(info.session_id).map_err(|e| e.to_string())?;
+            inner.dir = Some(
+                token
+                    .downloads_dir()
+                    .ok_or_else(|| {
+                        "cannot resolve the signed-in user's Downloads folder".to_owned()
+                    })?
+                    .join(FOLDER),
+            );
+            Ok(Some(token))
+        })();
+        Self { inner, user }
+    }
+}
+
+impl FileReceiver {
+    #[cfg(test)]
+    fn in_dir(dir: PathBuf) -> Self {
+        Self {
+            inner: RawReceiver {
+                dir: Some(dir),
+                active: HashMap::new(),
+            },
+            user: Ok(None),
+        }
+    }
+
+    fn scoped<T>(&mut self, operation: impl FnOnce(&mut RawReceiver) -> T) -> Result<T, String> {
+        match &self.user {
+            Ok(Some(user)) => user
+                .with_impersonation(|| operation(&mut self.inner))
+                .map_err(|e| e.to_string()),
+            Ok(None) => Ok(operation(&mut self.inner)),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub(crate) fn begin(&mut self, id: u64, name: &str, size: u64) -> Result<(), String> {
+        self.scoped(|inner| inner.begin(id, name, size))?
+    }
+    pub(crate) fn data(&mut self, id: u64, data: &[u8]) -> Result<(), String> {
+        self.scoped(|inner| inner.data(id, data))?
+    }
+    pub(crate) fn end(&mut self, id: u64) -> Result<String, String> {
+        self.scoped(|inner| inner.end(id))?
+    }
+    pub(crate) fn abort(&mut self, id: u64) {
+        let _ = self.scoped(|inner| inner.abort(id));
+    }
+}
+
+impl Drop for FileReceiver {
+    fn drop(&mut self) {
+        let _ = self.scoped(RawReceiver::discard_all);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_user_context_never_falls_back_to_system_file_writes() {
+        let mut receiver = FileReceiver {
+            inner: RawReceiver::default(),
+            user: Err("session user unavailable".into()),
+        };
+        assert!(receiver.begin(1, "must-not-exist.txt", 1).is_err());
+        assert!(receiver.data(1, b"x").is_err());
+        assert!(receiver.end(1).is_err());
+        assert!(receiver.inner.active.is_empty());
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir =

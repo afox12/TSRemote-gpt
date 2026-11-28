@@ -1,8 +1,17 @@
-# TSRP - Tailscale Remote Protocol, version 1.0
+# TSRP - Tailscale Remote Protocol, version 1.3
 
 TSRP is the application protocol two TS Remote devices speak over QUIC. This
 document matches `crates/tsremote-protocol`; the golden vectors in
 `tests/protocol/wire_format.rs` pin the encoding.
+
+TSRP 1.3 adds direct Tailscale authorization (`tailnet-auth`, capability bit
+17). In normal tailnet mode both peers verify each other's current stable
+Tailscale node and use the existing AuthRequest/AuthResponse messages with
+HMAC proofs keyed by the current TLS exporter. First contact pins the
+application key to that node; local per-node permission decides incoming
+control. No new authentication message layout or pairing code is needed.
+Older peers and explicit loopback development retain the legacy pairing
+handshake below. Authorization is checked on create and resume.
 
 ## Transport
 
@@ -204,9 +213,15 @@ TLS handshake; otherwise the connection is rejected (`identity_mismatch`).
 | 10 | audio | audio |
 | 11 | clipboard | clipboard |
 | 12 | file-transfer | file-transfer |
-| 13 | | unattended *(reserved)* |
+| 13 | desktop-settings | unattended *(reserved)* |
+| 14 | remote-security | |
+| 15 | microphone | |
+| 16 | extended-display-modes | |
+| 17 | tailnet-auth | |
+| 18 | host-devices | |
 
-A 1.0 build announces capabilities 0-2 and 8-12. Pairing grants the
+A 1.0 build announces capabilities 0-2 and 8-12. An allowed current tailnet
+node receives the permissions below without pairing; legacy pairing grants the
 permissions incoming-session, view-screen, control-input, audio, clipboard
 and file-transfer.
 
@@ -217,11 +232,15 @@ C                                                   S
 │ ClientHello (+ trace id) ───────────────────────► │ identity = TLS key? version? Tailscale node?
 │ ◄─────────────────────────────────── ServerHello  │
 │                                                   │
-│ paired devices:                                   │
+│ normal tailnet mode (both advertise tailnet-auth): │
+│ AuthRequest { proof } ──────────────────────────► │ verified node + persistent allow policy + TLS exporter proof
+│ ◄──────────────────────── AuthResponse { proof }  │
+│                                                   │
+│ legacy paired devices:                            │
 │ AuthRequest { proof } ──────────────────────────► │ verify with the pairing secret
 │ ◄──────────────────────── AuthResponse { proof }  │
 │                                                   │
-│ first contact:                                    │
+│ legacy code-based first contact:                  │
 │ PairRequest { A } ──────────────────────────────► │ attempt counted
 │ ◄───────────────────── PairResponse { B, confB }  │
 │ PairConfirm { confA } ──────────────────────────► │

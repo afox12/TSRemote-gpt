@@ -494,10 +494,39 @@ pub fn session_event(
         SessionEvent::Notice { local_id, message } => {
             Some(format!("session {local_id}: {message}"))
         }
+        SessionEvent::DesktopState { local_id, state } => Some(format!(
+            "session {local_id}: display {} is {}x{} @ {} Hz, temporary mode={}, prevent sleep={}",
+            state.display + 1,
+            state.current.width,
+            state.current.height,
+            state.current.refresh_hz,
+            state.changed,
+            state.prevent_sleep,
+        )),
+        SessionEvent::MicrophoneState { local_id, state } => Some(format!(
+            "session {local_id}: microphone route {}",
+            if state.error.is_some() {
+                "error (see the remote control center)"
+            } else if state.active_output.is_some() {
+                "active"
+            } else {
+                "stopped"
+            }
+        )),
+        SessionEvent::HostDevicesState { local_id, state } => Some(format!(
+            "session {local_id}: remote speakers muted={}, temporary mute={}, virtual display available={}",
+            state.speakers_muted, state.mute_active, state.virtual_display_available,
+        )),
         // Handled inside the service; never sent to its clients.
         SessionEvent::VideoRequested { .. }
+        | SessionEvent::DesktopConfigure { .. }
+        | SessionEvent::SecurityConfigure { .. }
+        | SessionEvent::HostDevicesConfigure { .. }
+        | SessionEvent::SecurityState { .. }
         | SessionEvent::Input { .. }
         | SessionEvent::AudioRequested { .. }
+        | SessionEvent::MicrophoneConfigure { .. }
+        | SessionEvent::MicrophoneFrame { .. }
         | SessionEvent::ScreenInfo { .. }
         | SessionEvent::Clipboard { .. } => None,
     }

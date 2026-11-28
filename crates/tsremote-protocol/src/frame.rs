@@ -230,6 +230,45 @@ mod tests {
                 data: vec![0, 0, 0, 1, 0x65, 9, 9, 9],
             }),
             Message::VideoStop(VideoStop {}),
+            Message::SecurityConfigure(crate::message::SecurityConfigure { lock_on_end: true }),
+            Message::SecurityState(crate::message::SecurityState { lock_on_end: true }),
+            Message::HostDevicesConfigure(crate::message::HostDevicesConfigure {
+                mute_speakers: Some(true),
+                virtual_display: None,
+                disable_virtual_display: false,
+            }),
+            Message::HostDevicesState(crate::message::HostDevicesState {
+                speakers_muted: true,
+                mute_active: true,
+                virtual_display: None,
+                virtual_display_available: false,
+                virtual_display_reason: Some("No signed virtual display driver".into()),
+            }),
+            Message::DesktopConfigure(crate::message::DesktopConfigure {
+                display: 0,
+                restore_mode: false,
+                mode: Some(crate::message::DesktopMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                }),
+                prevent_sleep: true,
+            }),
+            Message::DesktopState(crate::message::DesktopState {
+                display: 0,
+                current: crate::message::DesktopMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                },
+                supported: vec![crate::message::DesktopMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                }],
+                changed: true,
+                prevent_sleep: true,
+            }),
             Message::ScreenInfo(crate::message::ScreenInfo {
                 display: 1,
                 displays: vec![
@@ -264,6 +303,17 @@ mod tests {
                 ],
             }),
             Message::AudioRequest(crate::message::AudioRequest { enabled: true }),
+            Message::MicrophoneConfigure(crate::message::MicrophoneCommand::Start {
+                output_device: "virtual-cable-id".into(),
+            }),
+            Message::MicrophoneState(crate::message::MicrophoneState {
+                outputs: vec![AudioOutput {
+                    id: "virtual-cable-id".into(),
+                    name: "Virtual audio cable input".into(),
+                }],
+                active_output: Some("virtual-cable-id".into()),
+                error: None,
+            }),
             Message::Clipboard(crate::message::ClipboardData {
                 text: "copied 文本\r\nline 2".into(),
             }),

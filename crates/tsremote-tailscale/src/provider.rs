@@ -18,6 +18,11 @@ pub trait TailscaleProvider: Send + Sync + 'static {
     /// Current state of the tailnet as seen by this machine.
     async fn status(&self) -> Result<TailnetSnapshot, TailscaleError>;
 
+    /// Security decisions must not reuse a cached peer map after revocation.
+    async fn status_for_authorization(&self) -> Result<TailnetSnapshot, TailscaleError> {
+        self.status().await
+    }
+
     /// Asks Tailscale which node owns `addr`. `Ok(None)` means that the
     /// address does not belong to any node this machine knows.
     async fn whois(&self, addr: IpAddr) -> Result<Option<WhoisInfo>, TailscaleError>;
@@ -33,6 +38,10 @@ pub trait TailscaleProvider: Send + Sync + 'static {
 impl<T: TailscaleProvider + ?Sized> TailscaleProvider for Arc<T> {
     async fn status(&self) -> Result<TailnetSnapshot, TailscaleError> {
         (**self).status().await
+    }
+
+    async fn status_for_authorization(&self) -> Result<TailnetSnapshot, TailscaleError> {
+        (**self).status_for_authorization().await
     }
 
     async fn whois(&self, addr: IpAddr) -> Result<Option<WhoisInfo>, TailscaleError> {
@@ -93,6 +102,9 @@ impl<P: TailscaleProvider> CachingProvider<P> {
 
 #[async_trait]
 impl<P: TailscaleProvider> TailscaleProvider for CachingProvider<P> {
+    async fn status_for_authorization(&self) -> Result<TailnetSnapshot, TailscaleError> {
+        self.inner.status_for_authorization().await
+    }
     async fn status(&self) -> Result<TailnetSnapshot, TailscaleError> {
         // Holding the lock across the fetch makes concurrent callers share a
         // single CLI invocation instead of each starting their own.
@@ -151,6 +163,29 @@ mod tests {
         cached.invalidate().await;
         cached.status().await.unwrap();
         assert_eq!(inner.status_calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn authorization_never_reuses_the_display_cache() {
+        let inner = Arc::new(StaticProvider::running("desk", "100.64.0.1"));
+        inner.update(|snapshot| {
+            snapshot
+                .peers
+                .push(crate::testing::device("peer", "nPEER", "100.64.0.2"))
+        });
+        let cached = CachingProvider::new(inner.clone(), Duration::from_secs(60));
+        assert_eq!(cached.status().await.unwrap().peers.len(), 1);
+        inner.update(|snapshot| snapshot.peers.clear());
+        assert_eq!(cached.status().await.unwrap().peers.len(), 1);
+        assert!(
+            cached
+                .status_for_authorization()
+                .await
+                .unwrap()
+                .peers
+                .is_empty()
+        );
+        assert_eq!(inner.status_calls(), 2);
     }
 
     #[tokio::test]

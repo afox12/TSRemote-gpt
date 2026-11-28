@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2877,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-agent"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-audio"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "thiserror 2.0.21",
  "windows",
@@ -2903,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-capture"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-codec"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-core"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "hex",
  "serde",
@@ -2936,10 +2936,13 @@ dependencies = [
 
 [[package]]
 name = "tsremote-gui"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
+ "async-trait",
  "eframe",
+ "serde",
  "tokio",
+ "toml",
  "tsremote-audio",
  "tsremote-codec",
  "tsremote-core",
@@ -2948,20 +2951,22 @@ dependencies = [
  "tsremote-protocol",
  "tsremote-service",
  "tsremote-session",
+ "tsremote-tailscale",
 ]
 
 [[package]]
 name = "tsremote-input"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "tracing",
+ "tsremote-platform",
  "tsremote-protocol",
  "windows",
 ]
 
 [[package]]
 name = "tsremote-ipc"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "base64",
  "serde",
@@ -2978,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-network"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "bytes",
  "quinn",
@@ -2993,8 +2998,10 @@ dependencies = [
 
 [[package]]
 name = "tsremote-platform"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "windows",
@@ -3004,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-protocol"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "postcard",
  "serde",
@@ -3014,7 +3021,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-security"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "hex",
  "rcgen",
@@ -3034,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-service"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3057,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-session"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3075,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-tailscale"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "async-trait",
  "serde",
@@ -3089,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-tests"
-version = "0.2.0"
+version = "0.2.8"
 dependencies = [
  "tokio",
  "tsremote-core",
@@ -3105,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "tsremote-transfer"
-version = "0.2.0"
+version = "0.2.8"
 
 [[package]]
 name = "typenum"

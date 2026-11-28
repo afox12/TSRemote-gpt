@@ -60,6 +60,40 @@ fn psnr(bgra: &[u8], rgba: &[u8]) -> f64 {
 }
 
 #[test]
+fn viewer_frame_rates_are_accepted_by_the_real_encoder_and_decoder() {
+    for fps in [30, 60, 90, 144] {
+        let Some((mut encoder, mut decoder)) = codecs(EncoderConfig {
+            width: 128,
+            height: 96,
+            fps,
+            bitrate: 1_000_000,
+        }) else {
+            return;
+        };
+        let mut nv12 = Vec::new();
+        let mut decoded = 0;
+        for step in 0..6 {
+            let source = synthetic(128, 96, step);
+            bgra_to_nv12(&source, 128, 96, 1, &mut nv12);
+            for frame in encoder
+                .encode(
+                    &nv12,
+                    u64::from(step) * 1_000_000 / u64::from(fps),
+                    step == 0,
+                )
+                .unwrap()
+            {
+                decoded += decoder
+                    .decode(&frame.data, frame.timestamp_us)
+                    .unwrap()
+                    .len();
+            }
+        }
+        assert!(decoded >= 4, "{fps} fps produced only {decoded} pictures");
+    }
+}
+
+#[test]
 fn synthetic_pictures_survive_encoding_and_decoding() {
     let (width, height) = (640u32, 360u32);
     let config = EncoderConfig {

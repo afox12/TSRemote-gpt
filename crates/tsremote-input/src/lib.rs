@@ -4,8 +4,8 @@
 //! that come from Windows itself:
 //!
 //! * a process that is not elevated cannot send input to windows of
-//!   elevated programs (UIPI), and nobody can type into the secure desktop
-//!   (UAC prompt, lock screen) from a user session;
+//!   elevated programs (UIPI); the installed SYSTEM desktop helper follows
+//!   the active desktop on its dedicated input thread for UAC control;
 //! * pointer positions refer to the primary display.
 
 #[cfg(not(windows))]
@@ -13,7 +13,12 @@ compile_error!("TS Remote targets Windows 10/11 only");
 
 use std::sync::OnceLock;
 
+mod tracking;
+pub use tracking::InputInjector;
+
+use tsremote_platform::process::foreground_integrity;
 use tsremote_protocol::input::{InputEvent, button};
+use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -151,27 +156,87 @@ pub fn to_inputs(event: &InputEvent) -> Vec<INPUT> {
 /// Performs the events on the desktop of the calling process. Returns the
 /// number of input records Windows accepted.
 pub fn inject(events: &[InputEvent]) -> usize {
-    let inputs: Vec<INPUT> = events.iter().flat_map(to_inputs).collect();
-    if inputs.is_empty() {
-        return 0;
-    }
-    send(&inputs)
+    inject_report(events).sent
 }
 
-fn send(inputs: &[INPUT]) -> usize {
-    if inputs.is_empty() {
-        return 0;
+/// Performs events and reports a Windows rejection without recording any
+/// key, text, pointer position or other input content.
+pub fn inject_report(events: &[InputEvent]) -> InjectionReport {
+    let inputs: Vec<INPUT> = events.iter().flat_map(to_inputs).collect();
+    send_report(&inputs)
+}
+
+/// Why Windows did not accept all input records. UIPI does not reliably set
+/// GetLastError, so a higher-integrity foreground is reported separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectionFailure {
+    /// The foreground process has higher integrity than this agent.
+    HigherIntegrityForeground,
+    /// Windows rejected input for another or an undetermined reason. Zero
+    /// means Windows supplied no error code (including some UIPI failures).
+    WindowsRejected { error: u32 },
+}
+
+impl InjectionFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::HigherIntegrityForeground => {
+                "Windows 拒绝向更高权限的窗口发送输入。请在被控端启用管理员控制；远程操作 UAC 授权页面需要安装 Windows 服务。"
+            }
+            Self::WindowsRejected { .. } => {
+                "Windows 拒绝远程输入。请检查被控端桌面状态和控制权限；远程操作 UAC 授权页面需要安装 Windows 服务。"
+            }
+        }
     }
+}
+
+/// Counts describe Windows INPUT records, not protocol events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InjectionReport {
+    pub requested: usize,
+    pub sent: usize,
+    pub failure: Option<InjectionFailure>,
+}
+
+fn classify_failure(
+    requested: usize,
+    sent: usize,
+    error: u32,
+    higher_integrity: bool,
+) -> Option<InjectionFailure> {
+    if sent == requested {
+        None
+    } else if higher_integrity {
+        Some(InjectionFailure::HigherIntegrityForeground)
+    } else {
+        Some(InjectionFailure::WindowsRejected { error })
+    }
+}
+
+fn send_report(inputs: &[INPUT]) -> InjectionReport {
+    if inputs.is_empty() {
+        return InjectionReport {
+            requested: 0,
+            sent: 0,
+            failure: None,
+        };
+    }
+    // SAFETY: resetting this thread's error value has no preconditions.
+    unsafe { SetLastError(WIN32_ERROR(0)) };
     // SAFETY: `inputs` is a slice of fully initialised INPUT records.
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
-    if sent != inputs.len() {
-        tracing::debug!(
-            sent,
-            total = inputs.len(),
-            "Windows did not accept all input events"
-        );
+    // SAFETY: read immediately, before any query can overwrite the error.
+    let error = unsafe { GetLastError() }.0;
+    let higher_integrity = sent != inputs.len()
+        && foreground_integrity()
+            .ok()
+            .flatten()
+            .is_some_and(|target| target.blocked_by_uipi());
+    InjectionReport {
+        requested: inputs.len(),
+        sent,
+        failure: classify_failure(inputs.len(), sent, error, higher_integrity),
     }
-    sent
 }
 
 /// A rectangle on the Windows desktop, in real pixels.
@@ -216,8 +281,17 @@ pub fn map_to_desktop(x: u16, y: u16, display: DesktopRect, desktop: DesktopRect
 /// Like [`inject`], with pointer positions that refer to `display` instead
 /// of the primary display.
 pub fn inject_at(events: &[InputEvent], display: DesktopRect) -> usize {
+    inject_at_report(events, display).sent
+}
+
+/// Like [`inject_at`], with a diagnostic when Windows rejects input.
+pub fn inject_at_report(events: &[InputEvent], display: DesktopRect) -> InjectionReport {
+    send_report(&inputs_at(events, display))
+}
+
+fn inputs_at(events: &[InputEvent], display: DesktopRect) -> Vec<INPUT> {
     let desktop = virtual_desktop();
-    let inputs: Vec<INPUT> = events
+    events
         .iter()
         .flat_map(|event| match event {
             InputEvent::MouseMove { x, y } => {
@@ -231,8 +305,7 @@ pub fn inject_at(events: &[InputEvent], display: DesktopRect) -> usize {
             }
             other => to_inputs(other),
         })
-        .collect();
-    send(&inputs)
+        .collect()
 }
 
 /// The shape of the mouse pointer at the moment, as one of
@@ -452,6 +525,24 @@ mod tests {
             0
         );
         assert_eq!(inject(&[]), 0);
+    }
+
+    #[test]
+    fn rejected_input_is_reported_even_without_a_windows_error() {
+        assert_eq!(classify_failure(0, 0, 0, false), None);
+        assert_eq!(classify_failure(2, 2, 5, true), None);
+        assert_eq!(
+            classify_failure(2, 0, 0, true),
+            Some(InjectionFailure::HigherIntegrityForeground)
+        );
+        assert_eq!(
+            classify_failure(2, 0, 0, false),
+            Some(InjectionFailure::WindowsRejected { error: 0 })
+        );
+        assert_eq!(
+            classify_failure(2, 1, 5, false),
+            Some(InjectionFailure::WindowsRejected { error: 5 })
+        );
     }
 
     /// Real injection, chosen to be harmless: the pointer is "moved" to the

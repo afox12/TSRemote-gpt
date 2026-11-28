@@ -3,7 +3,7 @@
 //!
 //! A Windows service runs in session 0 and cannot see or control any
 //! desktop. The agent is an ordinary process of the logged-on user; the
-//! service starts it with that user's token and accepts exactly that process
+//! service starts a SYSTEM helper there and accepts exactly that process
 //! on the agent pipe.
 //!
 //! Service and agent are the same file (`tsremote.exe`) started with
@@ -22,7 +22,7 @@ use tsremote_core::version::exe;
 use tsremote_ipc::IPC_VERSION;
 use tsremote_ipc::agent::{AgentMessage, ServiceMessage};
 use tsremote_ipc::codec::{MessageReader, MessageWriter};
-use tsremote_ipc::control::AgentView;
+use tsremote_ipc::control::{AgentView, Event};
 use tsremote_platform::pipe::PeerIdentity;
 use tsremote_platform::process::{current_session_id, process_image_path, same_file};
 use tsremote_platform::security::current_user_sid;
@@ -41,7 +41,35 @@ const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// The agent is dropped when it does not answer pings for this long.
 const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a picture may wait for the viewer's network before it is dropped.
-const PICTURE_SEND_LIMIT: Duration = Duration::from_secs(2);
+///
+/// A multi-second wait makes the capture pipeline retain old pictures and the
+/// control client then sees a visibly delayed desktop even though input keeps
+/// flowing on its own channel.  A short deadline keeps at most a couple of
+/// frames queued and asks the agent for a fresh key frame when the path is
+/// congested.
+const PICTURE_SEND_LIMIT: Duration = Duration::from_millis(50);
+
+fn release_changed_desktop(
+    capture_target: &std::sync::Mutex<Option<(u64, VideoRequest)>>,
+    audio_on: &std::sync::atomic::AtomicBool,
+) -> (Option<u64>, bool) {
+    let target = lock(capture_target).take().map(|(local_id, _)| local_id);
+    let audio_was_on = audio_on.swap(false, Ordering::SeqCst);
+    (target, audio_was_on)
+}
+
+/// An overflow can hide a stop or a controller change. Keep no retained
+/// commands or implicit permission to resume the old desktop after the gap.
+fn discard_lagged_commands(
+    capture_target: &std::sync::Mutex<Option<(u64, VideoRequest)>>,
+    audio_on: &std::sync::atomic::AtomicBool,
+    commands: &mut tokio::sync::broadcast::Receiver<ServiceMessage>,
+) -> Option<u64> {
+    let (local_id, _) = release_changed_desktop(capture_target, audio_on);
+    *commands = commands.resubscribe();
+    local_id
+}
+
 /// `CREATE_NO_WINDOW`.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -173,7 +201,8 @@ async fn serve_agent(
     // Only one agent is served at a time, so this never waits.
     let mut agent_data = shared.agent_data_rx.lock().await;
     // A viewer may have asked before the agent was (re)connected.
-    let pending = *lock(&shared.capture_target);
+    let pending =
+        (*lock(&shared.capture_target)).filter(|(id, _)| shared.manager.is_video_active(*id));
     if let Some((_, request)) = pending {
         let start = ServiceMessage::StartCapture {
             request: VideoRequest {
@@ -235,6 +264,33 @@ async fn serve_agent(
                     if let Some((local_id, _)) = target {
                         let _ = shared.manager.stop_video(local_id).await;
                     }
+                    let _ = shared.agent_cmd.send(ServiceMessage::StopCapture);
+                    if shared.audio_on.swap(false, Ordering::SeqCst) {
+                        let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
+                    }
+                }
+                Ok(AgentMessage::InputStatus { blocked, reason }) => {
+                    // Only the currently authorised controller receives the
+                    // remote diagnostic. Never broadcast it to other peers.
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target
+                        && shared.manager.session(local_id).is_some_and(|session| {
+                            session.state.is_active()
+                                && session.direction == tsremote_session::Direction::Incoming
+                                && session.permissions.contains(tsremote_protocol::Permissions::CONTROL_INPUT)
+                        })
+                    {
+                        let message = if blocked {
+                            format!("[input-blocked] {}", reason.clone().unwrap_or_else(|| "Windows rejected remote input on the controlled PC.".into()))
+                        } else {
+                            "[input-ready] Remote input is accepted again on the controlled PC.".into()
+                        };
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move { let _ = manager.send_notice(local_id, message).await; });
+                    }
+                    // This computer's local window also needs the diagnostic.
+                    // Input contents never reach control clients.
+                    shared.emit(Event::InputStatus { blocked, reason });
                 }
                 Ok(AgentMessage::Clipboard { text }) => {
                     // Copied on this desktop: for the device that views it.
@@ -254,6 +310,40 @@ async fn serve_agent(
                         tokio::spawn(async move {
                             let _ = manager.send_screen_info(local_id, info).await;
                         });
+                    }
+                }
+                Ok(AgentMessage::DesktopState { state }) => {
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move { let _ = manager.send_desktop_state(local_id, state).await; });
+                    }
+                }
+                Ok(AgentMessage::SecurityState { state }) => {
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move { let _ = manager.send_security_state(local_id, state).await; });
+                    }
+                }
+                Ok(AgentMessage::DesktopSettingsFailed { reason }) => {
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move { let _ = manager.send_notice(local_id, format!("[desktop-settings] {reason}")).await; });
+                    }
+                }
+                Ok(AgentMessage::HostDevicesState { state }) => {
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move { let _ = manager.send_host_devices_state(local_id, state).await; });
+                    }
+                }
+                Ok(AgentMessage::MicrophoneState { state }) => {
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let _ = shared.manager.send_microphone_state(local_id, state).await;
                     }
                 }
                 Ok(AgentMessage::Audio { data }) => {
@@ -313,7 +403,23 @@ async fn serve_agent(
                     }
                 }
                 Err(RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "commands for the agent were skipped");
+                    let _recovery = shared.capture_fence.recover();
+                    tracing::warn!(skipped, "commands for the agent were skipped; revoking uncertain desktop control");
+                    let local_id = discard_lagged_commands(
+                        &shared.capture_target, &shared.audio_on, &mut agent_commands,
+                    );
+                    // In particular, a lost StopCapture must not leave a
+                    // temporary display mode or power request held forever.
+                    if writer.write(&ServiceMessage::StopCapture).await.is_err() { break; }
+                    if writer.write(&ServiceMessage::StopAudio).await.is_err() { break; }
+                    if let Some(local_id) = local_id {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2), shared.manager.stop_video(local_id),
+                        ).await;
+                    }
+                    // Drop requests accepted before/during cleanup before
+                    // the fence allows another explicit ownership claim.
+                    agent_commands = agent_commands.resubscribe();
                 }
                 Err(RecvError::Closed) => break,
             },
@@ -387,10 +493,22 @@ fn start_in_user_session(
     let user = session_user_name(session)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let token = SessionUserToken::query(session).map_err(|e| e.to_string())?;
+    let token = SessionUserToken::system_for_session(session).map_err(|e| e.to_string())?;
     let info = token.info().map_err(|e| e.to_string())?;
-    let child =
-        spawn_as_user(&token, agent_exe, &agent_arguments(shared)).map_err(|e| e.to_string())?;
+    // UAC's secure desktop requires SYSTEM, rather than merely an elevated
+    // administrator. Duplicate only the service's own token into this
+    // signed-in session; pipe checks still pin PID, SID, session and image.
+    tracing::info!(
+        session,
+        elevated = info.elevated,
+        "starting the SYSTEM desktop agent for secure desktop control"
+    );
+    let mut arguments = agent_arguments(shared);
+    arguments.extend([
+        "--log-dir".to_owned(),
+        shared.paths.log_dir().display().to_string(),
+    ]);
+    let child = spawn_as_user(&token, agent_exe, &arguments).map_err(|e| e.to_string())?;
     Ok(Started {
         expected: ExpectedAgent {
             process_id: child.process_id(),
@@ -488,9 +606,24 @@ pub(crate) async fn supervise(
             }
         };
 
-        let started = match target_session {
-            Some(session) => start_in_user_session(&shared, agent_exe, session),
-            None => start_as_child(&shared, agent_exe),
+        let started = {
+            // Both start paths are synchronous. Hold the same mutex validate()
+            // reads so a fast child cannot connect before its PID/SID/session
+            // have been registered. Never hold this guard across an await.
+            let mut expected_agent = lock(&shared.expected_agent);
+            let started = match target_session {
+                Some(session) => start_in_user_session(&shared, agent_exe, session),
+                None => start_as_child(&shared, agent_exe),
+            };
+            if let Ok(started) = &started {
+                // Publish Starting before allowing the child to publish its
+                // Connected state, otherwise a quick handshake can be hidden.
+                shared.set_agent(AgentView::Starting {
+                    windows_session: started.expected.windows_session,
+                });
+                *expected_agent = Some(started.expected.clone());
+            }
+            started
         };
         let Started {
             mut child,
@@ -512,11 +645,6 @@ pub(crate) async fn supervise(
             session = expected.windows_session,
             "desktop agent started"
         );
-        shared.set_agent(AgentView::Starting {
-            windows_session: expected.windows_session,
-        });
-        *lock(&shared.expected_agent) = Some(expected.clone());
-
         // Watch the agent until it exits, its session goes away or we stop.
         let started_at = Instant::now();
         let mut ever_connected = false;
@@ -537,6 +665,11 @@ pub(crate) async fn supervise(
             if target_session.is_some() && active_console_session() != target_session {
                 break "session changed";
             }
+            if let Some(session) = target_session
+                && !matches!(session_user_name(session), Ok(Some(ref user)) if user == &expected.user)
+            {
+                break "signed-in user changed or logged off";
+            }
             if !ever_connected && started_at.elapsed() > CONNECT_DEADLINE {
                 break "did not connect";
             }
@@ -547,9 +680,14 @@ pub(crate) async fn supervise(
         };
 
         *lock(&shared.expected_agent) = None;
-        if outcome == "shutdown" {
-            // The pipe handler asks the agent to exit; give it a moment.
-            let deadline = Instant::now() + Duration::from_secs(3);
+        if !child.exited() {
+            // Even on pipe loss or a Windows session switch the agent may
+            // be restoring a temporary monitor mode. Do not kill it while
+            // its Drop handlers are returning the host to the saved mode.
+            let _ = shared.agent_cmd.send(ServiceMessage::Shutdown {
+                reason: outcome.into(),
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !child.exited() && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -559,6 +697,26 @@ pub(crate) async fn supervise(
         }
         if outcome == "shutdown" {
             break;
+        }
+        if matches!(
+            outcome,
+            "session changed" | "signed-in user changed or logged off"
+        ) {
+            // Never resume one user's remote view in another logged-on
+            // user's desktop. Require the controller to explicitly request
+            // a fresh view after the desktop identity changes.
+            let (local_id, audio_was_on) =
+                release_changed_desktop(&shared.capture_target, &shared.audio_on);
+            if audio_was_on {
+                let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
+            }
+            if let Some(local_id) = local_id {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    shared.manager.stop_video(local_id),
+                )
+                .await;
+            }
         }
         tracing::info!(pid = expected.process_id, outcome, "desktop agent stopped");
         failures = if ever_connected && started_at.elapsed() > Duration::from_secs(30) {
@@ -582,4 +740,105 @@ pub(crate) async fn supervise(
         }
     }
     shared.set_agent(AgentView::Disabled);
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use tsremote_protocol::input::InputEvent;
+
+    #[tokio::test]
+    async fn skipped_agent_commands_revoke_control_and_discard_the_retained_tail() {
+        let request = VideoRequest {
+            display: 0,
+            max_width: 1920,
+            fps: 30,
+            bitrate_kbps: 8000,
+            keyframe: false,
+        };
+        let capture = std::sync::Mutex::new(Some((17, request)));
+        let audio = std::sync::atomic::AtomicBool::new(true);
+        let fence = crate::state::CaptureFence::default();
+        let (sender, mut commands) = tokio::sync::broadcast::channel(4);
+        sender.send(ServiceMessage::StopCapture).unwrap();
+        sender
+            .send(ServiceMessage::StartCapture { request })
+            .unwrap();
+        sender
+            .send(ServiceMessage::Input {
+                events: vec![InputEvent::Key {
+                    vk: 0x41,
+                    down: true,
+                }],
+            })
+            .unwrap();
+        sender
+            .send(ServiceMessage::SetClipboard {
+                text: "obsolete".into(),
+            })
+            .unwrap();
+        sender.send(ServiceMessage::StartAudio).unwrap();
+        assert!(matches!(commands.recv().await, Err(RecvError::Lagged(_))));
+
+        let recovery = fence.recover();
+        assert_eq!(
+            discard_lagged_commands(&capture, &audio, &mut commands),
+            Some(17)
+        );
+        assert!(
+            lock(&capture).is_none(),
+            "a surviving active session is not permission to restart capture"
+        );
+        assert!(!audio.load(Ordering::SeqCst));
+        assert!(
+            matches!(
+                commands.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "retained start/input/clipboard/audio commands must not be replayed"
+        );
+
+        // A new request races the asynchronous StopCapture/stop_video
+        // cleanup. It must not leave a new owner or a start to replay after
+        // the old session has been stopped.
+        assert!(!fence.start(&capture, &audio, &sender, 17, request));
+        assert!(lock(&capture).is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let simultaneous_monitor_recovery = fence.recover();
+        drop(recovery);
+        assert!(!fence.start(&capture, &audio, &sender, 18, request));
+        commands = commands.resubscribe();
+        drop(simultaneous_monitor_recovery);
+
+        // Only a fresh explicit request after both observers finish can
+        // establish another owner and restart capture.
+        assert!(fence.start(&capture, &audio, &sender, 18, request));
+        assert_eq!(lock(&capture).map(|(id, _)| id), Some(18));
+        assert_eq!(
+            commands.recv().await.unwrap(),
+            ServiceMessage::StartCapture { request }
+        );
+    }
+
+    #[test]
+    fn a_login_session_change_drops_the_old_desktop_and_audio_owner() {
+        let capture = std::sync::Mutex::new(Some((
+            17,
+            VideoRequest {
+                display: 0,
+                max_width: 1920,
+                fps: 30,
+                bitrate_kbps: 8000,
+                keyframe: false,
+            },
+        )));
+        let audio = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(release_changed_desktop(&capture, &audio), (Some(17), true));
+        assert!(lock(&capture).is_none());
+        assert!(!audio.load(Ordering::SeqCst));
+        assert_eq!(release_changed_desktop(&capture, &audio), (None, false));
+    }
 }

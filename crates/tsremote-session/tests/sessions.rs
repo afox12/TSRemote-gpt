@@ -554,6 +554,76 @@ impl NodeVerifier for MapVerifier {
 }
 
 #[tokio::test]
+async fn direct_tailnet_auth_needs_no_code_and_refuses_a_replaced_remote_key() {
+    let node = |id: &str| NodeInfo {
+        stable_id: id.into(),
+        name: id.into(),
+    };
+    let at_a = Arc::new(MapVerifier(Mutex::new(HashMap::from([(
+        LOOPBACK,
+        Ok(Some(node("nB"))),
+    )]))));
+    let at_b = Arc::new(MapVerifier(Mutex::new(HashMap::from([(
+        LOOPBACK,
+        Ok(Some(node("nA"))),
+    )]))));
+    let mut strict_a = settings("a");
+    strict_a.require_tailscale_identity = true;
+    let mut strict_b = settings("b");
+    strict_b.require_tailscale_identity = true;
+    let a = Node::start_with(strict_a.clone(), at_a.clone());
+    let b = Node::start_with(strict_b, at_b.clone());
+    let session = b
+        .manager
+        .connect(ConnectRequest {
+            node: Some(node("nA")),
+            ..b.request(a.addr, None)
+        })
+        .await
+        .unwrap();
+    assert!(!a.pairing.is_active() && !b.pairing.is_active());
+    assert!(
+        session
+            .permissions
+            .contains(Permissions::granted_by_pairing())
+    );
+    b.manager.close(session.local_id).await.unwrap();
+    wait_for("the direct view to close", WAIT, || {
+        a.manager.sessions().is_empty()
+    })
+    .await;
+    // Same stable Tailscale node, different application key: the first TLS
+    // identity remains pinned even when no expected key was provided by the caller.
+    let replacement = Node::start_with(strict_a, at_a);
+    let error = b
+        .manager
+        .connect(ConnectRequest {
+            node: Some(node("nA")),
+            ..b.request(replacement.addr, None)
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::TailscaleIdentity);
+    assert_eq!(
+        b.trust.get(&a.id()).unwrap().tailscale_node_id.as_deref(),
+        Some("nA")
+    );
+    at_b.0
+        .lock()
+        .unwrap()
+        .insert(LOOPBACK, Ok(Some(node("nFORGED"))));
+    let error = b
+        .manager
+        .connect(ConnectRequest {
+            node: Some(node("nA")),
+            ..b.request(a.addr, Some(a.id()))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, FailureKind::TailscaleIdentity);
+}
+
+#[tokio::test]
 async fn the_tailscale_node_of_a_connection_is_verified() {
     let node = |id: &str| NodeInfo {
         stable_id: id.into(),
@@ -1294,6 +1364,89 @@ impl Node {
 }
 
 #[tokio::test]
+async fn notices_are_bounded_non_fatal_and_isolated_to_one_peer() {
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let other = Node::start("other peer, not controlling this screen");
+    let session = viewer.pair_with(&host).await;
+    let other_session = other.pair_with(&host).await;
+    wait_for("both incoming sessions", WAIT, || {
+        host.manager.sessions().len() == 2
+    })
+    .await;
+    let incoming = host
+        .manager
+        .sessions()
+        .into_iter()
+        .find(|info| info.peer_device_id == viewer.id())
+        .unwrap()
+        .local_id;
+    let message = "Windows rejected input to a higher-privilege foreground window.".to_owned();
+    host.manager
+        .send_notice(incoming, message.clone())
+        .await
+        .unwrap();
+    wait_for("the targeted input diagnostic", WAIT, || {
+        viewer.has_event(|event| {
+            matches!(event, SessionEvent::Notice { local_id, message: got }
+            if *local_id == session.local_id && *got == message)
+        })
+    })
+    .await;
+    // A non-fatal notice must leave the same control stream usable.
+    host.manager
+        .send_text(incoming, "after the diagnostic".into())
+        .await
+        .unwrap();
+    wait_for("text after the notice", WAIT, || {
+        viewer
+            .texts()
+            .iter()
+            .any(|(_, _, text)| text == "after the diagnostic")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!other.has_event(|event| matches!(event, SessionEvent::Notice { .. })));
+    assert!(!host.has_event(|event| matches!(event, SessionEvent::Notice { .. })));
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+    assert!(
+        other
+            .manager
+            .session(other_session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+    assert!(host.manager.session(incoming).unwrap().state.is_active());
+    // Bound UTF-8 bytes before any network write and reject unknown IDs.
+    let oversized = "你".repeat(tsremote_protocol::limits::MAX_REASON_BYTES);
+    assert_eq!(
+        host.manager
+            .send_notice(incoming, oversized)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    assert!(host.manager.send_notice(u64::MAX, message).await.is_err());
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+}
+
+#[tokio::test]
 async fn pictures_and_input_flow_between_paired_devices() {
     let host = Node::start("host");
     let viewer = Node::start("viewer");
@@ -1308,6 +1461,8 @@ async fn pictures_and_input_flow_between_paired_devices() {
     })
     .await;
     let incoming = host.manager.sessions()[0].local_id;
+    assert!(!host.manager.is_video_active(incoming));
+    assert!(!viewer.manager.is_video_active(session.local_id));
 
     // The viewer asks; the host application learns about it.
     let mut pictures = viewer.manager.subscribe_video(session.local_id).unwrap();
@@ -1323,6 +1478,8 @@ async fn pictures_and_input_flow_between_paired_devices() {
         })
     })
     .await;
+    assert!(host.manager.is_video_active(incoming));
+    assert!(viewer.manager.is_video_active(session.local_id));
 
     // The host application sends pictures; they arrive complete and in order,
     // while heartbeats keep flowing on the control stream.
@@ -1394,12 +1551,14 @@ async fn pictures_and_input_flow_between_paired_devices() {
 
     // Stopping is announced to the host.
     viewer.manager.stop_video(session.local_id).await.unwrap();
+    assert!(!viewer.manager.is_video_active(session.local_id));
     wait_for("the stop to arrive", WAIT, || {
         host.has_event(
             |e| matches!(e, SessionEvent::VideoStopped { local_id } if *local_id == incoming),
         )
     })
     .await;
+    assert!(!host.manager.is_video_active(incoming));
 }
 
 #[tokio::test]
@@ -1580,6 +1739,107 @@ async fn clipboard_text_flows_both_ways_and_needs_its_permission() {
             .state
             .is_active()
     );
+}
+
+#[tokio::test]
+async fn microphone_tunnel_requires_an_active_authorized_view_and_stops_with_video() {
+    use tsremote_protocol::message::{AudioOutput, MicrophoneCommand, MicrophoneState};
+    let host = Node::start("microphone-host");
+    let viewer = Node::start("microphone-viewer");
+    let session = viewer.pair_with(&host).await;
+    wait_for("incoming microphone session", WAIT, || {
+        !host.manager.sessions().is_empty()
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+    viewer
+        .manager
+        .configure_microphone(session.local_id, MicrophoneCommand::ListOutputs)
+        .await
+        .unwrap();
+    wait_for("microphone refusal before viewing", WAIT, || viewer.has_event(|event| matches!(event, SessionEvent::MicrophoneState { state, .. } if state.error.is_some()))).await;
+    assert!(!host.has_event(|event| matches!(event, SessionEvent::MicrophoneConfigure { .. })));
+
+    viewer
+        .manager
+        .request_video(session.local_id, video_request())
+        .await
+        .unwrap();
+    wait_for("active remote view", WAIT, || {
+        host.has_event(|event| matches!(event, SessionEvent::VideoRequested { .. }))
+    })
+    .await;
+    let command = MicrophoneCommand::Start {
+        output_device: "existing-virtual-cable".into(),
+    };
+    viewer
+        .manager
+        .configure_microphone(session.local_id, command.clone())
+        .await
+        .unwrap();
+    wait_for("explicit selected microphone output", WAIT, || host.has_event(|event| matches!(event, SessionEvent::MicrophoneConfigure { local_id, command: received } if *local_id == incoming && *received == command))).await;
+    let state = MicrophoneState {
+        outputs: vec![AudioOutput {
+            id: "existing-virtual-cable".into(),
+            name: "Existing virtual cable".into(),
+        }],
+        active_output: Some("existing-virtual-cable".into()),
+        error: None,
+    };
+    host.manager
+        .send_microphone_state(incoming, state.clone())
+        .await
+        .unwrap();
+    wait_for("microphone route confirmation", WAIT, || viewer.has_event(|event| matches!(event, SessionEvent::MicrophoneState { state: received, .. } if *received == state))).await;
+    let sender = viewer.manager.microphone_sender(session.local_id).unwrap();
+    sender.send(vec![1, 2, 3]).await.unwrap();
+    wait_for("microphone datagram at the host", WAIT, || host.has_event(|event| matches!(event, SessionEvent::MicrophoneFrame { local_id, data, .. } if *local_id == incoming && data == &[1, 2, 3]))).await;
+    // The host cannot use this channel to send microphone data back to its controller.
+    host.manager
+        .microphone_sender(incoming)
+        .unwrap()
+        .send(vec![7, 8, 9])
+        .await
+        .unwrap();
+    viewer.manager.stop_video(session.local_id).await.unwrap();
+    wait_for("video stopped before late voice packet", WAIT, || {
+        host.has_event(|event| matches!(event, SessionEvent::VideoStopped { .. }))
+    })
+    .await;
+    sender.send(vec![4, 5, 6]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!host.has_event(
+        |event| matches!(event, SessionEvent::MicrophoneFrame { data, .. } if data == &[4, 5, 6])
+    ));
+    assert!(!viewer.has_event(|event| matches!(event, SessionEvent::MicrophoneFrame { .. })));
+
+    viewer.manager.close(session.local_id).await.unwrap();
+    wait_for("closed microphone session", WAIT, || {
+        host.manager.sessions().is_empty()
+    })
+    .await;
+    host.trust
+        .set_permissions(
+            &viewer.id(),
+            Permissions::INCOMING_SESSION | Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT,
+        )
+        .unwrap();
+    let restricted = viewer
+        .manager
+        .connect(viewer.request(host.addr, Some(host.id())))
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .request_video(restricted.local_id, video_request())
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .configure_microphone(restricted.local_id, MicrophoneCommand::ListOutputs)
+        .await
+        .unwrap();
+    wait_for("microphone refusal without audio permission", WAIT, || viewer.has_event(|event| matches!(event, SessionEvent::MicrophoneState { local_id, state } if *local_id == restricted.local_id && state.error.is_some()))).await;
 }
 
 /// Collects one incoming file the way an application would.
@@ -1939,5 +2199,257 @@ async fn only_the_viewer_is_told_about_the_screen() {
             .unwrap()
             .state
             .is_active()
+    );
+}
+
+#[tokio::test]
+async fn desktop_settings_require_an_active_authorized_remote_view() {
+    use tsremote_protocol::message::{DesktopConfigure, DesktopMode, DesktopState};
+    let host = Node::start("desktop-host");
+    let viewer = Node::start("desktop-viewer");
+    let session = viewer.pair_with(&host).await;
+    wait_for("the incoming desktop session", WAIT, || {
+        host.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+    let security = tsremote_protocol::message::SecurityConfigure { lock_on_end: true };
+    let host_devices = tsremote_protocol::message::HostDevicesConfigure {
+        mute_speakers: Some(true),
+        virtual_display: None,
+        disable_virtual_display: false,
+    };
+    assert_eq!(
+        viewer
+            .manager
+            .configure_host_devices(session.local_id, host_devices.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    assert_eq!(
+        viewer
+            .manager
+            .configure_security(session.local_id, security)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    let request = DesktopConfigure {
+        display: 0,
+        restore_mode: false,
+        mode: Some(DesktopMode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        }),
+        prevent_sleep: true,
+    };
+    assert_eq!(
+        viewer
+            .manager
+            .configure_desktop(session.local_id, request.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    viewer
+        .manager
+        .request_video(
+            session.local_id,
+            VideoRequest {
+                display: 0,
+                max_width: 1280,
+                fps: 30,
+                bitrate_kbps: 4000,
+                keyframe: true,
+            },
+        )
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .configure_desktop(session.local_id, request.clone())
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .configure_security(session.local_id, security)
+        .await
+        .unwrap();
+    wait_for("the authorized security policy", WAIT, || {
+        host.has_event(|e| matches!(e, SessionEvent::SecurityConfigure { local_id, request } if *local_id == incoming && *request == security))
+    }).await;
+    let security_state = tsremote_protocol::message::SecurityState { lock_on_end: true };
+    host.manager
+        .send_security_state(incoming, security_state)
+        .await
+        .unwrap();
+    wait_for("the security policy read-back", WAIT, || {
+        viewer.has_event(|e| matches!(e, SessionEvent::SecurityState { local_id, state } if *local_id == session.local_id && *state == security_state))
+    }).await;
+    viewer
+        .manager
+        .configure_host_devices(session.local_id, host_devices.clone())
+        .await
+        .unwrap();
+    wait_for("the authorized host devices request", WAIT, || {
+        host.has_event(|e| matches!(e, SessionEvent::HostDevicesConfigure { local_id, request } if *local_id == incoming && *request == host_devices))
+    }).await;
+    let devices_state = tsremote_protocol::message::HostDevicesState {
+        speakers_muted: true,
+        mute_active: true,
+        virtual_display: None,
+        virtual_display_available: false,
+        virtual_display_reason: Some("Signed driver required".into()),
+    };
+    host.manager
+        .send_host_devices_state(incoming, devices_state.clone())
+        .await
+        .unwrap();
+    wait_for("the host devices read-back", WAIT, || {
+        viewer.has_event(|e| matches!(e, SessionEvent::HostDevicesState { local_id, state } if *local_id == session.local_id && *state == devices_state))
+    }).await;
+    assert_eq!(
+        host.manager
+            .configure_host_devices(incoming, host_devices.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    assert_eq!(
+        host.manager
+            .configure_security(incoming, security)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    wait_for("the authorized desktop request", WAIT, || {
+        host.has_event(|e| matches!(e, SessionEvent::DesktopConfigure { local_id, request: got } if *local_id == incoming && *got == request))
+    }).await;
+    let state = DesktopState {
+        display: 0,
+        current: request.mode.unwrap(),
+        supported: vec![request.mode.unwrap()],
+        changed: true,
+        prevent_sleep: true,
+    };
+    host.manager
+        .send_desktop_state(incoming, state.clone())
+        .await
+        .unwrap();
+    wait_for("the desktop state read-back", WAIT, || {
+        viewer.has_event(|e| matches!(e, SessionEvent::DesktopState { local_id, state: got } if *local_id == session.local_id && *got == state))
+    }).await;
+    // The controlled device cannot change its controller's display.
+    assert!(
+        host.manager
+            .configure_desktop(incoming, request.clone())
+            .await
+            .is_err()
+    );
+    viewer
+        .manager
+        .send_desktop_state(session.local_id, state)
+        .await
+        .unwrap();
+    viewer.manager.stop_video(session.local_id).await.unwrap();
+    assert_eq!(
+        viewer
+            .manager
+            .configure_host_devices(session.local_id, host_devices.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    assert_eq!(
+        viewer
+            .manager
+            .configure_security(session.local_id, security)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    assert!(
+        viewer
+            .manager
+            .configure_desktop(session.local_id, request)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!host.has_event(|e| matches!(e, SessionEvent::DesktopState { .. })));
+
+    viewer.manager.close(session.local_id).await.unwrap();
+    wait_for("the desktop session to close", WAIT, || {
+        host.manager.sessions().is_empty()
+    })
+    .await;
+    host.trust
+        .set_permissions(
+            &viewer.id(),
+            Permissions::INCOMING_SESSION | Permissions::VIEW_SCREEN,
+        )
+        .unwrap();
+    let limited = viewer
+        .manager
+        .connect(viewer.request(host.addr, Some(host.id())))
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .request_video(
+            limited.local_id,
+            VideoRequest {
+                display: 0,
+                max_width: 1280,
+                fps: 30,
+                bitrate_kbps: 4000,
+                keyframe: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer
+            .manager
+            .configure_desktop(
+                limited.local_id,
+                DesktopConfigure {
+                    display: 0,
+                    mode: None,
+                    restore_mode: false,
+                    prevent_sleep: true
+                }
+            )
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::PermissionDenied
+    );
+    assert_eq!(
+        viewer
+            .manager
+            .configure_security(limited.local_id, security)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::PermissionDenied
+    );
+    assert_eq!(
+        viewer
+            .manager
+            .configure_host_devices(limited.local_id, host_devices)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::PermissionDenied
     );
 }

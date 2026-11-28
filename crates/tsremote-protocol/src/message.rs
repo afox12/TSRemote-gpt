@@ -45,8 +45,16 @@ pub enum MessageType {
     VideoPacket = 0x0101,
     VideoStop = 0x0102,
     ScreenInfo = 0x0103,
+    DesktopConfigure = 0x0104,
+    DesktopState = 0x0105,
+    SecurityConfigure = 0x0106,
+    SecurityState = 0x0107,
+    HostDevicesConfigure = 0x0108,
+    HostDevicesState = 0x0109,
     InputEvents = 0x0110,
     AudioRequest = 0x0120,
+    MicrophoneConfigure = 0x0121,
+    MicrophoneState = 0x0122,
     Clipboard = 0x0130,
     FileOffer = 0x0140,
     FileChunk = 0x0141,
@@ -71,7 +79,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 26] = [
+    pub const ALL: [MessageType; 34] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -90,8 +98,16 @@ impl MessageType {
         MessageType::VideoPacket,
         MessageType::VideoStop,
         MessageType::ScreenInfo,
+        MessageType::DesktopConfigure,
+        MessageType::DesktopState,
+        MessageType::SecurityConfigure,
+        MessageType::SecurityState,
+        MessageType::HostDevicesConfigure,
+        MessageType::HostDevicesState,
         MessageType::InputEvents,
         MessageType::AudioRequest,
+        MessageType::MicrophoneConfigure,
+        MessageType::MicrophoneState,
         MessageType::Clipboard,
         MessageType::FileOffer,
         MessageType::FileChunk,
@@ -124,8 +140,16 @@ impl MessageType {
             MessageType::VideoPacket => "VideoPacket",
             MessageType::VideoStop => "VideoStop",
             MessageType::ScreenInfo => "ScreenInfo",
+            MessageType::DesktopConfigure => "DesktopConfigure",
+            MessageType::DesktopState => "DesktopState",
+            MessageType::SecurityConfigure => "SecurityConfigure",
+            MessageType::SecurityState => "SecurityState",
+            MessageType::HostDevicesConfigure => "HostDevicesConfigure",
+            MessageType::HostDevicesState => "HostDevicesState",
             MessageType::InputEvents => "InputEvents",
             MessageType::AudioRequest => "AudioRequest",
+            MessageType::MicrophoneConfigure => "MicrophoneConfigure",
+            MessageType::MicrophoneState => "MicrophoneState",
             MessageType::Clipboard => "Clipboard",
             MessageType::FileOffer => "FileOffer",
             MessageType::FileChunk => "FileChunk",
@@ -140,6 +164,7 @@ impl MessageType {
         match self {
             MessageType::Heartbeat | MessageType::HeartbeatResponse => MAX_SMALL_PAYLOAD,
             MessageType::Text | MessageType::InputEvents => MAX_CONTROL_PAYLOAD,
+            MessageType::MicrophoneState | MessageType::DesktopState => MAX_CONTROL_PAYLOAD,
             MessageType::VideoPacket => MAX_VIDEO_PAYLOAD,
             MessageType::Clipboard => MAX_CLIPBOARD_PAYLOAD,
             MessageType::FileChunk => MAX_FILE_CHUNK_PAYLOAD,
@@ -322,13 +347,91 @@ pub struct VideoRequest {
     /// Index of the display to share (0 = primary).
     pub display: u8,
     /// Pictures wider than this are shrunk by an integer factor.
+    /// Zero preserves the original display size; other values must be at least 320.
     pub max_width: u16,
-    /// Frame rate limit (1-60).
+    /// Frame rate limit (1-144). Actual cadence depends on capture and encoding.
     pub fps: u8,
     /// Target bit rate in kbit/s.
     pub bitrate_kbps: u32,
     /// Start with (or insert) a picture that decodes on its own.
     pub keyframe: bool,
+}
+
+/// Actual Windows display mode, separate from encoded picture size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DesktopMode {
+    pub width: u32,
+    pub height: u32,
+    /// Zero in a request preserves the current refresh rate when supported.
+    pub refresh_hz: u32,
+}
+
+impl DesktopMode {
+    pub fn is_valid(self) -> bool {
+        (320..=16384).contains(&self.width)
+            && (200..=16384).contains(&self.height)
+            && self.refresh_hz <= 1000
+    }
+}
+
+/// TSRP 1.1 capability-gated request. Without a mode only power is changed,
+/// unless restore_mode explicitly asks to restore the pre-session mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopConfigure {
+    pub display: u8,
+    pub mode: Option<DesktopMode>,
+    #[serde(default)]
+    pub restore_mode: bool,
+    pub prevent_sleep: bool,
+}
+
+/// Actual mode read back after a request, with the display's supported modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopState {
+    pub display: u8,
+    pub current: DesktopMode,
+    pub supported: Vec<DesktopMode>,
+    pub changed: bool,
+    pub prevent_sleep: bool,
+}
+
+/// Capability-gated security policy scoped to one active screen sharing session.
+/// Separate message types keep the existing desktop-mode wire layout stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityConfigure {
+    pub lock_on_end: bool,
+}
+
+/// Security policy actually accepted by the controlled desktop agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityState {
+    pub lock_on_end: bool,
+}
+
+/// TSRP 1.3, capability gated. Omitted fields leave that host setting alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDevicesConfigure {
+    pub mute_speakers: Option<bool>,
+    pub virtual_display: Option<DesktopMode>,
+    pub disable_virtual_display: bool,
+}
+
+/// Read-back from the desktop agent; unsupported drivers are reported explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDevicesState {
+    pub speakers_muted: bool,
+    pub mute_active: bool,
+    pub virtual_display: Option<DesktopMode>,
+    pub virtual_display_available: bool,
+    pub virtual_display_reason: Option<String>,
+}
+
+impl VideoRequest {
+    pub const MAX_FPS: u8 = 144;
+    /// Bounds of the encoder's UINT32 bit/s representation. No product-level
+    /// 50 Mbit/s cap is imposed. Both ends must support the requested rate.
+    pub const MIN_BITRATE_KBPS: u32 = 200;
+    pub const MAX_BITRATE_KBPS: u32 = u32::MAX / 1000;
 }
 
 /// One encoded picture, sent on the video stream of the session.
@@ -381,6 +484,28 @@ pub struct InputEvents {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioRequest {
     pub enabled: bool,
+}
+
+/// Explicitly routes the controller's microphone to an already installed
+/// render endpoint (normally the input of a virtual audio cable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MicrophoneCommand {
+    ListOutputs,
+    Start { output_device: String },
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioOutput {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MicrophoneState {
+    pub outputs: Vec<AudioOutput>,
+    pub active_output: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Text copied on one device, for the clipboard of the other. Exchanged
@@ -507,8 +632,16 @@ pub enum Message {
     VideoPacket(VideoPacket),
     VideoStop(VideoStop),
     ScreenInfo(ScreenInfo),
+    DesktopConfigure(DesktopConfigure),
+    DesktopState(DesktopState),
+    SecurityConfigure(SecurityConfigure),
+    SecurityState(SecurityState),
+    HostDevicesConfigure(HostDevicesConfigure),
+    HostDevicesState(HostDevicesState),
     InputEvents(InputEvents),
     AudioRequest(AudioRequest),
+    MicrophoneConfigure(MicrophoneCommand),
+    MicrophoneState(MicrophoneState),
     Clipboard(ClipboardData),
     FileOffer(FileOffer),
     FileChunk(FileChunk),
@@ -638,8 +771,16 @@ impl Message {
             Message::VideoPacket(_) => MessageType::VideoPacket,
             Message::VideoStop(_) => MessageType::VideoStop,
             Message::ScreenInfo(_) => MessageType::ScreenInfo,
+            Message::DesktopConfigure(_) => MessageType::DesktopConfigure,
+            Message::DesktopState(_) => MessageType::DesktopState,
+            Message::SecurityConfigure(_) => MessageType::SecurityConfigure,
+            Message::SecurityState(_) => MessageType::SecurityState,
+            Message::HostDevicesConfigure(_) => MessageType::HostDevicesConfigure,
+            Message::HostDevicesState(_) => MessageType::HostDevicesState,
             Message::InputEvents(_) => MessageType::InputEvents,
             Message::AudioRequest(_) => MessageType::AudioRequest,
+            Message::MicrophoneConfigure(_) => MessageType::MicrophoneConfigure,
+            Message::MicrophoneState(_) => MessageType::MicrophoneState,
             Message::Clipboard(_) => MessageType::Clipboard,
             Message::FileOffer(_) => MessageType::FileOffer,
             Message::FileChunk(_) => MessageType::FileChunk,
@@ -702,13 +843,16 @@ impl Message {
             }
             Message::Error(m) => check_reason("message", &m.message),
             Message::VideoRequest(m) => {
-                if m.fps == 0 || m.fps > 60 {
+                if m.fps == 0 || m.fps > VideoRequest::MAX_FPS {
                     return Err(ProtocolError::InvalidField {
                         field: "fps",
-                        reason: "must be between 1 and 60",
+                        reason: "must be between 1 and 144",
                     });
                 }
-                if m.max_width < 320 || m.bitrate_kbps < 100 || m.bitrate_kbps > 100_000 {
+                if (m.max_width != 0 && m.max_width < 320)
+                    || m.bitrate_kbps < 100
+                    || m.bitrate_kbps > VideoRequest::MAX_BITRATE_KBPS
+                {
                     return Err(ProtocolError::InvalidField {
                         field: "max_width / bitrate_kbps",
                         reason: "out of range",
@@ -736,6 +880,32 @@ impl Message {
                 }
                 Ok(())
             }
+            Message::MicrophoneConfigure(command) => {
+                if let MicrophoneCommand::Start { output_device } = command {
+                    check_len("output device", output_device.len(), 1024)?;
+                    if output_device.is_empty() || output_device.contains('\0') {
+                        return Err(ProtocolError::InvalidField {
+                            field: "output device",
+                            reason: "empty or contains NUL",
+                        });
+                    }
+                }
+                Ok(())
+            }
+            Message::MicrophoneState(state) => {
+                check_len("audio outputs", state.outputs.len(), 16)?;
+                for output in &state.outputs {
+                    check_len("output id", output.id.len(), 1024)?;
+                    check_len("output name", output.name.len(), 1536)?;
+                }
+                if let Some(id) = &state.active_output {
+                    check_len("active output", id.len(), 1024)?;
+                }
+                if let Some(error) = &state.error {
+                    check_reason("microphone error", error)?;
+                }
+                Ok(())
+            }
             Message::FileOffer(m) => {
                 if !is_safe_file_name(&m.name) {
                     return Err(ProtocolError::InvalidField {
@@ -757,6 +927,31 @@ impl Message {
             }
             Message::FileResult(m) => check_reason("message", &m.message),
             Message::ScreenInfo(m) => check_len("displays", m.displays.len(), MAX_DISPLAYS),
+            Message::DesktopConfigure(m) => {
+                if m.mode.is_some_and(|mode| !mode.is_valid())
+                    || (m.restore_mode && m.mode.is_some())
+                {
+                    return Err(ProtocolError::InvalidField {
+                        field: "desktop mode",
+                        reason: "out of range",
+                    });
+                }
+                Ok(())
+            }
+            Message::DesktopState(m) => {
+                check_len(
+                    "display modes",
+                    m.supported.len(),
+                    crate::limits::MAX_DESKTOP_MODES,
+                )?;
+                if !m.current.is_valid() || m.supported.iter().any(|mode| !mode.is_valid()) {
+                    return Err(ProtocolError::InvalidField {
+                        field: "desktop mode",
+                        reason: "out of range",
+                    });
+                }
+                Ok(())
+            }
             Message::InputEvents(m) => {
                 check_len("events", m.events.len(), MAX_EVENTS)?;
                 if m.events.is_empty() || !m.events.iter().all(InputEvent::is_valid) {
@@ -767,12 +962,37 @@ impl Message {
                 }
                 Ok(())
             }
+            Message::HostDevicesConfigure(m) => {
+                if m.virtual_display.is_some_and(|mode| !mode.is_valid())
+                    || (m.disable_virtual_display && m.virtual_display.is_some())
+                {
+                    return Err(ProtocolError::InvalidField {
+                        field: "virtual display",
+                        reason: "invalid or conflicting mode",
+                    });
+                }
+                Ok(())
+            }
+            Message::HostDevicesState(m) => {
+                if m.virtual_display.is_some_and(|mode| !mode.is_valid()) {
+                    return Err(ProtocolError::InvalidField {
+                        field: "virtual display",
+                        reason: "out of range",
+                    });
+                }
+                if let Some(reason) = &m.virtual_display_reason {
+                    check_reason("virtual display reason", reason)?;
+                }
+                Ok(())
+            }
             Message::AuthRequest(_)
             | Message::AuthResponse(_)
             | Message::PairConfirm(_)
             | Message::PairComplete(_)
             | Message::VideoStop(_)
             | Message::AudioRequest(_)
+            | Message::SecurityConfigure(_)
+            | Message::SecurityState(_)
             | Message::FileEnd(_)
             | Message::Heartbeat(_)
             | Message::HeartbeatResponse(_) => Ok(()),
@@ -801,8 +1021,16 @@ impl Message {
             Message::VideoPacket(m) => encode_body(m),
             Message::VideoStop(m) => encode_body(m),
             Message::ScreenInfo(m) => encode_body(m),
+            Message::DesktopConfigure(m) => encode_body(m),
+            Message::DesktopState(m) => encode_body(m),
+            Message::SecurityConfigure(m) => encode_body(m),
+            Message::SecurityState(m) => encode_body(m),
+            Message::HostDevicesConfigure(m) => encode_body(m),
+            Message::HostDevicesState(m) => encode_body(m),
             Message::InputEvents(m) => encode_body(m),
             Message::AudioRequest(m) => encode_body(m),
+            Message::MicrophoneConfigure(m) => encode_body(m),
+            Message::MicrophoneState(m) => encode_body(m),
             Message::Clipboard(m) => encode_body(m),
             Message::FileOffer(m) => encode_body(m),
             Message::FileChunk(m) => encode_body(m),
@@ -848,8 +1076,16 @@ impl Message {
             MessageType::VideoPacket => Message::VideoPacket(decode_body(body)?),
             MessageType::VideoStop => Message::VideoStop(decode_body(body)?),
             MessageType::ScreenInfo => Message::ScreenInfo(decode_body(body)?),
+            MessageType::DesktopConfigure => Message::DesktopConfigure(decode_body(body)?),
+            MessageType::DesktopState => Message::DesktopState(decode_body(body)?),
+            MessageType::SecurityConfigure => Message::SecurityConfigure(decode_body(body)?),
+            MessageType::SecurityState => Message::SecurityState(decode_body(body)?),
+            MessageType::HostDevicesConfigure => Message::HostDevicesConfigure(decode_body(body)?),
+            MessageType::HostDevicesState => Message::HostDevicesState(decode_body(body)?),
             MessageType::InputEvents => Message::InputEvents(decode_body(body)?),
             MessageType::AudioRequest => Message::AudioRequest(decode_body(body)?),
+            MessageType::MicrophoneConfigure => Message::MicrophoneConfigure(decode_body(body)?),
+            MessageType::MicrophoneState => Message::MicrophoneState(decode_body(body)?),
             MessageType::Clipboard => Message::Clipboard(decode_body(body)?),
             MessageType::FileOffer => Message::FileOffer(decode_body(body)?),
             MessageType::FileChunk => Message::FileChunk(decode_body(body)?),
@@ -865,6 +1101,84 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn video_request(max_width: u16) -> VideoRequest {
+        VideoRequest {
+            display: 0,
+            max_width,
+            fps: 30,
+            bitrate_kbps: 20_000,
+            keyframe: true,
+        }
+    }
+
+    #[test]
+    fn video_request_original_size_and_supported_widths_round_trip() {
+        for width in [0, 320, 1280, 1920, 2560, u16::MAX] {
+            let message = Message::VideoRequest(video_request(width));
+            let body = message.encode_body().unwrap();
+            assert_eq!(
+                Message::decode_body(MessageType::VideoRequest, &body).unwrap(),
+                message,
+                "max_width={width}"
+            );
+        }
+    }
+
+    #[test]
+    fn video_bitrate_has_no_fifty_megabit_product_cap() {
+        for bitrate_kbps in [50_001, 100_001, 500_000, VideoRequest::MAX_BITRATE_KBPS] {
+            let message = Message::VideoRequest(VideoRequest {
+                bitrate_kbps,
+                ..video_request(0)
+            });
+            let body = message.encode_body().unwrap();
+            assert_eq!(
+                Message::decode_body(MessageType::VideoRequest, &body).unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn video_request_nonzero_widths_below_minimum_are_refused_in_both_directions() {
+        for width in 1..320 {
+            let request = video_request(width);
+            assert!(Message::VideoRequest(request).encode_body().is_err());
+            // Simulate an untrusted peer that serializes without validation.
+            let body = encode_body(&request).unwrap();
+            assert!(Message::decode_body(MessageType::VideoRequest, &body).is_err());
+        }
+    }
+
+    #[test]
+    fn video_request_all_viewer_frame_rates_round_trip() {
+        for fps in [30, 60, 90, 144] {
+            let message = Message::VideoRequest(VideoRequest {
+                fps,
+                ..video_request(0)
+            });
+            let body = message.encode_body().unwrap();
+            assert_eq!(
+                Message::decode_body(MessageType::VideoRequest, &body).unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn video_request_original_size_still_checks_frame_rate_and_bitrate_limits() {
+        for (fps, bitrate_kbps) in [(0, 20_000), (145, 20_000), (30, 99), (30, u32::MAX)] {
+            let request = VideoRequest {
+                fps,
+                bitrate_kbps,
+                ..video_request(0)
+            };
+            assert!(Message::VideoRequest(request).encode_body().is_err());
+            let body = encode_body(&request).unwrap();
+            assert!(Message::decode_body(MessageType::VideoRequest, &body).is_err());
+        }
+    }
 
     #[test]
     fn file_names_that_could_leave_the_download_folder_are_refused() {
@@ -923,6 +1237,48 @@ mod tests {
     }
 
     #[test]
+    fn desktop_power_only_and_restore_are_distinct_validated_requests() {
+        let mode = DesktopMode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 0,
+        };
+        for (mode, restore_mode) in [(None, false), (None, true), (Some(mode), false)] {
+            let message = Message::DesktopConfigure(DesktopConfigure {
+                display: 0,
+                mode,
+                restore_mode,
+                prevent_sleep: true,
+            });
+            let encoded = message.encode_body().unwrap();
+            assert_eq!(
+                Message::decode_body(MessageType::DesktopConfigure, &encoded).unwrap(),
+                message
+            );
+        }
+        assert!(
+            Message::DesktopConfigure(DesktopConfigure {
+                display: 0,
+                mode: Some(mode),
+                restore_mode: true,
+                prevent_sleep: false
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            Message::DesktopConfigure(DesktopConfigure {
+                display: 0,
+                mode: Some(DesktopMode { width: 0, ..mode }),
+                restore_mode: false,
+                prevent_sleep: false
+            })
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn reserved_and_unknown_types_are_distinguished() {
         for (code, _) in reserved::ALL {
             assert_eq!(
@@ -938,6 +1294,83 @@ mod tests {
             MessageType::try_from(0),
             Err(ProtocolError::UnknownMessageType(0))
         );
+    }
+
+    #[test]
+    fn host_devices_have_bounded_modes_and_independent_mute_requests() {
+        let request = HostDevicesConfigure {
+            mute_speakers: Some(true),
+            virtual_display: None,
+            disable_virtual_display: false,
+        };
+        let message = Message::HostDevicesConfigure(request.clone());
+        assert_eq!(message.encode_body().unwrap(), [1, 1, 0, 0]);
+        let malformed = Message::HostDevicesConfigure(HostDevicesConfigure {
+            virtual_display: Some(DesktopMode {
+                width: 0,
+                height: 1080,
+                refresh_hz: 60,
+            }),
+            ..request.clone()
+        });
+        assert!(malformed.validate().is_err());
+        let conflicting = Message::HostDevicesConfigure(HostDevicesConfigure {
+            virtual_display: Some(DesktopMode {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            }),
+            disable_virtual_display: true,
+            ..request
+        });
+        assert!(conflicting.validate().is_err());
+        let oversized = Message::HostDevicesState(HostDevicesState {
+            speakers_muted: false,
+            mute_active: false,
+            virtual_display: None,
+            virtual_display_available: false,
+            virtual_display_reason: Some("x".repeat(MAX_REASON_BYTES + 1)),
+        });
+        assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn microphone_routing_requires_a_bounded_explicit_endpoint() {
+        for output_device in [String::new(), "id\0tail".into(), "x".repeat(1025)] {
+            assert!(
+                Message::MicrophoneConfigure(MicrophoneCommand::Start { output_device })
+                    .encode_body()
+                    .is_err()
+            );
+        }
+        for command in [
+            MicrophoneCommand::ListOutputs,
+            MicrophoneCommand::Stop,
+            MicrophoneCommand::Start {
+                output_device: "existing-output".into(),
+            },
+        ] {
+            let message = Message::MicrophoneConfigure(command);
+            assert_eq!(
+                Message::decode_body(
+                    MessageType::MicrophoneConfigure,
+                    &message.encode_body().unwrap()
+                )
+                .unwrap(),
+                message
+            );
+        }
+        let too_many = MicrophoneState {
+            outputs: vec![
+                AudioOutput {
+                    id: "id".into(),
+                    name: "name".into()
+                };
+                17
+            ],
+            ..Default::default()
+        };
+        assert!(Message::MicrophoneState(too_many).encode_body().is_err());
     }
 
     #[test]

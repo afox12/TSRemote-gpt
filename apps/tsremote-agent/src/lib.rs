@@ -1,7 +1,8 @@
 //! The TS Remote desktop agent.
 //!
 //! The agent runs in the interactive session of the logged-on user, with
-//! that user's rights. It is started by the TS Remote service (which lives in
+//! user rights in portable mode, or SYSTEM in installed service mode. It is
+//! started by the TS Remote service (which lives in
 //! the isolated session 0 and cannot reach any desktop) and talks to it over
 //! a named pipe.
 //!
@@ -13,7 +14,9 @@
 //! mouse events that device sends. It acts only on orders of the service,
 //! which decides who may view and control.
 
+mod desktop_settings;
 mod files;
+mod input;
 mod screen;
 mod sound;
 
@@ -35,7 +38,8 @@ use tsremote_platform::clipboard::TextWatcher;
 use tsremote_platform::display::desktop_info;
 use tsremote_platform::pipe::{self, ConnectError, server_process_id};
 use tsremote_platform::process::{
-    current_process_id, current_session_id, process_image_path, process_session_id, same_file,
+    current_process_id, current_session_id, process_image_path, process_session_id,
+    process_token_info, same_file,
 };
 use tsremote_protocol::limits::MAX_CLIPBOARD_BYTES;
 
@@ -48,10 +52,14 @@ const SERVICE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 
 /// How often the clipboard is checked for new text while the screen is shared.
 const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
+/// A busy clipboard must not keep an old remote value queued indefinitely.
+const CLIPBOARD_RETRY_LIMIT: Duration = Duration::from_secs(3);
 /// Sound frames that may wait for the pipe (about a third of a second).
 const SOUND_QUEUE: usize = 16;
 /// Encoded pictures that may wait for the pipe.
 const PICTURE_QUEUE: usize = 2;
+/// Repeated input rejection notices must not flood the pipe or log.
+const INPUT_NOTICE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Exit code used when the service refuses the agent.
 const EXIT_REJECTED: u8 = 2;
@@ -76,6 +84,130 @@ fn desktop_view() -> DesktopView {
         virtual_height: info.virtual_height,
         monitor_count: info.monitor_count,
         remote_session: info.remote_session,
+        elevated: tsremote_platform::security::is_elevated(),
+        secure_desktop: tsremote_platform::security::current_token_info()
+            .is_ok_and(|info| info.is_system()),
+    }
+}
+
+#[derive(Default)]
+struct InputNotices {
+    failure: Option<tsremote_input::InjectionFailure>,
+    last_report: Option<Instant>,
+}
+
+impl InputNotices {
+    fn report(
+        &mut self,
+        report: tsremote_input::InjectionReport,
+        notices: &mpsc::UnboundedSender<AgentMessage>,
+    ) {
+        if let Some(message) = self.update(report, Instant::now()) {
+            if let Some(failure) = report.failure {
+                tracing::warn!(
+                    ?failure,
+                    sent = report.sent,
+                    requested = report.requested,
+                    "Windows rejected remote input; local privilege confirmation may be needed"
+                );
+            } else {
+                tracing::info!("remote input is accepted again");
+            }
+            let _ = notices.send(message);
+        }
+    }
+
+    /// Reports state changes immediately, repeated failures at most once
+    /// every five seconds, and never includes the events themselves.
+    fn update(
+        &mut self,
+        report: tsremote_input::InjectionReport,
+        now: Instant,
+    ) -> Option<AgentMessage> {
+        if report.requested == 0 {
+            return None;
+        }
+        let changed = self.failure != report.failure;
+        let repeat = report.failure.is_some()
+            && self
+                .last_report
+                .is_none_or(|last| now.duration_since(last) >= INPUT_NOTICE_INTERVAL);
+        self.failure = report.failure;
+        if !changed && !repeat {
+            return None;
+        }
+        self.last_report = Some(now);
+        Some(AgentMessage::InputStatus {
+            blocked: report.failure.is_some(),
+            reason: report.failure.map(|failure| failure.message().to_owned()),
+        })
+    }
+}
+
+#[derive(Default)]
+struct PendingClipboard(Option<(String, Instant)>);
+
+impl PendingClipboard {
+    fn replace(&mut self, text: String, now: Instant) {
+        self.0 = Some((text, now + CLIPBOARD_RETRY_LIMIT));
+    }
+
+    /// True when no pending remote value remains. The caller can then
+    /// report local clipboard changes without racing a deferred write.
+    fn retry(
+        &mut self,
+        now: Instant,
+        apply: impl FnOnce(&str) -> tsremote_platform::Result<()>,
+    ) -> bool {
+        let Some((text, deadline)) = self.0.as_ref() else {
+            return true;
+        };
+        if now >= *deadline {
+            self.0 = None;
+            tracing::warn!("clipboard remained busy; discarding the pending remote update");
+            return true;
+        }
+        match apply(text) {
+            Ok(()) => {
+                self.0 = None;
+                true
+            }
+            Err(tsremote_platform::PlatformError::InvalidArgument(error)) => {
+                self.0 = None;
+                tracing::debug!(error, "invalid clipboard update was discarded");
+                true
+            }
+            Err(error) => {
+                tracing::debug!(%error, "clipboard is unavailable; retrying the latest update");
+                false
+            }
+        }
+    }
+}
+
+struct ClipboardSync {
+    watcher: TextWatcher,
+    pending: PendingClipboard,
+}
+
+impl ClipboardSync {
+    fn new() -> Self {
+        Self {
+            watcher: TextWatcher::new(MAX_CLIPBOARD_BYTES),
+            pending: PendingClipboard::default(),
+        }
+    }
+
+    fn poll(&mut self) -> Option<String> {
+        // Each access attempts OpenClipboard once: retries never sleep on
+        // the agent loop that must keep accepting StopCapture and input.
+        if !self
+            .pending
+            .retry(Instant::now(), |text| self.watcher.try_apply(text))
+        {
+            return None;
+        }
+        self.watcher.try_poll()
     }
 }
 
@@ -98,6 +230,12 @@ fn verify_server(pipe: &NamedPipeClient, expected_pid: Option<u32>) -> anyhow::R
             ensure!(
                 session == 0,
                 "the pipe server does not run as a Windows service"
+            );
+            ensure!(
+                process_token_info(pid)
+                    .context("cannot inspect the service identity")?
+                    .is_system(),
+                "the installed desktop agent requires a LocalSystem service"
             );
         }
     }
@@ -188,17 +326,37 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
         }
     });
     let shared_display = screen::SharedDisplay::default();
-    let screen = screen::ScreenShare::spawn(pictures, notices.clone(), shared_display.clone())
-        .context("cannot start the capture thread")?;
+    let journal_dir = args
+        .log_dir
+        .clone()
+        .or_else(|| {
+            AppPaths::resolve(DataScope::User, instance.as_deref())
+                .ok()
+                .map(|paths| paths.log_dir())
+        })
+        .context("cannot locate the display recovery directory")?
+        .join("display-recovery");
+    let screen = screen::ScreenShare::spawn_with_journal(
+        pictures,
+        notices.clone(),
+        shared_display.clone(),
+        journal_dir,
+    )
+    .context("cannot start the capture thread")?;
     let sound = sound::SoundShare::spawn(sound_frames).context("cannot start the sound thread")?;
+    let microphone = sound::MicrophoneSink::spawn(notices.clone())
+        .context("cannot start the microphone output thread")?;
 
     // Files other devices send to this desktop.
     let mut receiver = files::FileReceiver::default();
     // The clipboard is followed only while the screen is shared.
-    let mut clipboard: Option<TextWatcher> = None;
+    let mut clipboard: Option<ClipboardSync> = None;
     let mut clipboard_poll = tokio::time::interval(CLIPBOARD_POLL);
     let mut poll = tokio::time::interval(DESKTOP_POLL);
     let mut last_message = Instant::now();
+    let input =
+        input::InputWorker::spawn(notices.clone()).context("cannot start the input thread")?;
+    let mut input_active = false;
     loop {
         tokio::select! {
             _ = &mut writer_task => bail!("lost the connection to the service"),
@@ -209,14 +367,30 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                         let _ = notices.send(AgentMessage::Pong { nonce });
                     }
                     Ok(ServiceMessage::StartCapture { request }) => {
+                        input_active = true;
                         screen.start(request);
-                        clipboard.get_or_insert_with(|| TextWatcher::new(MAX_CLIPBOARD_BYTES));
+                        clipboard.get_or_insert_with(ClipboardSync::new);
                     }
-                    Ok(ServiceMessage::StartAudio) => sound.start(),
+                    Ok(ServiceMessage::StartAudio) => { if !microphone.is_active() { sound.start(); } },
+                    Ok(ServiceMessage::ConfigureMicrophone { command }) => {
+                        if input_active {
+                            if matches!(command, tsremote_protocol::message::MicrophoneCommand::Start { .. }) { sound.stop(); }
+                            microphone.configure(command);
+                        }
+                    }
+                    Ok(ServiceMessage::MicrophoneFrame { sequence, data }) => {
+                        if input_active { microphone.frame(sequence, data); }
+                    }
+                    Ok(ServiceMessage::ConfigureDesktop { request }) => screen.configure(request),
+                    Ok(ServiceMessage::ConfigureSecurity { request }) => screen.configure_security(request),
+                    Ok(ServiceMessage::ConfigureHostDevices { request }) => screen.configure_host_devices(request),
                     Ok(ServiceMessage::StopAudio) => sound.stop(),
                     Ok(ServiceMessage::StopCapture) => {
+                        input_active = false;
+                        input.release()?;
                         screen.stop();
                         sound.stop();
+                        microphone.stop();
                         clipboard = None;
                     }
                     Ok(ServiceMessage::FileBegin { id, name, size, from }) => {
@@ -244,20 +418,20 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                     Ok(ServiceMessage::FileAbort { id }) => receiver.abort(id),
                     Ok(ServiceMessage::SetClipboard { text }) => {
                         // Never logged: it is what the remote user copied.
-                        if let Some(watcher) = clipboard.as_mut()
-                            && let Err(e) = watcher.apply(&text)
-                        {
-                            tracing::debug!(error = %e, "cannot set the clipboard");
+                        if tsremote_platform::desktop::input_is_default().unwrap_or(false)
+                            && let Some(sync) = clipboard.as_mut() {
+                            sync.pending.replace(text, Instant::now());
+                        } else {
+                            clipboard = None;
                         }
                     }
                     Ok(ServiceMessage::Input { events }) => {
                         // Never logged: the events are what the remote user types.
                         // Pointer positions refer to the display being shared.
-                        let display = *screen::lock_display(&shared_display);
-                        match display {
-                            Some(display) => tsremote_input::inject_at(&events, display),
-                            None => tsremote_input::inject(&events),
-                        };
+                        if input_active {
+                            let display = *screen::lock_display(&shared_display);
+                            input.inject(events, display)?;
+                        }
                     }
                     Ok(ServiceMessage::State { active_sessions, peers }) => {
                         tracing::info!(active_sessions, ?peers, "service activity changed");
@@ -275,7 +449,12 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                 }
             }
             _ = clipboard_poll.tick() => {
-                if let Some(text) = clipboard.as_mut().and_then(TextWatcher::poll) {
+                if !tsremote_platform::desktop::input_is_default().unwrap_or(false) {
+                    clipboard = None;
+                } else if input_active && clipboard.is_none() {
+                    clipboard = Some(ClipboardSync::new());
+                }
+                if let Some(text) = clipboard.as_mut().and_then(ClipboardSync::poll) {
                     let _ = notices.send(AgentMessage::Clipboard { text });
                 }
             }
@@ -332,5 +511,84 @@ pub fn run(args: AgentArgs, instance: Option<String>) -> ExitCode {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod input_notice_tests {
+    use super::*;
+    use tsremote_input::{InjectionFailure, InjectionReport};
+
+    #[test]
+    fn input_rejection_is_throttled_and_recovery_is_immediate() {
+        let now = Instant::now();
+        let mut notices = InputNotices::default();
+        let rejected = InjectionReport {
+            requested: 2,
+            sent: 0,
+            failure: Some(InjectionFailure::HigherIntegrityForeground),
+        };
+        assert!(matches!(
+            notices.update(rejected, now),
+            Some(AgentMessage::InputStatus { blocked: true, .. })
+        ));
+        assert!(
+            notices
+                .update(rejected, now + Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(
+            notices
+                .update(rejected, now + INPUT_NOTICE_INTERVAL)
+                .is_some()
+        );
+        let accepted = InjectionReport {
+            requested: 2,
+            sent: 2,
+            failure: None,
+        };
+        assert!(matches!(
+            notices.update(accepted, now + INPUT_NOTICE_INTERVAL),
+            Some(AgentMessage::InputStatus {
+                blocked: false,
+                reason: None
+            })
+        ));
+        assert!(
+            notices
+                .update(accepted, now + INPUT_NOTICE_INTERVAL)
+                .is_none()
+        );
+        let empty = InjectionReport {
+            requested: 0,
+            sent: 0,
+            failure: None,
+        };
+        assert!(notices.update(empty, now + INPUT_NOTICE_INTERVAL).is_none());
+    }
+
+    #[test]
+    fn clipboard_retries_only_the_latest_update_and_expires_without_another_write() {
+        let now = Instant::now();
+        let mut pending = PendingClipboard::default();
+        pending.replace("old value".into(), now);
+        assert!(!pending.retry(now, |text| {
+            assert_eq!(text, "old value");
+            Err(tsremote_platform::PlatformError::Timeout(
+                "clipboard busy".into(),
+            ))
+        }));
+        pending.replace("latest value".into(), now + Duration::from_secs(1));
+        assert!(pending.retry(now + CLIPBOARD_RETRY_LIMIT, |text| {
+            assert_eq!(text, "latest value");
+            Ok(())
+        }));
+        assert!(pending.retry(now + CLIPBOARD_RETRY_LIMIT, |_| {
+            panic!("a completed update must not be written twice")
+        }));
+        pending.replace("expired value".into(), now);
+        assert!(pending.retry(now + CLIPBOARD_RETRY_LIMIT, |_| {
+            panic!("an expired update must not change the clipboard")
+        }));
     }
 }

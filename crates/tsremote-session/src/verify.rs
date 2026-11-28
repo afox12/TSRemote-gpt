@@ -44,10 +44,26 @@ impl<P> TailscaleNodeVerifier<P> {
 impl<P: TailscaleProvider> NodeVerifier for TailscaleNodeVerifier<P> {
     async fn verify(&self, addr: IpAddr) -> Result<Option<NodeInfo>, String> {
         match self.provider.whois(addr).await {
-            Ok(Some(info)) => Ok(Some(NodeInfo {
-                stable_id: info.stable_id,
-                name: info.name,
-            })),
+            Ok(Some(info)) => {
+                // whois alone may describe a shared or stale node. Require
+                // its direct address to occur in the current peer map too.
+                let snapshot = self
+                    .provider
+                    .status_for_authorization()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let current = snapshot.backend.is_running()
+                    && !info.stable_id.is_empty()
+                    && snapshot.peers.iter().any(|peer| {
+                        peer.stable_id == info.stable_id
+                            && peer.addresses.contains(&addr)
+                            && !peer.key_expired
+                    });
+                Ok(current.then_some(NodeInfo {
+                    stable_id: info.stable_id,
+                    name: info.name,
+                }))
+            }
             Ok(None) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -96,6 +112,23 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        provider.update(|snapshot| snapshot.peers[0].key_expired = true);
+        assert!(
+            verifier
+                .verify("100.64.0.2".parse().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        provider.update(|snapshot| snapshot.peers[0].key_expired = false);
+        assert!(
+            verifier
+                .verify("100.64.0.1".parse().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "the local node is not a remote tailnet peer"
         );
 
         provider.set(Err(TailscaleError::ServiceNotRunning("stopped".into())));

@@ -14,7 +14,7 @@ use tsremote_core::timeutil::unix_now_secs;
 use tsremote_core::{DeviceId, SessionId};
 use tsremote_network::{Connector, IncomingConnection, PeerConnection};
 use tsremote_protocol::input::InputEvent;
-use tsremote_protocol::limits::MAX_TEXT_BYTES;
+use tsremote_protocol::limits::{MAX_REASON_BYTES, MAX_TEXT_BYTES};
 use tsremote_protocol::message::{
     AudioRequest, ClipboardData, FileOffer, InputEvents, ScreenInfo, VideoPacket, VideoRequest,
     VideoStop,
@@ -375,10 +375,30 @@ impl Inner {
                         .await);
                 }
             };
+            if self.settings.require_tailscale_identity {
+                let current = self.verifier.verify(connection.remote_address().ip()).await;
+                if !matches!(current, Ok(Some(ref node)) if auth.node.as_ref()
+                    .is_some_and(|authenticated| authenticated.stable_id == node.stable_id))
+                {
+                    return Err(channel
+                        .reject(
+                            connection,
+                            ErrorCode::TAILSCALE_IDENTITY,
+                            "the Tailscale node is no longer authorized",
+                        )
+                        .await);
+                }
+            }
             // Authorization: being paired is not enough, the device needs the
             // right to open sessions here. Checked for resumed sessions too,
             // so a permission change takes effect on the next reconnect.
-            if !auth.permissions.contains(Permissions::INCOMING_SESSION) {
+            if !auth.permissions.contains(Permissions::INCOMING_SESSION)
+                || (self.settings.require_tailscale_identity
+                    && auth
+                        .node
+                        .as_ref()
+                        .is_none_or(|node| !self.trust.tailnet_allowed(&node.stable_id)))
+            {
                 return Err(channel
                     .reject(
                         connection,
@@ -423,6 +443,7 @@ impl Inner {
             };
 
             let token = attached.entry.with(|state| {
+                state.peer_capabilities = auth.peer.capabilities;
                 let info = &mut state.info;
                 info.peer_device_id = auth.peer.device_id;
                 info.peer_name = auth.peer.name.clone();
@@ -620,6 +641,30 @@ impl Inner {
         let connection = connector
             .connect(&self.identity, request.remote, request.expected_device)
             .await?;
+        if self.settings.require_tailscale_identity {
+            let actual = self
+                .verifier
+                .verify(connection.remote_address().ip())
+                .await
+                .map_err(|_| {
+                    SessionError::new(
+                        FailureKind::TailscaleIdentity,
+                        "the target Tailscale identity could not be verified",
+                    )
+                })?;
+            if actual.as_ref().is_none_or(|node| {
+                request
+                    .node
+                    .as_ref()
+                    .is_none_or(|expected| node.stable_id != expected.stable_id)
+            }) {
+                connection.close(close_code::UNAUTHORIZED, "tailscale identity");
+                return Err(SessionError::new(
+                    FailureKind::TailscaleIdentity,
+                    "the remote address is not the expected current Tailscale node",
+                ));
+            }
+        }
         let handshake = async {
             let (writer, reader) = connection.open_control().await?;
             let mut channel = Channel { writer, reader };
@@ -687,7 +732,7 @@ impl Inner {
                             Some(Command::SendText { reply, .. }) => {
                                 let _ = reply.send(Err(not_connected()));
                             }
-                            Some(Command::Send { reply, .. }) => {
+                            Some(Command::Send { reply, .. } | Command::Notice { reply, .. }) => {
                                 let _ = reply.send(Err(not_connected()));
                             }
                         },
@@ -729,6 +774,7 @@ impl Inner {
                         token: outcome.accept.resume_token,
                     });
                     entry.with(|state| {
+                        state.peer_capabilities = outcome.server.capabilities;
                         let info = &mut state.info;
                         info.session_id = outcome.session_id;
                         info.peer_device_id = outcome.server.device_id;
@@ -830,7 +876,7 @@ impl Inner {
                         Some(Command::SendText { reply, .. }) => {
                             let _ = reply.send(Err(not_connected()));
                         }
-                        Some(Command::Send { reply, .. }) => {
+                        Some(Command::Send { reply, .. } | Command::Notice { reply, .. }) => {
                             let _ = reply.send(Err(not_connected()));
                         }
                     },
@@ -960,6 +1006,14 @@ impl SessionManager {
         self.inner.table().get(&local_id).map(|e| Inner::info_of(e))
     }
 
+    /// Current screen ownership, used to reject delayed notifications after
+    /// stop/disconnect. A queued event alone is not proof of an active view.
+    pub fn is_video_active(&self, local_id: u64) -> bool {
+        self.inner.table().get(&local_id).is_some_and(|entry| {
+            entry.with(|state| state.video_active && state.info.state.is_active())
+        })
+    }
+
     fn entry(&self, local_id: u64) -> Result<Arc<Entry>, SessionError> {
         self.inner.table().get(&local_id).cloned().ok_or_else(|| {
             SessionError::new(
@@ -1005,6 +1059,29 @@ impl SessionManager {
         answer.await.unwrap_or_else(|_| Err(not_connected()))
     }
 
+    /// Sends a non-fatal diagnostic to one authenticated session. It does
+    /// not broadcast, grant permissions, or end the session. The application
+    /// must select the authorised recipient and must not include secrets or
+    /// input contents. Existing TSRP Error messages carry the notice.
+    pub async fn send_notice(&self, local_id: u64, message: String) -> Result<(), SessionError> {
+        if message.len() > MAX_REASON_BYTES {
+            return Err(SessionError::new(
+                FailureKind::InvalidRequest,
+                format!("the notice is longer than {MAX_REASON_BYTES} bytes"),
+            ));
+        }
+        let entry = self.entry(local_id)?;
+        let Some(control) = entry.with(|state| state.control.clone()) else {
+            return Err(not_connected());
+        };
+        let (reply, answer) = oneshot::channel();
+        control
+            .send(Command::Notice { message, reply })
+            .await
+            .map_err(|_| not_connected())?;
+        answer.await.unwrap_or_else(|_| Err(not_connected()))
+    }
+
     /// Asks the peer to share its screen (or changes a running stream; with
     /// `keyframe` set the next picture decodes on its own).
     pub async fn request_video(
@@ -1013,12 +1090,206 @@ impl SessionManager {
         request: VideoRequest,
     ) -> Result<(), SessionError> {
         self.send_control(local_id, Message::VideoRequest(request))
-            .await
+            .await?;
+        self.entry(local_id)?
+            .with(|state| state.video_active = true);
+        Ok(())
     }
 
     /// Ends screen sharing on the session, from either side.
     pub async fn stop_video(&self, local_id: u64) -> Result<(), SessionError> {
+        self.entry(local_id)?
+            .with(|state| state.video_active = false);
         self.send_control(local_id, Message::VideoStop(VideoStop {}))
+            .await
+    }
+
+    pub async fn configure_desktop(
+        &self,
+        local_id: u64,
+        request: tsremote_protocol::message::DesktopConfigure,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        let (capabilities, viewing, permissions, active) = entry.with(|state| {
+            (
+                state.peer_capabilities,
+                state.video_active,
+                state.info.permissions,
+                state.info.state.is_active(),
+            )
+        });
+        if entry.direction != Direction::Outgoing || !active || !viewing {
+            return Err(SessionError::new(
+                FailureKind::InvalidRequest,
+                "请先打开该设备的远控画面，再修改被控端显示设置。",
+            ));
+        }
+        if !permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT) {
+            return Err(SessionError::new(
+                FailureKind::PermissionDenied,
+                "修改被控端分辨率需要画面及键鼠控制权限。",
+            ));
+        }
+        if !capabilities.contains(tsremote_protocol::Capabilities::DESKTOP_SETTINGS) {
+            return Err(SessionError::new(
+                FailureKind::UnsupportedVersion,
+                "被控端版本尚不支持实际分辨率与防休眠设置，请更新两端程序和后台。",
+            ));
+        }
+        self.send_control(local_id, Message::DesktopConfigure(request))
+            .await
+    }
+
+    pub async fn send_desktop_state(
+        &self,
+        local_id: u64,
+        mut state: tsremote_protocol::message::DesktopState,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        if !entry.with(|s| {
+            s.peer_capabilities
+                .contains(tsremote_protocol::Capabilities::DESKTOP_SETTINGS)
+        }) {
+            return Ok(());
+        }
+        if !entry.with(|s| {
+            s.peer_capabilities
+                .contains(tsremote_protocol::Capabilities::EXTENDED_DISPLAY_MODES)
+        }) {
+            // Older peers enforce 256 entries and a 4 KiB body. Preserve the
+            // current mode and each resolution before filling refresh variants.
+            let mut legacy = vec![state.current];
+            for mode in &state.supported {
+                if legacy.len() == 256 {
+                    break;
+                }
+                if !legacy
+                    .iter()
+                    .any(|m| m.width == mode.width && m.height == mode.height)
+                {
+                    legacy.push(*mode);
+                }
+            }
+            for mode in &state.supported {
+                if legacy.len() == 256 {
+                    break;
+                }
+                if !legacy.contains(mode) {
+                    legacy.push(*mode);
+                }
+            }
+            legacy.sort_unstable();
+            state.supported = legacy;
+        }
+        self.send_control(local_id, Message::DesktopState(state))
+            .await
+    }
+
+    /// Sets a host security policy only for an active, authorized outgoing view.
+    pub async fn configure_security(
+        &self,
+        local_id: u64,
+        request: tsremote_protocol::message::SecurityConfigure,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        let (capabilities, viewing, permissions, active) = entry.with(|state| {
+            (
+                state.peer_capabilities,
+                state.video_active,
+                state.info.permissions,
+                state.info.state.is_active(),
+            )
+        });
+        if entry.direction != Direction::Outgoing || !active || !viewing {
+            return Err(SessionError::new(
+                FailureKind::InvalidRequest,
+                "请先打开该设备的远控画面，再修改被控端安全设置。",
+            ));
+        }
+        if !permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT) {
+            return Err(SessionError::new(
+                FailureKind::PermissionDenied,
+                "修改被控端安全设置需要画面及键鼠控制权限。",
+            ));
+        }
+        if !capabilities.contains(tsremote_protocol::Capabilities::REMOTE_SECURITY) {
+            return Err(SessionError::new(
+                FailureKind::UnsupportedVersion,
+                "被控端版本尚不支持远控安全设置，请更新两端程序和后台。",
+            ));
+        }
+        self.send_control(local_id, Message::SecurityConfigure(request))
+            .await
+    }
+
+    pub async fn send_security_state(
+        &self,
+        local_id: u64,
+        state: tsremote_protocol::message::SecurityState,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        if !entry.with(|s| {
+            s.peer_capabilities
+                .contains(tsremote_protocol::Capabilities::REMOTE_SECURITY)
+        }) {
+            return Ok(());
+        }
+        self.send_control(local_id, Message::SecurityState(state))
+            .await
+    }
+
+    /// Per-view devices policy needs both control and audio permission.
+    pub async fn configure_host_devices(
+        &self,
+        local_id: u64,
+        request: tsremote_protocol::message::HostDevicesConfigure,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        let (capabilities, viewing, permissions, active) = entry.with(|state| {
+            (
+                state.peer_capabilities,
+                state.video_active,
+                state.info.permissions,
+                state.info.state.is_active(),
+            )
+        });
+        if entry.direction != Direction::Outgoing || !active || !viewing {
+            return Err(SessionError::new(
+                FailureKind::InvalidRequest,
+                "请先打开该设备的远控画面，再修改被控端设备设置。",
+            ));
+        }
+        if !permissions
+            .contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT | Permissions::AUDIO)
+        {
+            return Err(SessionError::new(
+                FailureKind::PermissionDenied,
+                "修改被控端设备需要画面、键鼠和声音权限。",
+            ));
+        }
+        if !capabilities.contains(tsremote_protocol::Capabilities::HOST_DEVICES) {
+            return Err(SessionError::new(
+                FailureKind::UnsupportedVersion,
+                "被控端尚不支持音响静音与虚拟屏幕设置，请更新两端程序和后台。",
+            ));
+        }
+        self.send_control(local_id, Message::HostDevicesConfigure(request))
+            .await
+    }
+
+    pub async fn send_host_devices_state(
+        &self,
+        local_id: u64,
+        state: tsremote_protocol::message::HostDevicesState,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        if !entry.with(|s| {
+            s.peer_capabilities
+                .contains(tsremote_protocol::Capabilities::HOST_DEVICES)
+        }) {
+            return Ok(());
+        }
+        self.send_control(local_id, Message::HostDevicesState(state))
             .await
     }
 
@@ -1052,6 +1323,39 @@ impl SessionManager {
     pub async fn request_audio(&self, local_id: u64, enabled: bool) -> Result<(), SessionError> {
         self.send_control(local_id, Message::AudioRequest(AudioRequest { enabled }))
             .await
+    }
+
+    pub async fn configure_microphone(
+        &self,
+        local_id: u64,
+        command: tsremote_protocol::message::MicrophoneCommand,
+    ) -> Result<(), SessionError> {
+        if !self.entry(local_id)?.with(|state| {
+            state
+                .peer_capabilities
+                .contains(tsremote_protocol::Capabilities::MICROPHONE)
+        }) {
+            return Err(SessionError::protocol(
+                "被控端版本不支持麦克风隧道，请更新两端。",
+            ));
+        }
+        self.send_control(local_id, Message::MicrophoneConfigure(command))
+            .await
+    }
+
+    pub async fn send_microphone_state(
+        &self,
+        local_id: u64,
+        state: tsremote_protocol::message::MicrophoneState,
+    ) -> Result<(), SessionError> {
+        self.send_control(local_id, Message::MicrophoneState(state))
+            .await
+    }
+
+    pub fn microphone_sender(&self, local_id: u64) -> Option<mpsc::Sender<Vec<u8>>> {
+        self.entry(local_id)
+            .ok()?
+            .with(|state| state.microphone_out.clone())
     }
 
     /// Where to put AAC frames of this device's sound for the peer of the

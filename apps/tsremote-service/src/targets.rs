@@ -20,8 +20,6 @@ pub(crate) struct ResolvedTarget {
     pub node: Option<NodeInfo>,
     /// The device paired on that node, when exactly one is.
     pub expected: Option<DeviceId>,
-    /// Number of paired devices bound to the node.
-    pub paired_on_node: usize,
     pub display: String,
     pub resolver: Option<Arc<dyn TargetResolver>>,
 }
@@ -142,7 +140,6 @@ pub(crate) async fn resolve(shared: &Shared, target: &str) -> Result<ResolvedTar
             local_ip,
             node: None,
             expected: None,
-            paired_on_node: 0,
             display: addr.to_string(),
             resolver: None,
         });
@@ -219,7 +216,6 @@ pub(crate) async fn resolve(shared: &Shared, target: &str) -> Result<ResolvedTar
         } else {
             None
         },
-        paired_on_node: bound.len(),
         display: device.name.clone(),
         resolver: Some(Arc::new(NodeResolver {
             tailscale: shared.tailscale.clone(),

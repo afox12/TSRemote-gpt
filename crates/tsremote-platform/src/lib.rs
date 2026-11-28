@@ -17,19 +17,25 @@
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
+pub mod autostart;
 pub mod clipboard;
 pub mod console;
+pub mod desktop;
 pub mod display;
+pub mod display_mode;
 pub mod dpapi;
 pub mod elevate;
 pub mod error;
 pub mod fs_security;
+pub mod keyboard;
 pub mod pipe;
+pub mod power;
 pub mod process;
 pub mod security;
 pub mod service;
 pub mod session;
 pub mod shell;
+pub mod tray;
 mod util;
 
 pub use error::{PlatformError, Result};

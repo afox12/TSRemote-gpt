@@ -18,6 +18,21 @@ use crate::state::{Shared, lock};
 /// How often the path of active sessions is compared with Tailscale's view.
 const PATH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
+/// A skipped stop/ownership event must never leave host input, clipboard,
+/// display or power settings attached to an uncertain viewer. StopCapture
+/// releases all of those on the agent, including microphone rendering.
+fn release_uncertain_capture(
+    target: &std::sync::Mutex<Option<(u64, tsremote_protocol::message::VideoRequest)>>,
+    audio_on: &std::sync::atomic::AtomicBool,
+    commands: &tokio::sync::broadcast::Sender<ServiceMessage>,
+) -> Option<u64> {
+    let previous = lock(target).take().map(|(id, _)| id);
+    let _ = commands.send(ServiceMessage::StopCapture);
+    audio_on.store(false, Ordering::SeqCst);
+    let _ = commands.send(ServiceMessage::StopAudio);
+    previous
+}
+
 /// Forwards session events to control clients and keeps derived state fresh.
 pub(crate) async fn forward_session_events(
     shared: Arc<Shared>,
@@ -36,22 +51,28 @@ pub(crate) async fn forward_session_events(
                 // pipe: it would reveal what the remote user types.
                 let event = match event {
                     SessionEvent::VideoRequested { local_id, request } => {
+                        if !shared.manager.session(local_id).is_some_and(|session| {
+                            session.direction == tsremote_session::Direction::Incoming
+                                && session.state.is_active()
+                        }) || !shared.manager.is_video_active(local_id)
+                        {
+                            continue;
+                        }
                         if shared.agent_connected.load(Ordering::SeqCst) {
                             tracing::info!(
                                 session = local_id,
                                 ?request,
                                 "screen sharing requested"
                             );
-                            let previous =
-                                lock(&shared.capture_target).replace((local_id, request));
-                            if previous.is_some_and(|(id, _)| id != local_id)
-                                && shared.audio_on.swap(false, Ordering::SeqCst)
-                            {
-                                let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
-                            }
-                            let _ = shared
-                                .agent_cmd
-                                .send(ServiceMessage::StartCapture { request });
+                            // A request that arrives during overflow cleanup
+                            // must not restart capture after its view was stopped.
+                            shared.capture_fence.start(
+                                &shared.capture_target,
+                                &shared.audio_on,
+                                &shared.agent_cmd,
+                                local_id,
+                                request,
+                            );
                         } else {
                             tracing::warn!(
                                 session = local_id,
@@ -70,40 +91,155 @@ pub(crate) async fn forward_session_events(
                             let matches = target.is_some_and(|(id, _)| id == local_id);
                             if matches {
                                 *target = None;
+                                let _ = shared.agent_cmd.send(ServiceMessage::StopCapture);
+                                if shared.audio_on.swap(false, Ordering::SeqCst) {
+                                    let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
+                                }
                             }
                             matches
                         };
                         if was_target {
                             tracing::info!(session = local_id, "screen sharing ended");
-                            let _ = shared.agent_cmd.send(ServiceMessage::StopCapture);
-                            if shared.audio_on.swap(false, Ordering::SeqCst) {
-                                let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
-                            }
                         }
                         SessionEvent::VideoStopped { local_id }
                     }
                     SessionEvent::Input { local_id, events } => {
                         // Only the device that currently sees the screen may
                         // control it.
-                        let viewing =
-                            lock(&shared.capture_target).is_some_and(|(id, _)| id == local_id);
-                        if viewing {
-                            let _ = shared.agent_cmd.send(ServiceMessage::Input { events });
+                        let _ = shared.capture_fence.with_owner(
+                            &shared.capture_target,
+                            local_id,
+                            || {
+                                let _ = shared.agent_cmd.send(ServiceMessage::Input { events });
+                            },
+                        );
+                        continue;
+                    }
+                    SessionEvent::DesktopConfigure { local_id, request } => {
+                        let accepted = shared.agent_connected.load(Ordering::SeqCst)
+                            && shared
+                                .capture_fence
+                                .with_owner(&shared.capture_target, local_id, || {
+                                    let _ = shared
+                                        .agent_cmd
+                                        .send(ServiceMessage::ConfigureDesktop { request });
+                                })
+                                .is_some();
+                        if !accepted {
+                            let manager = shared.manager.clone();
+                            tokio::spawn(async move {
+                                let _ = manager
+                                    .send_notice(
+                                        local_id,
+                                        "[desktop-settings] 当前远控画面已停止，未修改显示设置。"
+                                            .into(),
+                                    )
+                                    .await;
+                            });
+                        }
+                        continue;
+                    }
+                    SessionEvent::SecurityConfigure { local_id, request } => {
+                        let accepted = shared.agent_connected.load(Ordering::SeqCst)
+                            && shared
+                                .capture_fence
+                                .with_owner(&shared.capture_target, local_id, || {
+                                    let _ = shared
+                                        .agent_cmd
+                                        .send(ServiceMessage::ConfigureSecurity { request });
+                                })
+                                .is_some();
+                        if !accepted {
+                            let manager = shared.manager.clone();
+                            tokio::spawn(async move {
+                                let _ = manager
+                                    .send_notice(
+                                        local_id,
+                                        "[security-settings] 当前远控画面已停止，未修改安全设置。"
+                                            .into(),
+                                    )
+                                    .await;
+                            });
+                        }
+                        continue;
+                    }
+                    SessionEvent::HostDevicesConfigure { local_id, request } => {
+                        let accepted = shared.agent_connected.load(Ordering::SeqCst)
+                            && shared
+                                .capture_fence
+                                .with_owner(&shared.capture_target, local_id, || {
+                                    let _ = shared
+                                        .agent_cmd
+                                        .send(ServiceMessage::ConfigureHostDevices { request });
+                                })
+                                .is_some();
+                        if !accepted {
+                            let manager = shared.manager.clone();
+                            tokio::spawn(async move {
+                                let _ = manager
+                                    .send_notice(
+                                        local_id,
+                                        "[desktop-settings] 当前远控画面已停止，未修改被控端设备。"
+                                            .into(),
+                                    )
+                                    .await;
+                            });
                         }
                         continue;
                     }
                     SessionEvent::AudioRequested { local_id, enabled } => {
                         // Sound accompanies the screen: only its viewer gets it.
-                        let viewing =
-                            lock(&shared.capture_target).is_some_and(|(id, _)| id == local_id);
-                        if viewing && shared.audio_on.swap(enabled, Ordering::SeqCst) != enabled {
-                            tracing::info!(session = local_id, enabled, "sound sharing");
-                            let _ = shared.agent_cmd.send(if enabled {
-                                ServiceMessage::StartAudio
-                            } else {
-                                ServiceMessage::StopAudio
-                            });
+                        let _ = shared.capture_fence.with_owner(
+                            &shared.capture_target,
+                            local_id,
+                            || {
+                                if shared.audio_on.swap(enabled, Ordering::SeqCst) != enabled {
+                                    tracing::info!(session = local_id, enabled, "sound sharing");
+                                    let _ = shared.agent_cmd.send(if enabled {
+                                        ServiceMessage::StartAudio
+                                    } else {
+                                        ServiceMessage::StopAudio
+                                    });
+                                }
+                            },
+                        );
+                        continue;
+                    }
+                    SessionEvent::MicrophoneConfigure { local_id, command } => {
+                        if shared.agent_connected.load(Ordering::SeqCst) {
+                            let _ = shared.capture_fence.with_owner(
+                                &shared.capture_target,
+                                local_id,
+                                || {
+                                    if matches!(
+                                        command,
+                                        tsremote_protocol::message::MicrophoneCommand::Start { .. }
+                                    ) {
+                                        shared.audio_on.store(false, Ordering::SeqCst);
+                                        let _ = shared.agent_cmd.send(ServiceMessage::StopAudio);
+                                    }
+                                    let _ = shared
+                                        .agent_cmd
+                                        .send(ServiceMessage::ConfigureMicrophone { command });
+                                },
+                            );
                         }
+                        continue;
+                    }
+                    SessionEvent::MicrophoneFrame {
+                        local_id,
+                        sequence,
+                        data,
+                    } => {
+                        let _ = shared.capture_fence.with_owner(
+                            &shared.capture_target,
+                            local_id,
+                            || {
+                                let _ = shared
+                                    .agent_cmd
+                                    .send(ServiceMessage::MicrophoneFrame { sequence, data });
+                            },
+                        );
                         continue;
                     }
                     SessionEvent::Clipboard {
@@ -114,12 +250,15 @@ pub(crate) async fn forward_session_events(
                         if from_controller {
                             // Only the device that views the screen may
                             // change the clipboard of this desktop.
-                            let viewing =
-                                lock(&shared.capture_target).is_some_and(|(id, _)| id == local_id);
-                            if viewing {
-                                let _ =
-                                    shared.agent_cmd.send(ServiceMessage::SetClipboard { text });
-                            }
+                            let _ = shared.capture_fence.with_owner(
+                                &shared.capture_target,
+                                local_id,
+                                || {
+                                    let _ = shared
+                                        .agent_cmd
+                                        .send(ServiceMessage::SetClipboard { text });
+                                },
+                            );
                         } else {
                             // For the client that views that device.
                             let _ = shared.clipboard_in.send((local_id, text.into()));
@@ -147,7 +286,27 @@ pub(crate) async fn forward_session_events(
                 shared.refresh_activity();
             }
             Err(RecvError::Lagged(skipped)) => {
-                tracing::debug!(skipped, "session events were skipped");
+                let _recovery = shared.capture_fence.recover();
+                tracing::warn!(
+                    skipped,
+                    "session events were skipped; releasing uncertain remote desktop ownership"
+                );
+                if let Some(local_id) = release_uncertain_capture(
+                    &shared.capture_target,
+                    &shared.audio_on,
+                    &shared.agent_cmd,
+                ) {
+                    // Poll stop here so video_active is cleared before any
+                    // retained VideoRequested event can be processed again.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        shared.manager.stop_video(local_id),
+                    )
+                    .await;
+                }
+                // The retained tail can still contain an old Start/Input. A
+                // new explicit video request re-establishes ownership.
+                events = shared.manager.subscribe();
                 shared.refresh_activity();
             }
             Err(RecvError::Closed) => break,
@@ -179,9 +338,32 @@ pub(crate) async fn watch_paths(shared: Arc<Shared>, mut shutdown: watch::Receiv
             lock(&shared.session_paths).clear();
             continue;
         }
-        let Ok(snapshot) = shared.tailscale.status().await else {
-            continue;
-        };
+        let snapshot = shared.tailscale.status_for_authorization().await.ok();
+        if shared.require_node() {
+            for session in &sessions {
+                let node_id = session.tailscale_node_id.as_deref().unwrap_or_default();
+                let allowed = snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.backend.is_running()
+                        && snapshot.peer_by_stable_id(node_id).is_some_and(|peer| {
+                            !peer.key_expired
+                                && session
+                                    .remote_addr
+                                    .is_some_and(|address| peer.addresses.contains(&address.ip()))
+                        })
+                }) && (session.direction != tsremote_session::Direction::Incoming
+                    || shared.trust.tailnet_allowed(node_id));
+                if !allowed {
+                    shared
+                        .manager
+                        .disconnect_device(
+                            session.peer_device_id,
+                            tsremote_protocol::types::CloseReason::REVOKED,
+                        )
+                        .await;
+                }
+            }
+        }
+        let Some(snapshot) = snapshot else { continue };
 
         let mut current: HashMap<u64, ConnectionPath> = HashMap::new();
         let mut changes = Vec::new();
@@ -217,5 +399,43 @@ pub(crate) async fn watch_paths(shared: Arc<Shared>, mut shutdown: watch::Receiv
                 new,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use std::sync::{Mutex, atomic::AtomicBool};
+    use tsremote_protocol::message::VideoRequest;
+
+    #[test]
+    fn skipped_session_events_release_host_capture_and_sound_before_resuming() {
+        let target = Mutex::new(Some((
+            42,
+            VideoRequest {
+                display: 0,
+                max_width: 1920,
+                fps: 30,
+                bitrate_kbps: 8000,
+                keyframe: false,
+            },
+        )));
+        let audio_on = AtomicBool::new(true);
+        let (commands, mut received) = tokio::sync::broadcast::channel(4);
+        assert_eq!(
+            release_uncertain_capture(&target, &audio_on, &commands),
+            Some(42)
+        );
+        assert!(lock(&target).is_none());
+        assert!(!audio_on.load(Ordering::SeqCst));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(ServiceMessage::StopCapture)
+        ));
+        assert!(matches!(received.try_recv(), Ok(ServiceMessage::StopAudio)));
+        assert_eq!(
+            release_uncertain_capture(&target, &audio_on, &commands),
+            None
+        );
     }
 }

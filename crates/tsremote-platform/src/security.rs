@@ -8,8 +8,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{
     ACL, GetSecurityDescriptorDacl, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenSessionId,
-    TokenUser,
+    SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenIntegrityLevel, TokenSessionId, TokenUser,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -214,6 +214,74 @@ pub fn is_elevated() -> bool {
     current_token_info().map(|t| t.elevated).unwrap_or(false)
 }
 
+/// Windows mandatory integrity level, used by UIPI to restrict input.
+///
+/// Elevation alone is not the comparison Windows makes: a process may only
+/// inject input into a process at an equal or lower integrity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IntegrityLevel(pub u32);
+
+impl IntegrityLevel {
+    pub const LOW: Self = Self(0x1000);
+    pub const MEDIUM: Self = Self(0x2000);
+    pub const HIGH: Self = Self(0x3000);
+    pub const SYSTEM: Self = Self(0x4000);
+
+    /// Whether UIPI's integrity-level comparison permits this direction.
+    /// This does not grant permission or access to another desktop.
+    pub fn can_inject_into(self, target: Self) -> bool {
+        self >= target
+    }
+}
+
+/// Reads the mandatory integrity level of a token opened with `TOKEN_QUERY`.
+pub(crate) fn query_integrity_level(token: HANDLE) -> Result<IntegrityLevel> {
+    let mut needed = 0u32;
+    // SAFETY: a size query has no output buffer.
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
+    if needed < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 {
+        return Err(PlatformError::Win32 {
+            context: "GetTokenInformation(TokenIntegrityLevel) size query",
+            source: windows::core::Error::from_thread(),
+        });
+    }
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: the buffer is suitably aligned and has at least `needed` bytes.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .map_err(PlatformError::win32(
+        "GetTokenInformation(TokenIntegrityLevel)",
+    ))?;
+    // SAFETY: Windows returned a TOKEN_MANDATORY_LABEL, whose SID points
+    // into `buffer`; the buffer stays alive while the SID is converted.
+    let sid = unsafe {
+        let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+        sid_to_string(label.Label.Sid)?
+    };
+    // Mandatory-label SIDs use authority 16 and their RID is the level.
+    let level = sid
+        .strip_prefix("S-1-16-")
+        .and_then(|rid| rid.parse::<u32>().ok())
+        .ok_or_else(|| PlatformError::InvalidArgument("invalid integrity-level SID".into()))?;
+    Ok(IntegrityLevel(level))
+}
+
+/// Mandatory integrity level of this process (a read-only query).
+pub fn current_integrity_level() -> Result<IntegrityLevel> {
+    let mut token = HANDLE::default();
+    // SAFETY: the current-process pseudo handle is valid and the out pointer lives.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(PlatformError::win32("OpenProcessToken"))?;
+    query_integrity_level(OwnedHandle(token).raw())
+}
+
 /// Whether `sid` designates a principal that only administrators control:
 /// LocalSystem, the Administrators group or TrustedInstaller.
 pub fn is_admin_controlled_sid(sid: &str) -> bool {
@@ -269,6 +337,15 @@ mod tests {
         assert_eq!(is_elevated(), info.elevated);
         // The SID can be used inside SDDL.
         SecurityDescriptor::from_sddl(&format!("D:P(A;;GA;;;{})", info.user_sid)).unwrap();
+    }
+
+    #[test]
+    fn integrity_level_comparison_matches_uipi_direction() {
+        assert!(IntegrityLevel::HIGH.can_inject_into(IntegrityLevel::MEDIUM));
+        assert!(IntegrityLevel::MEDIUM.can_inject_into(IntegrityLevel::MEDIUM));
+        assert!(!IntegrityLevel::MEDIUM.can_inject_into(IntegrityLevel::HIGH));
+        assert!(!IntegrityLevel::HIGH.can_inject_into(IntegrityLevel::SYSTEM));
+        assert!(current_integrity_level().unwrap().0 > 0);
     }
 
     #[test]

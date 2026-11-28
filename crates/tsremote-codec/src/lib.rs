@@ -1,8 +1,8 @@
 //! H.264 encoding and decoding with Media Foundation.
 //!
-//! Both directions use the codecs that ship with Windows (the Microsoft
-//! H.264 encoder and decoder transforms), configured for low latency: one
-//! picture in, one picture out, no B-frames.
+//! Both directions use Media Foundation transforms, preferring GPU codecs
+//! supplied by the graphics driver, with the Microsoft H.264 transforms as
+//! fallback. The streams are configured for low latency without B-frames.
 //!
 //! * [`H264Encoder`] takes NV12 pictures and produces an Annex B byte stream
 //!   (start codes; SPS and PPS precede every key frame).
@@ -11,15 +11,16 @@
 //!
 //! An encoder or decoder must be used on the thread that created it.
 //!
-//! Hardware encoders (NVENC, Quick Sync, AMF through their Media Foundation
-//! transforms) are not used yet; they are asynchronous transforms and need
-//! a different driving loop.
+//! Hardware transforms are tried first using their asynchronous event
+//! contract. Missing or rejected hardware falls back to Windows software.
 
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
 pub mod aac;
 pub mod convert;
+mod hardware;
+mod simd;
 
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
@@ -272,11 +273,14 @@ pub struct EncodedFrame {
     pub timestamp_us: u64,
 }
 
-/// H.264 encoder (Microsoft software encoder, low-latency mode).
+/// Low-latency H.264 encoder, preferring available hardware transforms.
 pub struct H264Encoder {
     transform: IMFTransform,
     api: Option<ICodecAPI>,
     config: EncoderConfig,
+    asynchronous: Option<hardware::AsyncTransform>,
+    activation: Option<hardware::Activation>,
+    name: String,
 }
 
 impl H264Encoder {
@@ -291,13 +295,55 @@ impl H264Encoder {
                 config.width, config.height
             )));
         }
-        if !(1..=120).contains(&config.fps) || config.bitrate < 50_000 {
+        if !(1..=144).contains(&config.fps) || config.bitrate < 50_000 {
             return Err(CodecError::Invalid(
                 "frame rate or bit rate out of range".to_owned(),
             ));
         }
         startup()?;
+        for candidate in hardware::candidates(true) {
+            let name = candidate.name.clone();
+            match Self::from_transform(
+                config,
+                candidate.transform,
+                Some(candidate.activation),
+                name.clone(),
+            ) {
+                Ok(encoder) => {
+                    tracing::info!(encoder = %name, hardware = true, "H.264 encoder selected");
+                    return Ok(encoder);
+                }
+                Err(error) => {
+                    tracing::debug!(encoder = %name, %error, "hardware encoder rejected, trying fallback")
+                }
+            }
+        }
+        Self::software(config)
+    }
+
+    fn software(config: EncoderConfig) -> Result<Self> {
         let transform = create_transform(&CLSID_MSH264EncoderMFT, "H.264 encoder")?;
+        let encoder = Self::from_transform(
+            config,
+            transform,
+            None,
+            "Microsoft H.264 software encoder".to_owned(),
+        )?;
+        tracing::info!(encoder = %encoder.name, hardware = false, "H.264 encoder selected");
+        Ok(encoder)
+    }
+
+    fn from_transform(
+        config: EncoderConfig,
+        transform: IMFTransform,
+        activation: Option<hardware::Activation>,
+        name: String,
+    ) -> Result<Self> {
+        let asynchronous = if activation.is_some() {
+            hardware::AsyncTransform::unlock(&transform)?
+        } else {
+            None
+        };
         let api: Option<ICodecAPI> = transform.cast().ok();
         set_property(
             &api,
@@ -350,11 +396,21 @@ impl H264Encoder {
             transform,
             api,
             config,
+            asynchronous,
+            activation,
+            name,
         })
     }
 
     pub fn config(&self) -> EncoderConfig {
         self.config
+    }
+
+    pub fn implementation(&self) -> &str {
+        &self.name
+    }
+    pub fn is_hardware(&self) -> bool {
+        self.activation.is_some()
     }
 
     /// Changes the target bit rate while encoding.
@@ -379,6 +435,22 @@ impl H264Encoder {
         timestamp_us: u64,
         force_keyframe: bool,
     ) -> Result<Vec<EncodedFrame>> {
+        match self.encode_inner(nv12, timestamp_us, force_keyframe) {
+            Err(error) if self.is_hardware() => {
+                tracing::warn!(encoder = %self.name, %error, "hardware encoding failed; continuing with software");
+                *self = Self::software(self.config)?;
+                self.encode_inner(nv12, timestamp_us, true)
+            }
+            result => result,
+        }
+    }
+
+    fn encode_inner(
+        &mut self,
+        nv12: &[u8],
+        timestamp_us: u64,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedFrame>> {
         let expected = convert::nv12_len(self.config.width, self.config.height);
         if nv12.len() != expected {
             return Err(CodecError::Invalid(format!(
@@ -396,6 +468,28 @@ impl H264Encoder {
         }
         let duration = 10_000_000 / i64::from(self.config.fps);
         let sample = make_sample(nv12, (timestamp_us * 10) as i64, duration)?;
+        if let Some(asynchronous) = &mut self.asynchronous {
+            let mut output = Vec::new();
+            asynchronous.submit(&self.transform, &sample, &mut output)?;
+            let mut frames = Vec::new();
+            for value in output {
+                if let Output::Sample(sample) = value {
+                    let data = sample_bytes(&sample)?;
+                    // SAFETY: plain COM call on the returned live sample.
+                    let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+                    frames.push(EncodedFrame {
+                        keyframe: contains_keyframe(&data),
+                        data,
+                        timestamp_us: (time.max(0) / 10) as u64,
+                    });
+                } else if matches!(value, Output::StreamChange) {
+                    return Err(CodecError::Unavailable(
+                        "unexpected hardware encoder format change".into(),
+                    ));
+                }
+            }
+            return Ok(frames);
+        }
         // SAFETY: plain COM call with a valid sample.
         unsafe { self.transform.ProcessInput(0, &sample, 0) }
             .map_err(mf("encoder ProcessInput"))?;
@@ -460,18 +554,60 @@ impl DecodedFrame {
     }
 }
 
-/// H.264 decoder (Microsoft software decoder, low-latency mode).
+/// Low-latency H.264 decoder, preferring available hardware transforms.
 pub struct H264Decoder {
     transform: IMFTransform,
     coded_width: u32,
     coded_height: u32,
     stride: usize,
+    asynchronous: Option<hardware::AsyncTransform>,
+    activation: Option<hardware::Activation>,
+    name: String,
 }
 
 impl H264Decoder {
     pub fn new() -> Result<Self> {
         startup()?;
+        for candidate in hardware::candidates(false) {
+            let name = candidate.name.clone();
+            match Self::from_transform(
+                candidate.transform,
+                Some(candidate.activation),
+                name.clone(),
+            ) {
+                Ok(decoder) => {
+                    tracing::info!(decoder = %name, hardware = true, "H.264 decoder selected");
+                    return Ok(decoder);
+                }
+                Err(error) => {
+                    tracing::debug!(decoder = %name, %error, "hardware decoder rejected, trying fallback")
+                }
+            }
+        }
+        Self::software()
+    }
+
+    fn software() -> Result<Self> {
         let transform = create_transform(&CLSID_MSH264DecoderMFT, "H.264 decoder")?;
+        let decoder = Self::from_transform(
+            transform,
+            None,
+            "Microsoft H.264 software decoder".to_owned(),
+        )?;
+        tracing::info!(decoder = %decoder.name, hardware = false, "H.264 decoder selected");
+        Ok(decoder)
+    }
+
+    fn from_transform(
+        transform: IMFTransform,
+        activation: Option<hardware::Activation>,
+        name: String,
+    ) -> Result<Self> {
+        let asynchronous = if activation.is_some() {
+            hardware::AsyncTransform::unlock(&transform)?
+        } else {
+            None
+        };
         // SAFETY: plain COM calls on valid interfaces.
         unsafe {
             if let Ok(attributes) = transform.GetAttributes() {
@@ -501,10 +637,20 @@ impl H264Decoder {
             coded_width: 0,
             coded_height: 0,
             stride: 0,
+            asynchronous,
+            activation,
+            name,
         };
         decoder.select_output_type()?;
         begin_streaming(&decoder.transform);
         Ok(decoder)
+    }
+
+    pub fn implementation(&self) -> &str {
+        &self.name
+    }
+    pub fn is_hardware(&self) -> bool {
+        self.activation.is_some()
     }
 
     /// Chooses NV12 among the output formats the decoder offers and records
@@ -546,8 +692,27 @@ impl H264Decoder {
     /// Feeds one encoded picture (Annex B) and returns the pictures that
     /// became available. With a low-latency stream that is usually one.
     pub fn decode(&mut self, annex_b: &[u8], timestamp_us: u64) -> Result<Vec<DecodedFrame>> {
+        match self.decode_inner(annex_b, timestamp_us) {
+            Err(error) if self.is_hardware() => {
+                tracing::warn!(decoder = %self.name, %error, "hardware decoding failed; continuing with software");
+                *self = Self::software()?;
+                self.decode_inner(annex_b, timestamp_us)
+            }
+            result => result,
+        }
+    }
+
+    fn decode_inner(&mut self, annex_b: &[u8], timestamp_us: u64) -> Result<Vec<DecodedFrame>> {
         let sample = make_sample(annex_b, (timestamp_us * 10) as i64, 0)?;
         let mut frames = Vec::new();
+        if let Some(asynchronous) = &mut self.asynchronous {
+            let mut output = Vec::new();
+            asynchronous.submit(&self.transform, &sample, &mut output)?;
+            for value in output {
+                self.take_output(value, &mut frames)?;
+            }
+            return Ok(frames);
+        }
         // SAFETY: plain COM call with a valid sample.
         match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
             Ok(()) => {}
@@ -567,28 +732,41 @@ impl H264Decoder {
     fn drain(&mut self, frames: &mut Vec<DecodedFrame>) -> Result<()> {
         loop {
             match process_output(&self.transform)? {
-                Output::Sample(sample) => {
-                    let data = sample_bytes(&sample)?;
-                    let needed = self.stride * self.coded_height as usize * 3 / 2;
-                    if self.stride == 0 || data.len() < needed {
-                        return Err(CodecError::Unavailable(format!(
-                            "decoded picture has {} bytes, expected at least {needed}",
-                            data.len()
-                        )));
-                    }
-                    // SAFETY: plain COM call.
-                    let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
-                    frames.push(DecodedFrame {
-                        coded_width: self.coded_width,
-                        coded_height: self.coded_height,
-                        stride: self.stride,
-                        data,
-                        timestamp_us: (time.max(0) / 10) as u64,
-                    });
-                }
                 Output::NeedMoreInput => return Ok(()),
-                Output::StreamChange => self.select_output_type()?,
+                value => self.take_output(value, frames)?,
             }
         }
+    }
+
+    fn take_output(&mut self, output: Output, frames: &mut Vec<DecodedFrame>) -> Result<()> {
+        match output {
+            Output::Sample(sample) => {
+                let data = sample_bytes(&sample)?;
+                let needed = self.stride * self.coded_height as usize * 3 / 2;
+                if self.stride == 0 || data.len() < needed {
+                    return Err(CodecError::Unavailable(format!(
+                        "decoded picture has {} bytes, expected at least {needed}",
+                        data.len()
+                    )));
+                }
+                // SAFETY: plain COM call.
+                let time = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+                frames.push(DecodedFrame {
+                    coded_width: self.coded_width,
+                    coded_height: self.coded_height,
+                    stride: self.stride,
+                    data,
+                    timestamp_us: (time.max(0) / 10) as u64,
+                });
+            }
+            Output::NeedMoreInput => {}
+            Output::StreamChange => {
+                self.select_output_type()?;
+                if self.asynchronous.is_some() {
+                    self.take_output(process_output(&self.transform)?, frames)?;
+                }
+            }
+        }
+        Ok(())
     }
 }

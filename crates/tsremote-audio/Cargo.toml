@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 thiserror = { workspace = true }
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_UI_Shell_PropertiesSystem", "Win32_Media_Audio_Endpoints"] }
 
 [lints]
 workspace = true

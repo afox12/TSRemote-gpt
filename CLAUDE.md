@@ -32,8 +32,12 @@ tasks. Update it before you finish.
    feature; documentation describes what the code does today.
 3. **Security is never traded for convenience**: no disabled TLS
    verification, no wildcard listener, no plaintext secrets, no bypass of
-   pairing or authorization, secrets never in logs. Remote input and screen
-   access must be authorized per paired device.
+   authorization, secrets never in logs. **Owner's change, 2026-11-29:**
+   normal tailnet connections do not require pairing. Verify current peer
+   membership with fresh Tailscale status and whois, pin each application key
+   to its stable node, and enforce persistent per-node allow/deny decisions.
+   New nodes default to allowed; removed/denied nodes must stay denied through
+   rediscovery and restart. Legacy denied grants remain denied on migration.
 4. **Protect the owner's system.** Ask before anything that needs
    administrator rights or changes the system: installing a service,
    firewall rules, drivers, Tailscale configuration. Never disable the

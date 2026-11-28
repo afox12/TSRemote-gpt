@@ -29,6 +29,8 @@ pub enum DatagramChannel {
     ProbeReply = 0x02,
     /// One AAC frame (48 kHz, stereo) of the sharing device's sound.
     Audio = 0x20,
+    /// Controller microphone AAC frame, delivered to the selected remote output.
+    Microphone = 0x21,
 }
 
 /// Channel numbers reserved for later versions.
@@ -44,6 +46,7 @@ impl TryFrom<u8> for DatagramChannel {
             0x01 => Ok(DatagramChannel::Probe),
             0x02 => Ok(DatagramChannel::ProbeReply),
             0x20 => Ok(DatagramChannel::Audio),
+            0x21 => Ok(DatagramChannel::Microphone),
             reserved_channel::VIDEO => Err(ProtocolError::Datagram(
                 "channel is reserved for a later version",
             )),
@@ -78,6 +81,14 @@ impl Datagram {
     pub fn audio(sequence: u32, frame: Vec<u8>) -> Self {
         Self {
             channel: DatagramChannel::Audio,
+            sequence,
+            payload: frame,
+        }
+    }
+
+    pub fn microphone(sequence: u32, frame: Vec<u8>) -> Self {
+        Self {
+            channel: DatagramChannel::Microphone,
             sequence,
             payload: frame,
         }
@@ -141,7 +152,7 @@ impl Datagram {
                     "probe payload shorter than 8 bytes",
                 ));
             }
-            DatagramChannel::Audio if payload.is_empty() => {
+            DatagramChannel::Audio | DatagramChannel::Microphone if payload.is_empty() => {
                 return Err(ProtocolError::Datagram("empty audio frame"));
             }
             _ => {}
@@ -185,6 +196,20 @@ mod tests {
         // Frames that do not fit a datagram are refused when sending.
         assert!(
             Datagram::audio(1, vec![0; MAX_DATAGRAM_PAYLOAD + 1])
+                .encode()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn microphone_has_a_separate_channel_and_strict_packet_limit() {
+        let frame = Datagram::microphone(9, vec![1, 2, 3]);
+        let bytes = frame.encode().unwrap();
+        assert_eq!(bytes[0], 0x21);
+        assert_eq!(Datagram::decode(&bytes).unwrap(), frame);
+        assert!(Datagram::decode(&bytes[..8]).is_err());
+        assert!(
+            Datagram::microphone(1, vec![0; MAX_DATAGRAM_PAYLOAD + 1])
                 .encode()
                 .is_err()
         );

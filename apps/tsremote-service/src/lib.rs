@@ -26,6 +26,7 @@ mod listener;
 mod monitor;
 mod state;
 mod targets;
+mod viewers;
 pub mod winservice;
 
 pub use daemon::{Daemon, DaemonError, DaemonOptions, RunMode, prepare_machine_data_dir};

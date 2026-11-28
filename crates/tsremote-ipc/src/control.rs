@@ -47,7 +47,12 @@ pub enum Request {
     Revoke {
         device: String,
     },
-    /// Allows or forbids a paired device to open sessions to this device.
+    /// Explicitly allows a Tailscale node to view and control this device.
+    /// `device` accepts a stable node id before the first connection, or a
+    /// known TS Remote key/name for compatibility.
+    /// Permissions include audio, clipboard text and files.
+    /// Denials persist through removal, rediscovery and restarts, and do not
+    /// interrupt sessions this computer opened in the other direction.
     SetIncomingAllowed {
         device: String,
         allowed: bool,
@@ -67,6 +72,20 @@ pub enum Request {
     StopVideo {
         local_id: u64,
     },
+    /// Temporary actual Windows mode and power settings for a remote view.
+    ConfigureDesktop {
+        local_id: u64,
+        request: tsremote_protocol::message::DesktopConfigure,
+    },
+    /// Changes a security policy only while this client controls a remote view.
+    ConfigureSecurity {
+        local_id: u64,
+        lock_on_end: bool,
+    },
+    ConfigureHostDevices {
+        local_id: u64,
+        request: tsremote_protocol::message::HostDevicesConfigure,
+    },
     /// Sends keyboard and mouse events to the remote device.
     Input {
         local_id: u64,
@@ -78,6 +97,15 @@ pub enum Request {
     SetAudio {
         local_id: u64,
         enabled: bool,
+    },
+    ConfigureMicrophone {
+        local_id: u64,
+        command: tsremote_protocol::message::MicrophoneCommand,
+    },
+    MicrophoneFrame {
+        local_id: u64,
+        #[serde(with = "crate::media::b64")]
+        data: Vec<u8>,
     },
     /// Text copied on this device, for the clipboard of the device whose
     /// screen is viewed on this session.
@@ -136,9 +164,14 @@ impl Request {
             Request::Subscribe => "subscribe",
             Request::StartVideo { .. } => "start_video",
             Request::StopVideo { .. } => "stop_video",
+            Request::ConfigureDesktop { .. } => "configure_desktop",
+            Request::ConfigureSecurity { .. } => "configure_security",
+            Request::ConfigureHostDevices { .. } => "configure_host_devices",
             Request::Input { .. } => "input",
             Request::Clipboard { .. } => "clipboard",
             Request::SetAudio { .. } => "set_audio",
+            Request::ConfigureMicrophone { .. } => "configure_microphone",
+            Request::MicrophoneFrame { .. } => "microphone_frame",
             Request::FileBegin { .. } => "file_begin",
             Request::FileData { .. } => "file_data",
             Request::FileEnd => "file_end",
@@ -237,6 +270,13 @@ pub struct DesktopView {
     pub virtual_height: u32,
     pub monitor_count: u32,
     pub remote_session: bool,
+    /// Whether the desktop agent itself runs with administrator rights.
+    /// An elevated service does not imply an elevated desktop agent.
+    #[serde(default)]
+    pub elevated: bool,
+    /// Installed SYSTEM helper can follow the UAC secure desktop.
+    #[serde(default)]
+    pub secure_desktop: bool,
 }
 
 /// State of the desktop agent.
@@ -301,7 +341,8 @@ pub struct DeviceView {
     /// A paired TS Remote device is bound to this Tailscale node.
     pub paired: bool,
     pub paired_device_id: Option<DeviceId>,
-    /// The paired device may open sessions to this device.
+    /// This Tailscale node may open sessions to this device (default true
+    /// for current peers, independent of whether its application key is known).
     pub incoming_allowed: bool,
     /// Local handle of a session with this device, if one exists.
     pub session_local_id: Option<u64>,
@@ -396,6 +437,12 @@ pub enum Event {
     },
     Listener(ListenerView),
     Agent(AgentView),
+    /// Input was rejected on this computer, or began working again. Never
+    /// contains input contents, target window titles or typed text.
+    InputStatus {
+        blocked: bool,
+        reason: Option<String>,
+    },
     /// The list of paired devices changed.
     TrustChanged,
     /// Pairing mode was switched on or off.

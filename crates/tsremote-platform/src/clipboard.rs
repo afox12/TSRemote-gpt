@@ -38,6 +38,13 @@ pub fn is_empty() -> bool {
 struct Open;
 
 impl Open {
+    fn try_new() -> Result<Self> {
+        // SAFETY: no window is passed; the clipboard is closed in `drop`.
+        unsafe { OpenClipboard(None) }
+            .map(|()| Self)
+            .map_err(PlatformError::win32("OpenClipboard"))
+    }
+
     fn new() -> Result<Self> {
         let mut last = None;
         for attempt in 0..OPEN_ATTEMPTS {
@@ -76,22 +83,28 @@ pub fn clear() -> Result<()> {
 /// Returns `None` when the clipboard holds no text, or more than `max_bytes`
 /// of it (as UTF-8).
 pub fn read_text(max_bytes: usize) -> Result<Option<String>> {
+    read_text_with(max_bytes, Open::new)
+}
+
+fn read_text_with(max_bytes: usize, open: fn() -> Result<Open>) -> Result<Option<String>> {
+    let _open = open()?;
     let format = u32::from(CF_UNICODETEXT.0);
-    // SAFETY: no preconditions.
+    // SAFETY: the clipboard is open and its contents cannot change here.
     if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
         return Ok(None);
     }
-    let _open = Open::new()?;
     // SAFETY: the clipboard is open. The handle stays owned by the clipboard
     // and is valid until it is closed.
-    let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
-        return Ok(None);
-    };
+    let handle =
+        unsafe { GetClipboardData(format) }.map_err(PlatformError::win32("GetClipboardData"))?;
     let memory = HGLOBAL(handle.0);
     // SAFETY: `memory` is a global memory object of the clipboard.
     let (pointer, bytes) = unsafe { (GlobalLock(memory), GlobalSize(memory)) };
     if pointer.is_null() {
-        return Ok(None);
+        return Err(PlatformError::Win32 {
+            context: "GlobalLock",
+            source: windows::core::Error::from_thread(),
+        });
     }
     let units = bytes / 2;
     // SAFETY: the locked block is `bytes` long and holds UTF-16 text; it is
@@ -110,6 +123,10 @@ pub fn read_text(max_bytes: usize) -> Result<Option<String>> {
 
 /// Replaces the content of the clipboard with `text`.
 pub fn write_text(text: &str) -> Result<()> {
+    write_text_with(text, Open::new)
+}
+
+fn write_text_with(text: &str, open: fn() -> Result<Open>) -> Result<()> {
     if text.contains('\0') {
         return Err(PlatformError::InvalidArgument(
             "clipboard text contains a NUL character".to_owned(),
@@ -139,7 +156,7 @@ pub fn write_text(text: &str) -> Result<()> {
         std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), pointer.cast::<u8>(), bytes);
         let _ = GlobalUnlock(memory);
     }
-    let open = match Open::new() {
+    let open = match open() {
         Ok(open) => open,
         Err(e) => {
             free();
@@ -190,12 +207,25 @@ impl TextWatcher {
 
     /// Text copied on this device since the last call, if any.
     pub fn poll(&mut self) -> Option<String> {
+        self.poll_with(Open::new)
+    }
+
+    /// Polls once without sleeping while another program owns the clipboard.
+    /// A failed read remains pending for the next poll.
+    pub fn try_poll(&mut self) -> Option<String> {
+        self.poll_with(Open::try_new)
+    }
+
+    fn poll_with(&mut self, open: fn() -> Result<Open>) -> Option<String> {
         let now = sequence();
         if now == self.seen {
             return None;
         }
+        let text = read_text_with(self.max_bytes, open).ok()?;
+        // A busy clipboard must not consume this change: retry the same
+        // sequence after the other program has closed it.
         self.seen = now;
-        let text = read_text(self.max_bytes).ok().flatten()?;
+        let text = text?;
         // Text the other device already has is not sent again. This also
         // ends the exchange when both ends happen to share one clipboard.
         if text.is_empty() || self.synced.as_deref() == Some(text.as_str()) {
@@ -207,12 +237,21 @@ impl TextWatcher {
 
     /// Puts text from the other device on the clipboard.
     pub fn apply(&mut self, text: &str) -> Result<()> {
+        self.apply_with(text, Open::new)
+    }
+
+    /// Attempts a write once, leaving retry scheduling to the caller.
+    pub fn try_apply(&mut self, text: &str) -> Result<()> {
+        self.apply_with(text, Open::try_new)
+    }
+
+    fn apply_with(&mut self, text: &str, open: fn() -> Result<Open>) -> Result<()> {
         if text.len() > self.max_bytes {
             return Err(PlatformError::InvalidArgument(
                 "clipboard text is too long".to_owned(),
             ));
         }
-        write_text(text)?;
+        write_text_with(text, open)?;
         self.synced = Some(text.to_owned());
         self.seen = sequence();
         Ok(())

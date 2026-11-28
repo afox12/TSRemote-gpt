@@ -18,6 +18,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tsremote_ipc::ControlClient;
 use tsremote_ipc::control::{Event, ListenerView, Request, Response, SessionView};
+use tsremote_protocol::Permissions;
 use tsremote_session::SessionEvent;
 use tsremote_tailscale::testing::{StaticProvider, device, snapshot};
 use tsremote_tailscale::{BackendState, ConnectionPath, TailscaleError, TailscaleProvider};
@@ -67,6 +68,19 @@ async fn no_sessions(clients: &[&ControlClient]) {
         true
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_an_unknown_view_reports_the_remote_cleanup_error() {
+    let node = TestDaemon::loopback("stop-unknown-view").await;
+    let client = node.client().await;
+    let error = call(&client, Request::StopVideo { local_id: u64::MAX })
+        .await
+        .expect_err("a failed remote stop must not be acknowledged as restored");
+    assert_eq!(error.service_kind(), Some("invalid_request"));
+    assert!(error.to_string().contains("there is no session"));
+    drop(client);
+    node.cleanup().await;
 }
 
 // ------------------------------------------------------------------------- //
@@ -261,6 +275,119 @@ async fn pair_connect_message_ping_and_revoke_through_the_control_pipe() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_local_permission_enables_remote_control_without_dropping_outgoing_sessions() {
+    let a = TestDaemon::loopback("grant-a").await;
+    let b = TestDaemon::loopback("grant-b").await;
+    let (ca, cb) = (a.client().await, b.client().await);
+    let target_a = a.listener_addr().await.to_string();
+    let target_b = b.listener_addr().await.to_string();
+    let a_id = a.daemon().device_id();
+    let b_id = b.daemon().device_id();
+
+    // B uses A's code, so A authorizes B while B initially authorizes nothing.
+    let original = connect(&cb, &target_a, Some(start_pairing(&ca).await)).await;
+    assert_eq!(
+        original.session.permissions,
+        Permissions::granted_by_pairing()
+    );
+    let at_b = trusted(&cb).await;
+    assert_eq!(at_b.len(), 1);
+    assert_eq!(at_b[0].device_id, a_id);
+    assert_eq!(at_b[0].permissions, Permissions::NONE);
+    assert!(!at_b[0].incoming_allowed);
+    let reverse = || Request::Connect {
+        target: target_b.clone(),
+        pairing_code: None,
+    };
+    assert_eq!(kind(call(&ca, reverse()).await), "permission_denied");
+
+    // An explicit local grant on B must authorize screen, input and the other
+    // paired-device capabilities, rather than merely allow an empty session.
+    assert_eq!(
+        call(
+            &cb,
+            Request::SetIncomingAllowed {
+                device: a_id.to_hex(),
+                allowed: true,
+            },
+        )
+        .await
+        .unwrap(),
+        Response::Ok
+    );
+    let at_b = trusted(&cb).await;
+    assert_eq!(at_b[0].permissions, Permissions::granted_by_pairing());
+    assert!(at_b[0].incoming_allowed);
+    let reversed = connect(&ca, &target_b, None).await;
+    assert_eq!(reversed.session.peer_device_id, b_id);
+    assert_eq!(
+        reversed.session.permissions,
+        Permissions::granted_by_pairing()
+    );
+    eventually("both directions to be active", || async {
+        sessions(&cb).await.len() == 2 && sessions(&ca).await.len() == 2
+    })
+    .await;
+
+    // Withdrawing incoming permission on B closes A -> B, keeping B -> A.
+    assert_eq!(
+        call(
+            &cb,
+            Request::SetIncomingAllowed {
+                device: a_id.to_hex(),
+                allowed: false,
+            },
+        )
+        .await
+        .unwrap(),
+        Response::Ok
+    );
+    eventually("only the original outgoing session to remain", || async {
+        let at_b = sessions(&cb).await;
+        let at_a = sessions(&ca).await;
+        at_b.len() == 1
+            && at_a.len() == 1
+            && at_b[0].session.local_id == original.session.local_id
+            && at_b[0].session.state.is_active()
+            && at_a[0].session.session_id == original.session.session_id
+            && at_a[0].session.state.is_active()
+    })
+    .await;
+    assert_eq!(kind(call(&ca, reverse()).await), "permission_denied");
+    let at_b = trusted(&cb).await;
+    assert_eq!(at_b.len(), 1, "denial keeps the pairing");
+    assert_eq!(
+        at_b[0].permissions,
+        Permissions::granted_by_pairing().without(Permissions::INCOMING_SESSION)
+    );
+    assert!(!at_b[0].incoming_allowed);
+
+    call(
+        &cb,
+        Request::SendText {
+            local_id: original.session.local_id,
+            text: "the original outgoing session still works".into(),
+        },
+    )
+    .await
+    .unwrap();
+    eventually(
+        "the original session to deliver text after denial",
+        || async {
+            sessions(&ca).await.iter().any(|session| {
+                session.session.session_id == original.session.session_id
+                    && session.session.texts_received == 1
+            })
+        },
+    )
+    .await;
+
+    drop((ca, cb));
+    a.cleanup().await;
+    b.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn identity_and_pairings_survive_a_restart_and_sessions_reconnect() {
     let mut a = TestDaemon::loopback("restart-a").await;
     let b = TestDaemon::loopback("restart-b").await;
@@ -448,7 +575,93 @@ async fn simulated_pair() -> (SimNode, SimNode) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn devices_are_addressed_by_name_and_pairings_are_bound_to_tailscale_nodes() {
+async fn tailnet_policy_applies_before_first_contact_and_survives_removal_and_restart() {
+    let (mut a, b) = simulated_pair().await;
+    let ca = a.daemon.client().await;
+    let cb = b.daemon.client().await;
+    let change = |allowed| Request::SetIncomingAllowed {
+        device: "nB".into(),
+        allowed,
+    };
+    call(&ca, change(false)).await.unwrap();
+    assert!(trusted(&ca).await.is_empty());
+    assert_eq!(
+        kind(
+            call(
+                &cb,
+                Request::Connect {
+                    target: "a".into(),
+                    pairing_code: None
+                }
+            )
+            .await
+        ),
+        "permission_denied"
+    );
+    call(&ca, change(true)).await.unwrap();
+    let view = connect(&cb, "a", None).await;
+    assert!(
+        view.session
+            .permissions
+            .contains(Permissions::granted_by_pairing())
+    );
+    call(
+        &ca,
+        Request::Revoke {
+            device: b.daemon.daemon().device_id().to_hex(),
+        },
+    )
+    .await
+    .unwrap();
+    no_sessions(&[&ca, &cb]).await;
+    assert!(trusted(&ca).await.is_empty());
+    let devices = call(&ca, Request::ListDevices { refresh: true })
+        .await
+        .unwrap();
+    assert!(
+        matches!(devices, Response::Devices(ref devices) if devices.iter()
+        .any(|device| device.device.stable_id == "nB" && !device.incoming_allowed))
+    );
+    drop(ca);
+    a.daemon.stop().await;
+    a.daemon.daemon = Some(
+        TestDaemon::try_start(
+            &a.daemon.instance,
+            &a.daemon.dir,
+            a.daemon.config.clone(),
+            Some(a.tailscale.clone() as Arc<dyn TailscaleProvider>),
+        )
+        .await
+        .unwrap(),
+    );
+    a.daemon.listener_addr().await;
+    let ca = a.daemon.client().await;
+    assert_eq!(
+        kind(
+            call(
+                &cb,
+                Request::Connect {
+                    target: "a".into(),
+                    pairing_code: None
+                }
+            )
+            .await
+        ),
+        "permission_denied"
+    );
+    call(&ca, change(true)).await.unwrap();
+    connect(&cb, "a", None).await;
+    // Deleting the Tailscale node while connected closes the active session.
+    a.tailscale.update(|snapshot| snapshot.peers.clear());
+    no_sessions(&[&ca, &cb]).await;
+    drop(ca);
+    drop(cb);
+    a.daemon.cleanup().await;
+    b.daemon.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_connect_without_pairing_and_keys_are_bound_to_tailscale_nodes() {
     let (a, b) = simulated_pair().await;
     let (ca, cb) = (a.daemon.client().await, b.daemon.client().await);
     let by_name = |code: Option<String>| Request::Connect {
@@ -457,7 +670,6 @@ async fn devices_are_addressed_by_name_and_pairings_are_bound_to_tailscale_nodes
     };
 
     // Target resolution errors.
-    assert_eq!(kind(call(&cb, by_name(None)).await), "not_paired");
     let request = Request::Connect {
         target: "nobody".into(),
         pairing_code: None,
@@ -482,8 +694,8 @@ async fn devices_are_addressed_by_name_and_pairings_are_bound_to_tailscale_nodes
         "not an address of the tailnet"
     );
 
-    // Pair by name; both sides record the other's Tailscale node.
-    let session = connect(&cb, "a", Some(start_pairing(&ca).await)).await;
+    // No pairing code or pairing mode: current tailnet identities suffice.
+    let session = connect(&cb, "a", None).await;
     assert_eq!(session.session.tailscale_node_id.as_deref(), Some("nA"));
     assert_eq!(
         session.session.remote_addr.unwrap().ip().to_string(),
@@ -517,7 +729,7 @@ async fn devices_are_addressed_by_name_and_pairings_are_bound_to_tailscale_nodes
     let me = devices.iter().find(|d| d.device.is_self).unwrap();
     assert_eq!((me.device.name.as_str(), me.paired), ("b", false));
     let peer = devices.iter().find(|d| !d.device.is_self).unwrap();
-    assert!(peer.paired && !peer.incoming_allowed);
+    assert!(peer.paired && peer.incoming_allowed);
     assert_eq!(peer.paired_device_id, Some(a.daemon.daemon().device_id()));
     assert_eq!(peer.session_local_id, Some(session.session.local_id));
     assert_eq!(peer.session_state.as_deref(), Some("active"));

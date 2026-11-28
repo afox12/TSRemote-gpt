@@ -1,0 +1,241 @@
+//! One native remote window, with independently owned device tabs.
+use super::*;
+
+struct RemoteTab {
+    target: String,
+    app: App,
+}
+
+#[derive(Default)]
+pub(super) struct RemoteWorkspace {
+    tabs: Vec<RemoteTab>,
+    active: usize,
+    focus_requested: bool,
+}
+
+fn target_index<'a>(mut targets: impl Iterator<Item = &'a str>, target: &str) -> Option<usize> {
+    targets.position(|known| known.eq_ignore_ascii_case(target))
+}
+
+impl App {
+    pub(super) fn open_remote_workspace(&mut self, ctx: &egui::Context, target: String) {
+        if ctx.embed_viewports() {
+            if let Err(error) = crate::local::open_remote_window(self.instance.as_deref(), &target)
+            {
+                self.backend.notify(false, error);
+            }
+            return;
+        }
+        let mut workspace = self.remote_workspace.take().unwrap_or_default();
+        if let Some(index) = target_index(
+            workspace.tabs.iter().map(|tab| tab.target.as_str()),
+            &target,
+        ) {
+            workspace.select(index, ctx);
+        } else {
+            workspace.deactivate(ctx);
+            let repaint = ctx.clone();
+            let backend = Backend::spawn(self.instance.clone(), move || repaint.request_repaint());
+            let preferences = crate::settings::Preferences::load(self.instance.as_deref())
+                .unwrap_or_else(|_| self.preferences.clone());
+            let mut app = App::new(
+                backend,
+                Some(target.clone()),
+                self.instance.clone(),
+                preferences,
+            );
+            app.remote_child = true;
+            workspace.tabs.push(RemoteTab { target, app });
+            workspace.active = workspace.tabs.len() - 1;
+        }
+        workspace.focus_requested = true;
+        self.remote_workspace = Some(workspace);
+    }
+
+    pub(super) fn show_remote_workspace(&mut self, ctx: &egui::Context) {
+        let Some(mut workspace) = self.remote_workspace.take() else {
+            return;
+        };
+        let mut close = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("tsremote-remote-workspace"),
+            egui::ViewportBuilder::default()
+                .with_title("TS Remote · 远程控制")
+                .with_inner_size([1280.0, 800.0])
+                .with_min_inner_size([720.0, 520.0]),
+            |ui, _class| {
+                let ctx = ui.ctx().clone();
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                    workspace.deactivate(&ctx);
+                    return;
+                }
+                if workspace.focus_requested {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    workspace.focus_requested = false;
+                }
+                let mut select = None;
+                let mut remove = None;
+                let mut add_device = false;
+                egui::Panel::top("remote-device-tabs").show(ui, |ui| {
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (index, tab) in workspace.tabs.iter().enumerate() {
+                                let name = tab
+                                    .app
+                                    .backend
+                                    .read(|m| m.viewing.as_ref().map(|v| v.peer.clone()))
+                                    .filter(|name| !name.is_empty())
+                                    .unwrap_or_else(|| tab.target.clone());
+                                if ui
+                                    .selectable_label(workspace.active == index, name)
+                                    .clicked()
+                                {
+                                    select = Some(index);
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("结束此设备的远控")
+                                    .clicked()
+                                {
+                                    remove = Some(index);
+                                }
+                                ui.separator();
+                            }
+                            add_device = ui.button("＋ 添加设备").clicked();
+                        });
+                    });
+                });
+                if let Some(index) = select {
+                    workspace.select(index, &ctx);
+                }
+                if let Some(index) = remove {
+                    workspace.remove(index, &ctx);
+                }
+                if add_device {
+                    ctx.send_viewport_cmd_to(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportCommand::Visible(true),
+                    );
+                    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+                }
+                let mut ended = None;
+                if let Some(tab) = workspace.tabs.get_mut(workspace.active) {
+                    // Popup, keyboard focus and edit state belong to this device.
+                    ui.push_id(&tab.target, |ui| tab.app.render_ui(ui));
+                    if tab.app.remote_closed {
+                        ended = Some(workspace.active);
+                    }
+                }
+                if let Some(index) = ended {
+                    workspace.remove(index, &ctx);
+                }
+                close |= workspace.tabs.is_empty();
+            },
+        );
+        if !close {
+            self.remote_workspace = Some(workspace);
+        }
+    }
+}
+
+impl RemoteWorkspace {
+    fn deactivate(&mut self, ctx: &egui::Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if let Some(id) = tab.app.viewed {
+                tab.app.release_remote_input(id);
+                tab.app.stop_microphone(id);
+                tab.app.backend.send(Command::SetAudio {
+                    local_id: id,
+                    enabled: false,
+                });
+            }
+            tab.app.clipboard = None;
+            tab.app.pending_clipboard = None;
+            tab.app.control_center_open = false;
+            tab.app.show_shortcut_config = false;
+            tab.app.show_custom_quality = false;
+            tab.app.screen_menu = ScreenMenu::None;
+        }
+        egui::Popup::close_all(ctx);
+    }
+    fn select(&mut self, index: usize, ctx: &egui::Context) {
+        if index == self.active || index >= self.tabs.len() {
+            return;
+        }
+        self.deactivate(ctx);
+        self.active = index;
+        if let Some(tab) = self.tabs.get(index)
+            && let Some(id) = tab.app.viewed
+        {
+            tab.app.backend.send(Command::SetAudio {
+                local_id: id,
+                enabled: tab.app.sound,
+            });
+        }
+    }
+    fn remove(&mut self, index: usize, ctx: &egui::Context) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let active_removed = index == self.active;
+        if active_removed {
+            self.deactivate(ctx);
+        }
+        self.tabs.remove(index);
+        self.active = if index < self.active {
+            self.active - 1
+        } else {
+            self.active.min(self.tabs.len().saturating_sub(1))
+        };
+        if active_removed
+            && let Some(tab) = self.tabs.get(self.active)
+            && let Some(id) = tab.app.viewed
+        {
+            tab.app.backend.send(Command::SetAudio {
+                local_id: id,
+                enabled: tab.app.sound,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn opening_a_known_device_selects_its_existing_tab() {
+        assert_eq!(
+            target_index(["node-a", "Node-B"].into_iter(), "node-b"),
+            Some(1)
+        );
+        assert_eq!(target_index(["node-a"].into_iter(), "node-c"), None);
+    }
+    #[test]
+    fn custom_megabytes_are_converted_to_protocol_bits_without_losing_other_settings() {
+        let quality = Quality {
+            max_width: 2880,
+            fps: 90,
+            bitrate_kbps: 8000,
+        };
+        let wanted = quality.with_bitrate_mb_per_sec(2.5);
+        assert_eq!(
+            wanted,
+            Quality {
+                max_width: 2880,
+                fps: 90,
+                bitrate_kbps: 20_000
+            }
+        );
+        assert_eq!(wanted.bitrate_mb_per_sec(), 2.5);
+        assert_eq!(quality.with_bitrate_mb_per_sec(f64::NAN), quality);
+        assert_eq!(
+            quality.with_bitrate_mb_per_sec(-1.0).bitrate_kbps,
+            VideoRequest::MIN_BITRATE_KBPS
+        );
+        assert_eq!(
+            quality.with_bitrate_mb_per_sec(1e9).bitrate_kbps,
+            VideoRequest::MAX_BITRATE_KBPS
+        );
+    }
+}

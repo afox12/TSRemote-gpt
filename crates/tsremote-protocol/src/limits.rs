@@ -5,7 +5,12 @@
 //! limits and must not raise these.
 
 /// Absolute upper bound of a stream frame payload, for any channel.
-pub const MAX_FRAME_PAYLOAD: u32 = 1024 * 1024;
+///
+/// Video frames can legitimately be several megabytes at high resolution and
+/// bitrate.  Keeping this at 1 MiB caused the encoder's oversize-frame
+/// fallback to repeatedly halve the requested bitrate, so a setting such as
+/// 100 MB/s settled around 5--6 MB/s in practice.
+pub const MAX_FRAME_PAYLOAD: u32 = 8 * 1024 * 1024 + 64;
 
 /// Upper bound of a payload on the control stream.
 pub const MAX_CONTROL_PAYLOAD: u32 = 64 * 1024;
@@ -51,7 +56,7 @@ pub const MAX_EXTENSION_DATA: usize = 1024;
 pub const MAX_DATAGRAM_PAYLOAD: usize = 1100;
 
 /// Largest encoded picture carried in one `VideoPacket`.
-pub const MAX_VIDEO_DATA: usize = 1_000_000;
+pub const MAX_VIDEO_DATA: usize = 8 * 1024 * 1024;
 
 /// Upper bound of a `VideoPacket` body (picture plus a small header).
 pub const MAX_VIDEO_PAYLOAD: u32 = MAX_VIDEO_DATA as u32 + 64;
@@ -73,3 +78,6 @@ pub const MAX_FILE_CHUNK_PAYLOAD: u32 = MAX_FILE_CHUNK as u32 + 16;
 
 /// Most displays listed in a `ScreenInfo`.
 pub const MAX_DISPLAYS: usize = 16;
+
+/// All modes returned by the bounded Windows enumeration (TSRP 1.2).
+pub const MAX_DESKTOP_MODES: usize = 4096;

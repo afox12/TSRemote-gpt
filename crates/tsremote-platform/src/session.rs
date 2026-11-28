@@ -2,21 +2,29 @@
 //!
 //! Services run in session 0, which is isolated from every desktop. To show
 //! or capture anything, the service starts a helper (the desktop agent) in
-//! the session of the logged-on user, with that user's token and rights.
+//! the session of the logged-on user. The installed service starts a SYSTEM
+//! desktop helper there to capture and control the UAC secure desktop.
 
 use std::ffi::c_void;
 use std::path::Path;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, DuplicateTokenEx, ImpersonateLoggedOnUser, LookupPrivilegeValueW,
+    RevertToSelf, SE_PRIVILEGE_ENABLED, SE_TCB_NAME, SecurityImpersonation, SetTokenInformation,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrimary, TokenSessionId,
+};
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSGetActiveConsoleSessionId,
     WTSQuerySessionInformationW, WTSQueryUserToken, WTSUserName,
 };
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess,
-    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcess,
+    GetExitCodeProcess, OpenProcessToken, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -84,6 +92,92 @@ impl SessionUserToken {
         })
     }
 
+    /// Duplicates the installed service's own SYSTEM token into an active
+    /// interactive session. This never obtains a token from another process.
+    /// Only the already-installed LocalSystem service may call it.
+    pub fn system_for_session(session_id: u32) -> Result<Self> {
+        let info = crate::security::current_token_info()?;
+        validate_system_source(&info, session_id)?;
+        let mut raw = HANDLE::default();
+        // SAFETY: current process and a live owned output handle.
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES,
+                &mut raw,
+            )
+        }
+        .map_err(PlatformError::win32("OpenProcessToken(SYSTEM helper)"))?;
+        let source = OwnedHandle(raw);
+        let mut privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        // SAFETY: local privilege lookup and correctly sized privilege structure.
+        unsafe { LookupPrivilegeValueW(None, SE_TCB_NAME, &mut privileges.Privileges[0].Luid) }
+            .map_err(PlatformError::win32(
+                "LookupPrivilegeValueW(SeTcbPrivilege)",
+            ))?;
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        // SAFETY: the source is our own token, never a client impersonation token.
+        unsafe { AdjustTokenPrivileges(source.raw(), false, Some(&privileges), 0, None, None) }
+            .map_err(PlatformError::win32(
+                "AdjustTokenPrivileges(SeTcbPrivilege)",
+            ))?;
+        let mut duplicate = HANDLE::default();
+        // SAFETY: Windows creates an owned primary token with only required rights.
+        unsafe {
+            DuplicateTokenEx(
+                source.raw(),
+                TOKEN_QUERY
+                    | TOKEN_DUPLICATE
+                    | TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_ADJUST_SESSIONID
+                    | TOKEN_ADJUST_DEFAULT,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut duplicate,
+            )
+        }
+        .map_err(PlatformError::win32("DuplicateTokenEx(SYSTEM helper)"))?;
+        let handle = OwnedHandle(duplicate);
+        // SAFETY: TokenSessionId requires one u32; the new token is private.
+        unsafe {
+            SetTokenInformation(
+                handle.raw(),
+                TokenSessionId,
+                (&raw const session_id).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .map_err(PlatformError::win32("SetTokenInformation(TokenSessionId)"))?;
+        let token = Self { handle, session_id };
+        let actual = token.info()?;
+        if !actual.is_system() || actual.session_id != session_id {
+            return Err(PlatformError::AccessDenied(
+                "SYSTEM desktop token has an unexpected identity or session".into(),
+            ));
+        }
+        Ok(token)
+    }
+
+    /// Synchronous user-scoped file operation. Reverts before returning,
+    /// including unwinding, so SYSTEM desktop control cannot elevate file writes.
+    pub fn with_impersonation<T>(&self, operation: impl FnOnce() -> T) -> Result<T> {
+        // SAFETY: token belongs to the active session user and remains alive.
+        unsafe { ImpersonateLoggedOnUser(self.handle.raw()) }
+            .map_err(PlatformError::win32("ImpersonateLoggedOnUser"))?;
+        let _guard = RevertUser;
+        Ok(operation())
+    }
+
+    /// Resolves the Downloads known folder using this user token, even
+    /// when the desktop helper itself is SYSTEM.
+    pub fn downloads_dir(&self) -> Option<std::path::PathBuf> {
+        crate::shell::downloads_dir_with_token(Some(self.handle.raw()))
+    }
+
     pub fn session_id(&self) -> u32 {
         self.session_id
     }
@@ -91,6 +185,26 @@ impl SessionUserToken {
     /// User, session and elevation of the token.
     pub fn info(&self) -> Result<TokenInfo> {
         query_token(self.handle.raw())
+    }
+}
+
+fn validate_system_source(source: &TokenInfo, session_id: u32) -> Result<()> {
+    if !source.is_system() || source.session_id != 0 || session_id == 0 || session_id == NO_SESSION
+    {
+        return Err(PlatformError::AccessDenied(
+            "only the installed LocalSystem service may start a secure-desktop helper in an interactive session".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+struct RevertUser;
+impl Drop for RevertUser {
+    fn drop(&mut self) {
+        // SAFETY: paired with ImpersonateLoggedOnUser on this same thread.
+        if unsafe { RevertToSelf() }.is_err() {
+            std::process::abort();
+        }
     }
 }
 
@@ -340,6 +454,48 @@ mod tests {
                 assert_eq!(token.session_id(), session);
             }
             Err(e) => assert!(e.is_access_denied(), "{e:?}"),
+        }
+    }
+
+    #[test]
+    fn secure_desktop_token_requires_the_installed_system_service() {
+        let source = TokenInfo {
+            user_sid: crate::security::SID_LOCAL_SYSTEM.to_owned(),
+            session_id: 0,
+            elevated: true,
+        };
+        assert!(validate_system_source(&source, 7).is_ok());
+        assert!(validate_system_source(&source, 0).is_err());
+        assert!(validate_system_source(&source, NO_SESSION).is_err());
+        assert!(
+            validate_system_source(
+                &TokenInfo {
+                    session_id: 7,
+                    ..source.clone()
+                },
+                7
+            )
+            .is_err()
+        );
+        assert!(
+            validate_system_source(
+                &TokenInfo {
+                    user_sid: "S-1-5-21-123-1001".into(),
+                    ..source
+                },
+                7
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ordinary_process_cannot_create_a_system_desktop_token() {
+        if !crate::security::current_token_info().unwrap().is_system() {
+            assert!(matches!(
+                SessionUserToken::system_for_session(7),
+                Err(PlatformError::AccessDenied(_))
+            ));
         }
     }
 }

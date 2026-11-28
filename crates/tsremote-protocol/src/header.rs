@@ -145,7 +145,8 @@ mod tests {
 
     fn sample() -> FrameHeader {
         FrameHeader {
-            version: Version::CURRENT,
+            // Keep the stable TSRP 1.0 header fixture when CURRENT advances.
+            version: Version::V1_0,
             message_type: 0x0020,
             flags: FrameFlags::EXTENSIONS,
             session_id: SessionId::from_bytes([7; 16]),

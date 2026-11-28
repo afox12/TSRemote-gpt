@@ -30,6 +30,7 @@ use tsremote_protocol::{
 };
 use tsremote_security::auth::{self, AuthContext};
 use tsremote_security::pairing::{ClientPairing, PairingContext, ServerPairing};
+use tsremote_security::secret::PairingSecret;
 use tsremote_security::{
     PairingCode, PairingError, PairingManager, TrustStore, TrustedDevice, random,
 };
@@ -160,6 +161,32 @@ fn node_mismatch(trusted: &TrustedDevice, node: Option<&NodeInfo>, require: bool
     }
 }
 
+fn remember_tailnet(
+    trust: &TrustStore,
+    peer: &PeerDescriptor,
+    node: &NodeInfo,
+) -> Result<(), SessionError> {
+    let previous = trust.get(&peer.device_id);
+    trust
+        .remember_tailnet(TrustedDevice {
+            device_id: peer.device_id,
+            name: peer.name.clone(),
+            paired_at_unix: previous
+                .as_ref()
+                .map_or_else(unix_now_secs, |d| d.paired_at_unix),
+            last_seen_unix: unix_now_secs(),
+            permissions: previous
+                .as_ref()
+                .map_or(Permissions::granted_by_pairing(), |d| d.permissions),
+            tailscale_node_id: Some(node.stable_id.clone()),
+            tailscale_name: Some(node.name.clone()),
+            // Tailnet authentication does not use this legacy pairing secret.
+            secret: previous
+                .map_or_else(|| PairingSecret::from_bytes(random::bytes()), |d| d.secret),
+        })
+        .map_err(|e| SessionError::new(FailureKind::TailscaleIdentity, e.to_string()))
+}
+
 /// Runs the handshake as the connecting device.
 pub(crate) async fn client_handshake(
     connection: &PeerConnection,
@@ -174,7 +201,11 @@ pub(crate) async fn client_handshake(
         device_name: params.device_name.to_owned(),
         app_version: tsremote_core::version::VERSION.to_owned(),
         platform: PLATFORM.to_owned(),
-        capabilities: Capabilities::current(),
+        capabilities: if params.require_node {
+            Capabilities::current()
+        } else {
+            Capabilities::current().without(Capabilities::TAILNET_AUTH)
+        },
         nonce: client_nonce,
     });
     let trace_id: [u8; 16] = random::bytes();
@@ -292,12 +323,55 @@ pub(crate) async fn client_handshake(
             )
         })?;
         paired_now = true;
+    } else if params.require_node && server.capabilities.contains(Capabilities::TAILNET_AUTH) {
+        let node = params.node.ok_or_else(|| {
+            SessionError::new(
+                FailureKind::TailscaleIdentity,
+                "the remote Tailscale node was not verified",
+            )
+        })?;
+        remember_tailnet(params.trust, &server, node)?;
+        let secret = PairingSecret::from_bytes(*connection.channel_binding());
+        let ctx = AuthContext {
+            client_id: &params.device_id,
+            server_id: &server_id,
+            client_nonce: &client_nonce,
+            server_nonce: &server_hello.nonce,
+            channel_binding: connection.channel_binding(),
+        };
+        channel
+            .send(
+                SessionId::ZERO,
+                &Message::AuthRequest(AuthRequest {
+                    proof: auth::client_proof(&secret, &ctx),
+                }),
+            )
+            .await?;
+        let response = match channel.recv_message().await? {
+            Message::AuthResponse(response) => response,
+            other => return Err(unexpected("AuthResponse", &other)),
+        };
+        if !auth::verify_server_proof(&secret, &ctx, &response.proof) {
+            connection.close(close_code::UNAUTHORIZED, "auth failed");
+            return Err(SessionError::new(
+                FailureKind::AuthFailed,
+                "TLS channel proof failed",
+            ));
+        }
     } else {
         let Some(trusted) = params.trust.get(&server_id) else {
             connection.close(close_code::NORMAL, "not paired");
             return Err(SessionError::new(
-                FailureKind::NotPaired,
-                "this device is not paired with the remote device",
+                if params.require_node {
+                    FailureKind::UnsupportedVersion
+                } else {
+                    FailureKind::NotPaired
+                },
+                if params.require_node {
+                    "the remote background does not support direct Tailscale authorization; update TS Remote on both computers"
+                } else {
+                    "this device is not paired with the remote device"
+                },
             ));
         };
         if node_mismatch(&trusted, params.node, params.require_node) {
@@ -468,6 +542,19 @@ pub(crate) async fn server_authenticate(
             )
             .await);
     }
+    if params.require_node
+        && node
+            .as_ref()
+            .is_some_and(|n| !params.trust.tailnet_allowed(&n.stable_id))
+    {
+        return Err(channel
+            .reject(
+                connection,
+                ErrorCode::PERMISSION_DENIED,
+                "this Tailscale device is not allowed to control this computer",
+            )
+            .await);
+    }
 
     let server_nonce: [u8; 32] = random::bytes();
     let server_hello = Message::ServerHello(ServerHello {
@@ -476,7 +563,11 @@ pub(crate) async fn server_authenticate(
         device_name: params.device_name.to_owned(),
         app_version: tsremote_core::version::VERSION.to_owned(),
         platform: PLATFORM.to_owned(),
-        capabilities: Capabilities::current(),
+        capabilities: if params.require_node {
+            Capabilities::current()
+        } else {
+            Capabilities::current().without(Capabilities::TAILNET_AUTH)
+        },
         nonce: server_nonce,
         paired: params.trust.contains(&peer_id),
         pairing_available: params.pairing.is_active(),
@@ -491,6 +582,49 @@ pub(crate) async fn server_authenticate(
     };
 
     match channel.recv_message().await? {
+        Message::AuthRequest(request)
+            if params.require_node && peer.capabilities.contains(Capabilities::TAILNET_AUTH) =>
+        {
+            let verified_node = node.as_ref().expect("required node was checked above");
+            if let Err(error) = remember_tailnet(params.trust, &peer, verified_node) {
+                return Err(channel
+                    .reject(connection, ErrorCode::TAILSCALE_IDENTITY, &error.message)
+                    .await);
+            }
+            let secret = PairingSecret::from_bytes(*connection.channel_binding());
+            let ctx = AuthContext {
+                client_id: &peer_id,
+                server_id: &params.device_id,
+                client_nonce: &hello.nonce,
+                server_nonce: &server_nonce,
+                channel_binding: connection.channel_binding(),
+            };
+            if !auth::verify_client_proof(&secret, &ctx, &request.proof) {
+                return Err(channel
+                    .reject(
+                        connection,
+                        ErrorCode::AUTH_FAILED,
+                        "TLS channel proof failed",
+                    )
+                    .await);
+            }
+            let permissions = Permissions::granted_by_pairing();
+            channel
+                .send(
+                    SessionId::ZERO,
+                    &Message::AuthResponse(AuthResponse {
+                        proof: auth::server_proof(&secret, &ctx),
+                        granted: permissions,
+                    }),
+                )
+                .await?;
+            Ok(ServerAuth {
+                peer,
+                permissions,
+                paired_now: false,
+                node,
+            })
+        }
         Message::AuthRequest(request) => {
             let Some(trusted) = params.trust.get(&peer_id) else {
                 return Err(channel

@@ -22,9 +22,13 @@ tsremote-codec = { workspace = true }
 tsremote-audio = { workspace = true }
 tokio = { workspace = true }
 eframe = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
 
 [dev-dependencies]
 tsremote-service = { workspace = true }
+tsremote-tailscale = { workspace = true }
+async-trait = { workspace = true }
 
 [lints]
 workspace = true

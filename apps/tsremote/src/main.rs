@@ -56,6 +56,9 @@ struct Cli {
     /// Print machine readable JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// Start hidden with a notification icon (used by Windows sign-in startup).
+    #[arg(long)]
+    background: bool,
     /// Without a command the window is opened.
     #[command(subcommand)]
     command: Option<Command>,
@@ -127,7 +130,7 @@ enum Command {
         /// Name or device id from `tsremote trusted`.
         device: String,
     },
-    /// Allow a paired device to connect to this device.
+    /// Allow a paired device to view and control this device, including audio, clipboard and files.
     Allow { device: String },
     /// Forbid a paired device to connect to this device (pairing is kept).
     Deny { device: String },
@@ -147,6 +150,9 @@ enum Command {
         /// Replace IP addresses with placeholders, for sharing the report.
         #[arg(long)]
         redact: bool,
+        /// Save the report to a new text file (existing files are never overwritten).
+        #[arg(long, value_name = "FILE")]
+        output: Option<std::path::PathBuf>,
     },
     /// Stop a service running in console mode.
     Shutdown,
@@ -230,6 +236,13 @@ fn print_event(event: &Event, states: &mut HashMap<u64, String>) {
             "desktop agent: {}",
             serde_json::to_string(view).unwrap_or_default()
         )),
+        Event::InputStatus { blocked, reason } => Some(if *blocked {
+            reason
+                .clone()
+                .unwrap_or_else(|| "Windows is blocking remote input.".to_owned())
+        } else {
+            "Windows accepts remote input again.".to_owned()
+        }),
         Event::TrustChanged => Some("the list of paired devices changed".to_owned()),
         Event::PairingChanged { active } => Some(format!(
             "pairing mode {}",
@@ -297,25 +310,39 @@ async fn run(command: Command, ctx: Context_) -> anyhow::Result<()> {
                 no_start,
                 in_place,
                 firewall,
-            } => service_cmd::install(!no_start, in_place, firewall),
+            } => service_cmd::install(!no_start, in_place, firewall).await,
             ServiceCommand::Uninstall => service_cmd::uninstall(),
-            ServiceCommand::Start => service_cmd::start(),
+            ServiceCommand::Start => service_cmd::start().await,
             ServiceCommand::Stop => service_cmd::stop(),
             ServiceCommand::Status => service_cmd::status(),
             ServiceCommand::Run | ServiceCommand::Console(_) => {
                 unreachable!("long-running roles are dispatched before the client runtime starts")
             }
         },
-        Command::Diagnostics { target, redact } => {
+        Command::Diagnostics {
+            target,
+            redact,
+            output,
+        } => {
             let report = diagnostics::report(ctx.instance.as_deref(), target.as_deref()).await;
-            print!(
-                "{}",
-                if redact {
-                    output::redact(&report)
-                } else {
-                    report
-                }
-            );
+            let report = if redact {
+                output::redact(&report)
+            } else {
+                report
+            };
+            let report = if ctx.json {
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema_version": 1, "version": tsremote_core::version::VERSION, "report": report
+                }))?
+            } else {
+                report
+            };
+            if let Some(path) = output {
+                diagnostics::export(&path, &report)?;
+                println!("Saved diagnostics to {}.", path.display());
+            } else {
+                print!("{report}");
+            }
             Ok(())
         }
         Command::Status => match ctx
@@ -504,8 +531,34 @@ async fn run(command: Command, ctx: Context_) -> anyhow::Result<()> {
                 device: device.clone(),
                 allowed: true,
             };
-            ctx.client().await?.call(request, TIMEOUT).await?;
-            println!("{device} may now connect to this device.");
+            let client = ctx.client().await?;
+            client.call(request, TIMEOUT).await?;
+            let response = client.call(Request::ListTrusted, TIMEOUT).await?;
+            let Response::Trusted(trusted) = response else {
+                return Err(unexpected(response));
+            };
+            let query = device.trim();
+            let prefix: String = query
+                .chars()
+                .filter(|c| !matches!(c, '-' | ':' | ' '))
+                .collect::<String>()
+                .to_lowercase();
+            let is_prefix = prefix.len() >= 8 && prefix.bytes().all(|b| b.is_ascii_hexdigit());
+            let granted = trusted.iter().any(|entry| {
+                (entry.name.eq_ignore_ascii_case(query)
+                    || (is_prefix && entry.device_id.to_hex().starts_with(&prefix)))
+                    && entry
+                        .permissions
+                        .contains(tsremote_protocol::Permissions::granted_by_pairing())
+            });
+            if !granted {
+                anyhow::bail!(
+                    "the background service has not granted full remote control. Update the installed background program to 0.2.4 or later, then run allow again; opening a new window does not update the service."
+                );
+            }
+            println!(
+                "{device} may now view and control this device, including audio, clipboard text and file transfer. Reconnect from that device to use the updated permissions."
+            );
             Ok(())
         }
         Command::Deny { device } => {
@@ -561,7 +614,7 @@ fn main() -> ExitCode {
     // Roles that run for the life of the process set up their own runtime.
     let command = match cli.command {
         None => {
-            return match tsremote_gui::run(instance, None) {
+            return match tsremote_gui::run_with_background(instance, None, cli.background) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => report_error(&anyhow::anyhow!("cannot open the window: {e}")),
             };

@@ -29,6 +29,32 @@ use crate::{agent_host, control, files, listener, monitor};
 /// Time sessions get to close cleanly when the daemon stops.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_missing_identity_never_orphans_existing_pairings() {
+        let instance = format!("identity-{}", std::process::id());
+        let dir =
+            std::env::temp_dir().join(format!("tsremote-identity-guard-{}", std::process::id()));
+        let paths = AppPaths::with_data_dir(DataScope::User, &dir, Some(&instance)).unwrap();
+        paths.ensure_dirs().unwrap();
+        let existing = b"existing paired-device records must remain untouched";
+        std::fs::write(paths.trust_store_file(), existing).unwrap();
+        let result = Daemon::start(DaemonOptions::new(
+            RunMode::Console,
+            paths.clone(),
+            Config::default(),
+        ))
+        .await;
+        assert!(matches!(result, Err(DaemonError::Untrusted { .. })));
+        assert!(!paths.identity_file().exists());
+        assert_eq!(std::fs::read(paths.trust_store_file()).unwrap(), existing);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// How the daemon was started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
@@ -137,6 +163,9 @@ pub struct Daemon {
     tasks: Vec<JoinHandle<()>>,
 }
 
+#[cfg(test)]
+mod viewer_tests;
+
 impl Daemon {
     /// Starts the daemon. Must be called inside a Tokio runtime.
     pub async fn start(options: DaemonOptions) -> Result<Self, DaemonError> {
@@ -166,9 +195,12 @@ impl Daemon {
                 PipeAccess::User(user_sid.clone()),
                 PipeAccess::User(user_sid.clone()),
             ),
-            // The agent's account is only known when it is started; the pipe
-            // handler verifies the exact process instead.
-            RunMode::Service => (PipeAccess::InteractiveUsers, PipeAccess::InteractiveUsers),
+            // Privileged desktop agents are SYSTEM; still verify their
+            // exact process, interactive session and image after connecting.
+            RunMode::Service => (
+                PipeAccess::InteractiveUsers,
+                PipeAccess::User(tsremote_platform::security::SID_LOCAL_SYSTEM.to_owned()),
+            ),
         };
         let control_pipe = PipeServer::bind(&paths.control_pipe_name(), &control_access, 16)
             .map_err(|e| match e {
@@ -179,6 +211,12 @@ impl Daemon {
             })?;
         let agent_pipe = PipeServer::bind(&paths.agent_pipe_name(), &agent_access, 4)?;
 
+        if !paths.identity_file().is_file() && paths.trust_store_file().is_file() {
+            return Err(DaemonError::Untrusted {
+                path: paths.identity_file().display().to_string(),
+                reason: "the device identity is missing while paired-device records still exist; restore the matching identity backup or select the original data source instead of generating a replacement".to_owned(),
+            });
+        }
         let (identity, created) = DeviceIdentity::load_or_create(&paths.identity_file())?;
         let identity = Arc::new(identity);
         if created {
@@ -244,11 +282,13 @@ impl Daemon {
             activity,
             audio_on: AtomicBool::new(false),
             clipboard_in: broadcast::channel(16).0,
+            video_viewers: tokio::sync::Mutex::new(crate::viewers::Viewers::default()),
             agent_data,
             agent_data_rx: tokio::sync::Mutex::new(agent_data_rx),
             file_verdicts: Mutex::new(HashMap::new()),
             agent_cmd: broadcast::channel(256).0,
             capture_target: Mutex::new(None),
+            capture_fence: crate::state::CaptureFence::default(),
         });
         tracing::info!(
             version = tsremote_core::version::VERSION,

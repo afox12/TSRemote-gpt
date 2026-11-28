@@ -5,7 +5,11 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest message accepted or produced, in bytes.
-pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+///
+/// Video frames are carried as JSON with base64 data over the local agent and
+/// control pipes.  The limit therefore needs headroom above the wire frame
+/// limit (base64 expands the payload by roughly one third).
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Framing errors.
 #[derive(Debug, thiserror::Error)]

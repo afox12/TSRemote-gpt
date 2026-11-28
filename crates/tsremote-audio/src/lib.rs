@@ -10,15 +10,21 @@
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
+mod speaker;
+pub use speaker::{SpeakerMuteLease, speakers_muted};
+
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
-    WAVEFORMATEX, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE,
+    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
+    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToString};
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
 };
+use windows::core::{GUID, PCWSTR};
 
 /// Samples per second and channel.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -67,16 +73,38 @@ fn format() -> WAVEFORMATEX {
 /// An audio client on the default output device, initialised for the fixed
 /// format with the given extra stream flags.
 fn open_default_output(extra_flags: u32) -> Result<IAudioClient> {
+    // Keep the default pre-volume loopback tap. Do not enable
+    // AUDCLNT_STREAMOPTIONS_POST_VOLUME_LOOPBACK: endpoint mute is used to
+    // silence the host speakers while this stream continues to the viewer.
+    open_client(None, false, extra_flags)
+}
+
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    // SAFETY: COM initialisation is per thread; an existing apartment is kept.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|e| AudioError::Unavailable(e.to_string()))
+    }
+}
+
+fn open_client(
+    output_id: Option<&str>,
+    microphone: bool,
+    extra_flags: u32,
+) -> Result<IAudioClient> {
     // SAFETY: plain COM calls; `format` lives for the call that reads it.
     unsafe {
         // A thread that already uses another apartment keeps it.
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| AudioError::Unavailable(e.to_string()))?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .map_err(|e| AudioError::Unavailable(e.to_string()))?;
+        let enumerator = enumerator()?;
+        let device = if let Some(id) = output_id {
+            let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
+            enumerator.GetDevice(PCWSTR(wide.as_ptr()))
+        } else {
+            enumerator
+                .GetDefaultAudioEndpoint(if microphone { eCapture } else { eRender }, eConsole)
+        }
+        .map_err(|e| AudioError::Unavailable(e.to_string()))?;
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| AudioError::Unavailable(e.to_string()))?;
@@ -94,6 +122,66 @@ fn open_default_output(extra_flags: u32) -> Result<IAudioClient> {
             )
             .map_err(win("IAudioClient::Initialize"))?;
         Ok(client)
+    }
+}
+
+/// A render endpoint already installed in Windows. A virtual audio cable's
+/// render endpoint can feed its paired recording endpoint; this library does
+/// not install a driver or turn a physical speaker into a recording device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+}
+
+/// Active output endpoints, including any existing virtual audio cables.
+pub fn output_devices() -> Result<Vec<OutputDevice>> {
+    // SAFETY: COM objects remain on this thread; Windows-owned strings and
+    // variants are freed with the matching COM functions.
+    unsafe {
+        let devices = enumerator()?
+            .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            .map_err(win("EnumAudioEndpoints"))?;
+        let count = devices
+            .GetCount()
+            .map_err(win("IMMDeviceCollection::GetCount"))?;
+        let mut outputs = Vec::new();
+        for index in 0..count.min(16) {
+            let device: IMMDevice = devices
+                .Item(index)
+                .map_err(win("IMMDeviceCollection::Item"))?;
+            let id = device.GetId().map_err(win("IMMDevice::GetId"))?;
+            let text = id.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(id.0.cast()));
+            if text.is_empty() || text.len() > 1024 {
+                continue;
+            }
+            let key = PROPERTYKEY {
+                fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+                pid: 14,
+            };
+            let name = device
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| {
+                    let mut value = store.GetValue(&key).ok()?;
+                    let mut buffer = [0u16; 512];
+                    let converted = PropVariantToString(&value, &mut buffer).is_ok();
+                    let _ = PropVariantClear(&mut value);
+                    converted.then(|| {
+                        String::from_utf16_lossy(
+                            &buffer[..buffer
+                                .iter()
+                                .position(|unit| *unit == 0)
+                                .unwrap_or(buffer.len())],
+                        )
+                    })
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| text.clone());
+            outputs.push(OutputDevice { id: text, name });
+        }
+        Ok(outputs)
     }
 }
 
@@ -163,6 +251,30 @@ impl LoopbackCapture {
     }
 }
 
+/// Captures the default Windows recording endpoint. Creation is explicit:
+/// callers must only start this after the user enables microphone forwarding.
+pub struct MicrophoneCapture(LoopbackCapture);
+
+impl MicrophoneCapture {
+    pub fn new() -> Result<Self> {
+        let client = open_client(None, true, 0)?;
+        // SAFETY: the client was initialised for capture on this thread.
+        let capture = unsafe {
+            let capture: IAudioCaptureClient =
+                client.GetService().map_err(win("IAudioCaptureClient"))?;
+            client
+                .Start()
+                .map_err(win("IAudioClient::Start microphone"))?;
+            capture
+        };
+        Ok(Self(LoopbackCapture { client, capture }))
+    }
+
+    pub fn read(&mut self, out: &mut Vec<i16>) -> Result<usize> {
+        self.0.read(out)
+    }
+}
+
 impl Drop for LoopbackCapture {
     fn drop(&mut self) {
         // SAFETY: plain COM call.
@@ -181,6 +293,24 @@ pub struct Player {
 impl Player {
     pub fn new() -> Result<Self> {
         let client = open_default_output(0)?;
+        Self::from_client(client)
+    }
+
+    /// Opens an explicit, existing render endpoint. Used for microphone
+    /// forwarding to a virtual cable selected by the controlling user.
+    pub fn on_output(output_id: &str) -> Result<Self> {
+        if !output_devices()?
+            .iter()
+            .any(|device| device.id == output_id)
+        {
+            return Err(AudioError::Unavailable(
+                "the selected output endpoint is no longer available".into(),
+            ));
+        }
+        Self::from_client(open_client(Some(output_id), false, 0)?)
+    }
+
+    fn from_client(client: IAudioClient) -> Result<Self> {
         // SAFETY: plain COM calls on an initialised client.
         let (render, capacity) = unsafe {
             let render: IAudioRenderClient =
@@ -284,6 +414,21 @@ mod tests {
         assert!(is_silent(&[]));
         assert!(is_silent(&[0, 0, 0]));
         assert!(!is_silent(&[0, 1, 0]));
+    }
+
+    #[test]
+    fn explicit_output_never_falls_back_to_the_default_speaker() {
+        assert!(Player::on_output("tsremote-this-endpoint-does-not-exist").is_err());
+        if let Ok(outputs) = output_devices() {
+            assert!(
+                outputs
+                    .iter()
+                    .all(|output| !output.id.is_empty() && !output.name.is_empty())
+            );
+            let ids: std::collections::HashSet<_> =
+                outputs.iter().map(|output| &output.id).collect();
+            assert_eq!(ids.len(), outputs.len());
+        }
     }
 
     /// Plays a tone on the real output device and finds it in the loopback

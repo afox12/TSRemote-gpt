@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tsremote_core::{DeviceId, SessionId};
 use tsremote_protocol::Permissions;
 use tsremote_protocol::input::InputEvent;
-use tsremote_protocol::message::{ScreenInfo, VideoRequest};
+use tsremote_protocol::message::{DesktopConfigure, DesktopState, ScreenInfo, VideoRequest};
 
 use crate::error::SessionError;
 
@@ -164,6 +164,29 @@ pub enum SessionEvent {
     },
     /// Screen sharing on this session ended, in either direction.
     VideoStopped { local_id: u64 },
+    /// Authorized controller asks to change the actual Windows desktop.
+    DesktopConfigure {
+        local_id: u64,
+        request: DesktopConfigure,
+    },
+    /// Read-back of the remote Windows desktop, separate from picture size.
+    DesktopState { local_id: u64, state: DesktopState },
+    SecurityConfigure {
+        local_id: u64,
+        request: tsremote_protocol::message::SecurityConfigure,
+    },
+    SecurityState {
+        local_id: u64,
+        state: tsremote_protocol::message::SecurityState,
+    },
+    HostDevicesConfigure {
+        local_id: u64,
+        request: tsremote_protocol::message::HostDevicesConfigure,
+    },
+    HostDevicesState {
+        local_id: u64,
+        state: tsremote_protocol::message::HostDevicesState,
+    },
     /// Keyboard and mouse events from the peer (already authorized).
     Input {
         local_id: u64,
@@ -181,6 +204,21 @@ pub enum SessionEvent {
     /// The peer, which views this device's screen, wants to hear its
     /// sound as well, or no longer (already authorized).
     AudioRequested { local_id: u64, enabled: bool },
+    MicrophoneConfigure {
+        local_id: u64,
+        command: tsremote_protocol::message::MicrophoneCommand,
+    },
+    MicrophoneState {
+        local_id: u64,
+        state: tsremote_protocol::message::MicrophoneState,
+    },
+    /// Already authorized voice data. The service consumes it before public
+    /// event forwarding; microphone contents must never reach logs or clients.
+    MicrophoneFrame {
+        local_id: u64,
+        sequence: u32,
+        data: Vec<u8>,
+    },
     /// The device whose screen is viewed describes it: its displays, the
     /// one being shared, the shape of the mouse pointer.
     ScreenInfo { local_id: u64, info: ScreenInfo },

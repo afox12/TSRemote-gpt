@@ -1,7 +1,7 @@
 //! State shared by the tasks of the daemon.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -42,6 +42,72 @@ pub(crate) struct Activity {
     pub peers: Vec<String>,
 }
 
+/// Serializes the synchronous ownership handoff against asynchronous queue
+/// recovery. Both event observers may recover at once; the last one releases
+/// the fence only after it has discarded its uncertain command tail.
+#[derive(Default)]
+pub(crate) struct CaptureFence {
+    recoveries: AtomicUsize,
+}
+
+pub(crate) struct CaptureRecovery<'a>(&'a CaptureFence);
+
+impl Drop for CaptureRecovery<'_> {
+    fn drop(&mut self) {
+        self.0.recoveries.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl CaptureFence {
+    pub fn recover(&self) -> CaptureRecovery<'_> {
+        self.recoveries.fetch_add(1, Ordering::SeqCst);
+        CaptureRecovery(self)
+    }
+
+    /// Check ownership and enqueue its command as one synchronous operation.
+    /// Recovery cannot revoke an owner, discard the queue and then receive a
+    /// delayed command whose authorization check preceded that revocation.
+    pub fn with_owner<R>(
+        &self,
+        target: &Mutex<Option<(u64, VideoRequest)>>,
+        local_id: u64,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let target = lock(target);
+        if self.recoveries.load(Ordering::SeqCst) != 0
+            || !target.is_some_and(|(id, _)| id == local_id)
+        {
+            return None;
+        }
+        Some(action())
+    }
+
+    pub fn start(
+        &self,
+        target: &Mutex<Option<(u64, VideoRequest)>>,
+        audio_on: &AtomicBool,
+        commands: &broadcast::Sender<ServiceMessage>,
+        local_id: u64,
+        request: VideoRequest,
+    ) -> bool {
+        let mut target = lock(target);
+        if self.recoveries.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        let previous = target.replace((local_id, request));
+        if previous.is_some_and(|(id, _)| id != local_id) {
+            let _ = commands.send(ServiceMessage::StopCapture);
+            if audio_on.swap(false, Ordering::SeqCst) {
+                let _ = commands.send(ServiceMessage::StopAudio);
+            }
+        }
+        // Keep enqueueing under the same target lock: a recovery that races
+        // this claim must clear its owner before discarding the queued start.
+        let _ = commands.send(ServiceMessage::StartCapture { request });
+        true
+    }
+}
+
 pub(crate) struct Shared {
     pub mode: RunMode,
     pub paths: AppPaths,
@@ -74,6 +140,9 @@ pub(crate) struct Shared {
     /// Clipboard text from devices this device controls, with the session
     /// it arrived on. Only clients that view that session receive it.
     pub clipboard_in: broadcast::Sender<(u64, Arc<str>)>,
+    /// Serialize video ownership changes and their remote requests so a
+    /// closing window cannot stop a stream another window just started.
+    pub video_viewers: tokio::sync::Mutex<crate::viewers::Viewers>,
     /// Pieces of files for the desktop agent. Unlike `agent_cmd` nothing
     /// is ever skipped here, and a slow agent slows the sender down.
     pub agent_data: mpsc::Sender<ServiceMessage>,
@@ -85,6 +154,7 @@ pub(crate) struct Shared {
     /// The incoming session whose peer views this device's screen, with
     /// the parameters it asked for. One viewer at a time.
     pub capture_target: Mutex<Option<(u64, VideoRequest)>>,
+    pub capture_fence: CaptureFence,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -248,5 +318,106 @@ impl Shared {
     /// do not travel through Tailscale, so the check cannot apply to them.
     pub fn require_node(&self) -> bool {
         self.config.security.require_tailscale_identity && !self.loopback()
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use tsremote_protocol::input::InputEvent;
+
+    #[test]
+    fn capture_commands_cannot_outlive_their_ownership_check() {
+        let fence = CaptureFence::default();
+        let request = VideoRequest {
+            display: 0,
+            max_width: 1920,
+            fps: 30,
+            bitrate_kbps: 8000,
+            keyframe: false,
+        };
+        let target = Mutex::new(Some((17, request)));
+        let (sender, mut commands) = broadcast::channel(8);
+        let queued = fence.with_owner(&target, 17, || {
+            assert!(
+                target.try_lock().is_err(),
+                "ownership must remain locked until its input is enqueued"
+            );
+            sender
+                .send(ServiceMessage::Input {
+                    events: vec![InputEvent::Key {
+                        vk: 0x41,
+                        down: true,
+                    }],
+                })
+                .unwrap();
+        });
+        assert!(queued.is_some());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ServiceMessage::Input { .. })
+        ));
+
+        let recovery = fence.recover();
+        // Before recovery has even cleared the old target, every owner-
+        // dependent command must already be unable to enter the agent queue.
+        let pending = [
+            ServiceMessage::Input { events: vec![] },
+            ServiceMessage::SetClipboard {
+                text: "obsolete".into(),
+            },
+            ServiceMessage::StartAudio,
+            ServiceMessage::ConfigureDesktop {
+                request: tsremote_protocol::message::DesktopConfigure {
+                    display: 0,
+                    mode: None,
+                    restore_mode: false,
+                    prevent_sleep: true,
+                },
+            },
+            ServiceMessage::ConfigureSecurity {
+                request: tsremote_protocol::message::SecurityConfigure { lock_on_end: true },
+            },
+            ServiceMessage::ConfigureMicrophone {
+                command: tsremote_protocol::message::MicrophoneCommand::Stop,
+            },
+            ServiceMessage::MicrophoneFrame {
+                sequence: 1,
+                data: vec![1],
+            },
+        ];
+        for message in pending {
+            assert!(
+                fence
+                    .with_owner(&target, 17, || sender.send(message))
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            commands.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        *lock(&target) = None;
+        drop(recovery);
+        assert!(
+            fence
+                .with_owner(&target, 17, || sender.send(ServiceMessage::StartAudio))
+                .is_none()
+        );
+        *lock(&target) = Some((18, request));
+        assert!(
+            fence
+                .with_owner(&target, 17, || sender.send(ServiceMessage::StartAudio))
+                .is_none()
+        );
+        assert!(
+            fence
+                .with_owner(&target, 18, || sender.send(ServiceMessage::StartAudio))
+                .is_some()
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(ServiceMessage::StartAudio)
+        ));
     }
 }

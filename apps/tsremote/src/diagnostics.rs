@@ -1,20 +1,89 @@
 //! `tsremote diagnostics` - one report covering every layer.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::time::Duration;
 
 use tsremote_core::config::TailscaleConfig;
 use tsremote_core::version;
-use tsremote_core::{AppPaths, DataScope};
+use tsremote_core::{AppPaths, Config, DataScope};
 use tsremote_ipc::ControlClient;
 use tsremote_ipc::client::ClientError;
-use tsremote_ipc::control::{ListenerView, Request, Response};
+use tsremote_ipc::control::{AgentView, ListenerView, Request, Response};
 use tsremote_platform::security::current_token_info;
 use tsremote_tailscale::{CliProvider, PingOptions, TailscaleProvider};
 
 use crate::{output, service_cmd};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+
+fn agent_problems(agent: &AgentView, service_version: &str) -> Vec<String> {
+    match agent {
+        AgentView::Disabled => vec!["The desktop agent is disabled in configuration; screen, input and clipboard cannot work. Enable agent.auto_start and restart the background.".to_owned()],
+        AgentView::NoInteractiveSession => vec!["No user is logged on at this computer's console. Sign in locally before requesting its desktop.".to_owned()],
+        AgentView::Starting { .. } => vec!["The desktop agent is still starting. Retry shortly; if it stays here, inspect the agent log.".to_owned()],
+        AgentView::Failed { reason } => vec![format!("The desktop agent is not connected: {reason}")],
+        AgentView::Connected { version, desktop, .. } => {
+            let mut problems = Vec::new();
+            if version != service_version {
+                problems.push(format!("The desktop agent ({version}) and background ({service_version}) have different versions. Restart the background from the current package."));
+            }
+            if desktop.monitor_count == 0 || desktop.primary_width == 0 || desktop.primary_height == 0 {
+                problems.push("The agent sees no usable display. Check the logged-on desktop and display connection.".to_owned());
+            }
+            problems
+        }
+    }
+}
+
+fn service_version_problems(
+    current: &str,
+    minimum: &str,
+    background: &str,
+    agent: &AgentView,
+) -> Vec<String> {
+    let mut problems = agent_problems(agent, background);
+    match version::background_compatible(background, minimum) {
+        Ok(true) => {}
+        Ok(false) => problems.push(format!(
+            "This window/CLI is {current} and requires background {minimum} or later, but the running background is {background}. Update the background, then reconnect."
+        )),
+        Err(error) => problems.push(format!(
+            "Cannot confirm background compatibility: {error}. No background replacement is implied; inspect the running program and its version."
+        )),
+    }
+    problems
+}
+
+fn file_state(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let changed = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|time| tsremote_core::timeutil::format_unix_local(time.as_secs()))
+                .unwrap_or_else(|| "unknown".to_owned());
+            format!("exists; {} bytes; modified {changed}", metadata.len())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "not created".to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            "access restricted to its owning account/service".to_owned()
+        }
+        Err(error) => format!("unavailable ({error})"),
+    }
+}
+
+/// Exports only the rendered report, never private key or pairing files.
+/// create_new prevents an accidental overwrite of another document.
+pub fn export(path: &Path, report: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+        .map_err(|error| anyhow::anyhow!("cannot create diagnostics file {}: {error}; choose a new filename if it already exists", path.display()))?;
+    file.write_all(report.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
 
 /// Builds the diagnostics report. `target` adds path and round-trip
 /// measurements to one device.
@@ -28,6 +97,11 @@ pub async fn report(instance: Option<&str>, target: Option<&str>) -> String {
     line!("TS Remote diagnostics");
     line!("=====================");
     line!("version           {}", version::VERSION);
+    line!("minimum background {}", version::MIN_BACKGROUND_VERSION);
+    line!("IPC version       {}", tsremote_ipc::IPC_VERSION);
+    if let Ok(executable) = std::env::current_exe() {
+        line!("program           {}", executable.display());
+    }
     line!(
         "windows           {}",
         std::env::var("OS").unwrap_or_default()
@@ -103,7 +177,10 @@ pub async fn report(instance: Option<&str>, target: Option<&str>) -> String {
     line!("[Windows service]");
     match service_cmd::query() {
         Ok(info) => line!("{}", service_cmd::describe(&info)),
-        Err(e) => line!("cannot query the service manager: {e}"),
+        Err(e) => {
+            line!("cannot query the service manager: {e}");
+            problems.push(format!("Windows service state cannot be queried: {e}"));
+        }
     }
 
     // ---- Running service (control pipe) ----------------------------------
@@ -131,16 +208,35 @@ pub async fn report(instance: Option<&str>, target: Option<&str>) -> String {
                 if let ListenerView::Waiting { reason } = &status.listener {
                     problems.push(format!("The QUIC listener is not listening: {reason}"));
                 }
-                if let tsremote_ipc::control::AgentView::Failed { reason } = &status.agent {
-                    problems.push(format!("The desktop agent is not connected: {reason}"));
+                problems.extend(service_version_problems(
+                    version::VERSION,
+                    version::MIN_BACKGROUND_VERSION,
+                    &status.app_version,
+                    &status.agent,
+                ));
+                if let AgentView::Connected { desktop, .. } = &status.agent {
+                    line!(
+                        "input privileges  agent elevated={}, secure desktop={}",
+                        desktop.elevated,
+                        desktop.secure_desktop
+                    );
+                    if !desktop.elevated {
+                        line!(
+                            "input limit       ordinary applications only; elevated windows require locally approved administrator control"
+                        );
+                    }
                 }
                 if status.ipc_version != tsremote_ipc::IPC_VERSION {
                     problems.push(
-                        "tsremote.exe and the running service have different versions.".to_owned(),
+                        "The program and running background have incompatible IPC versions."
+                            .to_owned(),
                     );
                 }
             }
-            Ok(other) => line!("unexpected answer: {other:?}"),
+            Ok(other) => {
+                line!("unexpected answer: {other:?}");
+                problems.push("The background returned an unexpected status response.".to_owned());
+            }
             Err(e) => {
                 line!("status            FAILED - {e}");
                 problems.push(e.to_string());
@@ -151,14 +247,20 @@ pub async fn report(instance: Option<&str>, target: Option<&str>) -> String {
         match client.call(Request::ListSessions, TIMEOUT).await {
             Ok(Response::Sessions(sessions)) => line!("{}", output::sessions(&sessions)),
             Ok(other) => line!("unexpected answer: {other:?}"),
-            Err(e) => line!("FAILED - {e}"),
+            Err(e) => {
+                line!("FAILED - {e}");
+                problems.push(format!("Cannot list sessions: {e}"));
+            }
         }
         line!();
         line!("[Paired devices]");
         match client.call(Request::ListTrusted, TIMEOUT).await {
             Ok(Response::Trusted(devices)) => line!("{}", output::trusted(&devices)),
             Ok(other) => line!("unexpected answer: {other:?}"),
-            Err(e) => line!("FAILED - {e}"),
+            Err(e) => {
+                line!("FAILED - {e}");
+                problems.push(format!("Cannot list paired devices: {e}"));
+            }
         }
     }
 
@@ -211,10 +313,16 @@ pub async fn report(instance: Option<&str>, target: Option<&str>) -> String {
                                 .push(format!("{} does not answer Tailscale pings.", device.name));
                         }
                     }
-                    Err(e) => line!("tailscale ping    FAILED - {e}"),
+                    Err(e) => {
+                        line!("tailscale ping    FAILED - {e}");
+                        problems.push(format!("Tailscale cannot reach {target}: {e}"));
+                    }
                 }
             }
-            None => line!("tailscale node    not found (or ambiguous) in the tailnet"),
+            None => {
+                line!("tailscale node    not found (or ambiguous) in the tailnet");
+                problems.push(format!("Target {target} was not found uniquely in the tailnet; use its complete name or Tailscale address."));
+            }
         }
         if let Some(client) = &client {
             let request = Request::Ping {
@@ -238,21 +346,56 @@ pub async fn report(instance: Option<&str>, target: Option<&str>) -> String {
     // ---- Local files -----------------------------------------------------
     line!();
     line!("[Files]");
+    line!(
+        "persistence       identities and pairings live outside the executable/extracted package folder"
+    );
+    line!(
+        "account scope     user and Windows service are separate DPAPI identities; do not copy their encrypted files between accounts"
+    );
+    if let Some(override_dir) = std::env::var_os(tsremote_core::paths::ENV_DATA_DIR) {
+        line!(
+            "data override     {} (TSREMOTE_DATA_DIR)",
+            Path::new(&override_dir).display()
+        );
+    }
     for (label, scope) in [
         ("machine data", DataScope::Machine),
         ("user data", DataScope::User),
     ] {
         match AppPaths::resolve(scope, instance) {
-            Ok(paths) => line!(
-                "{label:<17} {} ({})",
-                paths.data_dir.display(),
-                if paths.data_dir.is_dir() {
-                    "exists"
-                } else {
-                    "not created"
+            Ok(paths) => {
+                line!("{label:<17} {}", paths.data_dir.display());
+                for (name, path) in [
+                    ("identity", paths.identity_file()),
+                    ("pairings", paths.trust_store_file()),
+                    ("configuration", paths.config_file()),
+                ] {
+                    line!("  {name:<15} {}", file_state(&path));
                 }
-            ),
+                if paths.config_file().is_file() {
+                    match Config::load(&paths.config_file()) {
+                        Ok(_) => line!("  config check    valid"),
+                        Err(error) => {
+                            line!("  config check    FAILED - {error}");
+                            problems.push(format!("Invalid {label} configuration: {error}"));
+                        }
+                    }
+                }
+                line!("  logs            {}", paths.log_dir().display());
+            }
             Err(e) => line!("{label:<17} unknown ({e})"),
+        }
+    }
+    if let Ok(user) = AppPaths::resolve_default(DataScope::User, instance) {
+        line!(
+            "data source choice {} ({})",
+            user.data_dir.join("data-source.toml").display(),
+            file_state(&user.data_dir.join("data-source.toml"))
+        );
+        if user.identity_file().is_file() {
+            line!(
+                "history recovery  historical per-user identity exists; use Settings > data source to restore it if the Windows service shows different pairings"
+            );
         }
     }
 
@@ -266,4 +409,84 @@ pub async fn report(instance: Option<&str>, target: Option<&str>) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tsremote_ipc::control::DesktopView;
+
+    fn connected_agent(version: &str) -> AgentView {
+        AgentView::Connected {
+            windows_session: 1,
+            process_id: 100,
+            user: "test".into(),
+            version: version.into(),
+            desktop: DesktopView {
+                primary_width: 1920,
+                primary_height: 1080,
+                monitor_count: 1,
+                ..DesktopView::default()
+            },
+            connected_at_unix: 0,
+        }
+    }
+
+    #[test]
+    fn newer_window_with_compatible_background_is_not_a_diagnostic_fault() {
+        let agent = connected_agent("0.2.7");
+        assert!(service_version_problems("0.2.8", "0.2.7", "0.2.7", &agent).is_empty());
+        let old = service_version_problems("0.2.8", "0.2.7", "0.2.6", &connected_agent("0.2.6"));
+        assert_eq!(old.len(), 1);
+        assert!(old[0].contains("requires background 0.2.7"));
+        assert!(!service_version_problems("0.2.8", "0.2.7", "unknown", &agent).is_empty());
+    }
+
+    #[test]
+    fn compatible_background_does_not_hide_its_agent_version_mismatch() {
+        let problems =
+            service_version_problems("0.2.8", "0.2.7", "0.2.7", &connected_agent("0.2.6"));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("different versions"));
+    }
+
+    #[test]
+    fn agent_diagnostics_distinguish_absent_desktop_version_and_privileges() {
+        assert!(agent_problems(&AgentView::Disabled, "1.0")[0].contains("disabled"));
+        assert!(agent_problems(&AgentView::NoInteractiveSession, "1.0")[0].contains("Sign in"));
+        let agent = AgentView::Connected {
+            windows_session: 1,
+            process_id: 100,
+            user: "test".into(),
+            version: "0.9".into(),
+            desktop: DesktopView::default(),
+            connected_at_unix: 0,
+        };
+        let problems = agent_problems(&agent, "1.0");
+        assert_eq!(problems.len(), 2);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("different versions"))
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("no usable display"))
+        );
+    }
+
+    #[test]
+    fn diagnostic_export_never_overwrites_an_existing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("tsremote-diagnostic-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.txt");
+        let _ = std::fs::remove_file(&path);
+        export(&path, "test report").unwrap();
+        assert!(export(&path, "replacement").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "test report");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }

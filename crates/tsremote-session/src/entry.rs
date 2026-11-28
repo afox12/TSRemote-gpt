@@ -6,9 +6,9 @@ use std::time::Instant;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tsremote_core::SessionId;
 use tsremote_network::PeerConnection;
-use tsremote_protocol::Message;
 use tsremote_protocol::message::VideoPacket;
 use tsremote_protocol::types::CloseReason;
+use tsremote_protocol::{Capabilities, Message};
 
 use crate::error::SessionError;
 use crate::event::{AudioFrame, Direction, SessionInfo};
@@ -24,6 +24,11 @@ pub(crate) enum Command {
         message: Box<Message>,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    /// A bounded, non-fatal diagnostic for this authenticated peer only.
+    Notice {
+        message: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
     Close {
         reason: CloseReason,
         message: String,
@@ -33,6 +38,8 @@ pub(crate) enum Command {
 /// Mutable state of a session. Guarded by one mutex so that related fields
 /// (control channel, epoch, resume token) always change together.
 pub(crate) struct EntryState {
+    pub peer_capabilities: Capabilities,
+    pub video_active: bool,
     pub info: SessionInfo,
     /// Sequence number of the next text message to send.
     pub next_text_seq: u64,
@@ -55,6 +62,7 @@ pub(crate) struct EntryState {
     /// Where the application puts AAC frames of this device's sound for
     /// the peer; present while a connection serves the session.
     pub audio_out: Option<mpsc::Sender<Vec<u8>>>,
+    pub microphone_out: Option<mpsc::Sender<Vec<u8>>>,
     /// The peer's sound, for whoever plays it.
     pub audio_in: broadcast::Sender<Arc<AudioFrame>>,
     /// The connection that serves the session at the moment, for opening
@@ -75,6 +83,8 @@ impl Entry {
             local_id: info.local_id,
             direction: info.direction,
             state: Mutex::new(EntryState {
+                peer_capabilities: Capabilities::NONE,
+                video_active: false,
                 info,
                 next_text_seq: 1,
                 last_rx_text_seq: 0,
@@ -85,6 +95,7 @@ impl Entry {
                 video_out: None,
                 video_in: broadcast::channel(48).0,
                 audio_out: None,
+                microphone_out: None,
                 audio_in: broadcast::channel(64).0,
                 link: None,
             }),

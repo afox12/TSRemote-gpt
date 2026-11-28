@@ -29,6 +29,18 @@ done yet**; the current release package only contains this overview.
 
 ## Reference projects
 
+### Virtual Display Driver (MIT)
+
+The optional installer/scripts/install-virtual-display.ps1 helper installs
+the x64 driver-only package from
+https://github.com/VirtualDrivers/Virtual-Display-Driver, release 25.7.23.
+The package is pinned by SHA-256 and its catalog signature is checked before
+pnputil is called. The driver is an optional machine-wide component and is
+not removed by the TS Remote uninstaller; remove it separately if no other
+software uses the virtual display. The project is MIT licensed; its license
+and notices are distributed by the upstream project and must accompany any
+redistributed driver package.
+
 ### uu-remote-linux (GPL-3.0-or-later)
 
 <https://github.com/VallierDev/uu-remote-linux> was named as a technical

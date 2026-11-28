@@ -2,8 +2,9 @@
 //! what the user does in the window into input for the remote device.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ColorImage, Key, Modifiers, PointerButton, Pos2, Rect};
 use tokio::sync::mpsc::UnboundedSender;
@@ -22,6 +23,8 @@ pub struct Screen {
     /// Pictures and bytes received so far.
     pub pictures: u64,
     pub bytes: u64,
+    /// Last picture published for drawing, for detecting a stalled stream.
+    pub last_frame_at: Instant,
     pub error: Option<String>,
 }
 
@@ -34,10 +37,127 @@ pub fn lock_screen(screen: &SharedScreen) -> MutexGuard<'_, Option<Screen>> {
 }
 
 /// Work for the decoding thread.
+#[derive(Debug)]
 pub enum Job {
     Picture(u64, VideoFrameMsg),
+    /// A dependent picture was dropped: resume only from an independent one.
+    Recover(u64),
     /// Nothing is viewed any more.
     Reset,
+}
+
+const MAX_PENDING_PICTURES: usize = 4;
+const BACKLOG_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+
+fn should_present(backlog: bool, since_last: Option<Duration>) -> bool {
+    !backlog || since_last.is_none_or(|elapsed| elapsed >= BACKLOG_REPAINT_INTERVAL)
+}
+
+#[derive(Default)]
+struct DecodeQueue {
+    jobs: VecDeque<Job>,
+    waiting_for_keyframe: Option<u64>,
+}
+
+impl DecodeQueue {
+    fn push(&mut self, job: Job) {
+        let Job::Picture(local_id, frame) = job else {
+            self.jobs.clear();
+            self.waiting_for_keyframe = None;
+            self.jobs.push_back(job);
+            return;
+        };
+        if self.waiting_for_keyframe.is_some_and(|id| id != local_id) {
+            self.jobs.clear();
+            self.waiting_for_keyframe = None;
+        }
+        if self.jobs.len() >= MAX_PENDING_PICTURES {
+            // H.264 P-frames depend on earlier pictures. Dropping only an
+            // old picture would corrupt the rest, so discard that chain and
+            // explicitly ask the sender for an IDR.
+            self.jobs.clear();
+            self.jobs.push_back(Job::Recover(local_id));
+            self.waiting_for_keyframe = Some(local_id);
+        }
+        if self.waiting_for_keyframe == Some(local_id) {
+            if !frame.keyframe {
+                return;
+            }
+            self.waiting_for_keyframe = None;
+        }
+        self.jobs.push_back(Job::Picture(local_id, frame));
+    }
+}
+
+/// A bounded, non-blocking decoder inbox. Sending a picture never blocks the
+/// async service reader, and a slow decoder cannot accumulate an old movie.
+#[derive(Clone)]
+pub struct DecoderSender {
+    queue: Arc<Mutex<DecodeQueue>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+struct DecoderReceiver {
+    queue: Arc<Mutex<DecodeQueue>>,
+    wake: mpsc::Receiver<()>,
+}
+
+fn decoder_inbox() -> (DecoderSender, DecoderReceiver) {
+    let queue = Arc::new(Mutex::new(DecodeQueue::default()));
+    let (wake, receiver) = mpsc::sync_channel(1);
+    (
+        DecoderSender {
+            queue: queue.clone(),
+            wake,
+        },
+        DecoderReceiver {
+            queue,
+            wake: receiver,
+        },
+    )
+}
+
+impl DecoderSender {
+    pub fn send(&self, job: Job) -> Result<(), mpsc::SendError<Job>> {
+        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        // Signal while holding the queue lock: a woken receiver cannot look
+        // for the picture before it has been put in the queue. One pending
+        // wake is enough, regardless of how many pictures arrive.
+        if matches!(
+            self.wake.try_send(()),
+            Err(mpsc::TrySendError::Disconnected(()))
+        ) {
+            return Err(mpsc::SendError(job));
+        }
+        queue.push(job);
+        Ok(())
+    }
+}
+
+impl DecoderReceiver {
+    fn recv(&self) -> Option<Job> {
+        loop {
+            if let Some(job) = self
+                .queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .jobs
+                .pop_front()
+            {
+                return Some(job);
+            }
+            self.wake.recv().ok()?;
+        }
+    }
+
+    fn has_picture(&self) -> bool {
+        self.queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .jobs
+            .iter()
+            .any(|job| matches!(job, Job::Picture(..)))
+    }
 }
 
 /// What the decoding thread needs from the service connection.
@@ -53,8 +173,8 @@ pub fn spawn_decoder(
     screen: SharedScreen,
     repaint: Arc<dyn Fn() + Send + Sync>,
     notes: UnboundedSender<DecodeNote>,
-) -> mpsc::Sender<Job> {
-    let (jobs, receiver) = mpsc::channel();
+) -> DecoderSender {
+    let (jobs, receiver) = decoder_inbox();
     std::thread::Builder::new()
         .name("tsremote-decode".into())
         .spawn(move || decode_loop(&receiver, &screen, &*repaint, &notes))
@@ -63,35 +183,33 @@ pub fn spawn_decoder(
 }
 
 fn decode_loop(
-    jobs: &mpsc::Receiver<Job>,
+    jobs: &DecoderReceiver,
     screen: &SharedScreen,
     repaint: &(dyn Fn() + Send + Sync),
     notes: &UnboundedSender<DecodeNote>,
 ) {
     // The decoder must stay on this thread.
-    let mut decoder: Option<(u64, H264Decoder)> = None;
+    let mut decoder: Option<(u64, (u16, u16), H264Decoder)> = None;
     let mut waiting_for_keyframe = true;
-    let mut pending = VecDeque::new();
+    let mut requested_keyframe = false;
+    let mut last_image: Option<Instant> = None;
     let mut rgba = Vec::new();
-    loop {
-        if pending.is_empty() {
-            match jobs.recv() {
-                Ok(job) => pending.push_back(job),
-                Err(_) => return,
-            }
-        }
-        while let Ok(job) = jobs.try_recv() {
-            pending.push_back(job);
-        }
-        let Some(job) = pending.pop_front() else {
-            continue;
-        };
+    while let Some(job) = jobs.recv() {
         let (local_id, frame) = match job {
             Job::Reset => {
                 decoder = None;
                 waiting_for_keyframe = true;
+                requested_keyframe = false;
+                last_image = None;
                 *lock_screen(screen) = None;
                 repaint();
+                continue;
+            }
+            Job::Recover(local_id) => {
+                decoder = None;
+                waiting_for_keyframe = true;
+                requested_keyframe = true;
+                let _ = notes.send(DecodeNote::NeedKeyframe(local_id));
                 continue;
             }
             Job::Picture(local_id, frame) => (local_id, frame),
@@ -107,14 +225,19 @@ fn decode_loop(
                     height: 0,
                     pictures: 0,
                     bytes: 0,
+                    last_frame_at: Instant::now(),
                     error: None,
                 });
             }
         }
-        if decoder.as_ref().is_none_or(|(id, _)| *id != local_id) {
+        let size = (frame.width, frame.height);
+        let decoder_recreated = decoder
+            .as_ref()
+            .is_none_or(|(id, previous_size, _)| *id != local_id || *previous_size != size);
+        if decoder_recreated {
             waiting_for_keyframe = true;
             match H264Decoder::new() {
-                Ok(new) => decoder = Some((local_id, new)),
+                Ok(new) => decoder = Some((local_id, size, new)),
                 Err(e) => {
                     if let Some(slot) = lock_screen(screen).as_mut() {
                         slot.error = Some(e.to_string());
@@ -125,19 +248,31 @@ fn decode_loop(
             }
         }
         if waiting_for_keyframe && !frame.keyframe {
+            if !requested_keyframe {
+                let _ = notes.send(DecodeNote::NeedKeyframe(local_id));
+                requested_keyframe = true;
+            }
             continue;
         }
-        let Some((_, active)) = decoder.as_mut() else {
+        let Some((_, _, active)) = decoder.as_mut() else {
             continue;
         };
         match active.decode(&frame.data, frame.timestamp_us) {
             Ok(decoded) => {
                 waiting_for_keyframe = false;
+                requested_keyframe = false;
                 // Converting is the expensive part. When newer pictures are
                 // already waiting, this one would be replaced at once.
-                let behind = pending.iter().any(|job| matches!(job, Job::Picture(..)));
+                // Even under sustained load publish periodically: waiting
+                // until the queue becomes empty can freeze the view forever.
+                // Always publish the first decoded picture after creating a
+                // decoder. A resolution change can leave newer pictures in
+                // the inbox, but hiding this keyframe would leave the UI
+                // reporting the previous size until another frame arrives.
+                let show = decoder_recreated
+                    || should_present(jobs.has_picture(), last_image.map(|at| at.elapsed()));
                 let image = match decoded.last() {
-                    Some(picture) if !behind => {
+                    Some(picture) if show => {
                         let width = u32::from(frame.width).min(picture.coded_width);
                         let height = u32::from(frame.height).min(picture.coded_height);
                         picture.to_rgba(width, height, &mut rgba);
@@ -157,6 +292,9 @@ fn decode_loop(
                         slot.width = image.size[0] as u32;
                         slot.height = image.size[1] as u32;
                         slot.image = Some(image);
+                        let now = Instant::now();
+                        slot.last_frame_at = now;
+                        last_image = Some(now);
                     }
                 }
                 repaint();
@@ -165,6 +303,7 @@ fn decode_loop(
                 // Start again from the next key frame.
                 decoder = None;
                 waiting_for_keyframe = true;
+                requested_keyframe = true;
                 if let Some(slot) = lock_screen(screen).as_mut() {
                     slot.error = Some(e.to_string());
                 }
@@ -220,6 +359,7 @@ impl RateMeter {
 // ---------------------------------------------------------------------------
 
 /// Work for the thread that plays the sound of the remote device.
+#[derive(Debug)]
 pub enum SoundJob {
     /// One AAC frame.
     Frame(Vec<u8>),
@@ -236,19 +376,112 @@ const MAX_QUEUED_SOUND: usize = tsremote_audio::SAMPLE_RATE as usize / 4;
 const SOUND_CUSHION: usize = tsremote_audio::SAMPLE_RATE as usize / 25;
 /// The output device is released after this long without sound.
 const SOUND_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+const SOUND_POLL: Duration = Duration::from_millis(10);
+
+/// A separate player per viewer, with a bounded queue and synchronous stop
+/// gate. Reset invalidates queued and in-flight frames before any remote RPC.
+#[derive(Clone)]
+pub struct SoundPlayback {
+    frames: mpsc::SyncSender<(u64, Vec<u8>)>,
+    epoch: Arc<AtomicU64>,
+    enabled: Arc<AtomicBool>,
+    #[cfg(test)]
+    released: Arc<AtomicU64>,
+}
+
+impl SoundPlayback {
+    #[cfg(test)]
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+    pub fn set_enabled(&self, enabled: bool) {
+        if enabled {
+            self.enabled.store(true, Ordering::SeqCst);
+        } else {
+            self.reset();
+        }
+    }
+
+    pub fn reset(&self) {
+        if self.enabled.swap(false, Ordering::SeqCst) {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn send(&self, job: SoundJob) -> Result<(), mpsc::SendError<SoundJob>> {
+        match job {
+            SoundJob::Reset => self.reset(),
+            SoundJob::Frame(data) => {
+                let epoch = self.epoch.load(Ordering::SeqCst);
+                if self.enabled.load(Ordering::SeqCst) {
+                    match self.frames.try_send((epoch, data)) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                        Err(mpsc::TrySendError::Disconnected((_, data))) => {
+                            return Err(mpsc::SendError(SoundJob::Frame(data)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Starts the thread that decodes and plays the remote sound. It ends when
 /// the returned sender is dropped.
-pub fn spawn_sound() -> mpsc::Sender<SoundJob> {
-    let (jobs, receiver) = mpsc::channel();
+pub fn spawn_sound(volume: Arc<AtomicU32>) -> SoundPlayback {
+    let (jobs, receiver) = mpsc::sync_channel(8);
+    let epoch = Arc::new(AtomicU64::new(0));
+    let enabled = Arc::new(AtomicBool::new(false));
+    let released = Arc::new(AtomicU64::new(0));
+    let (worker_epoch, worker_enabled, worker_released) =
+        (epoch.clone(), enabled.clone(), released.clone());
     std::thread::Builder::new()
         .name("tsremote-sound".into())
-        .spawn(move || sound_loop(&receiver))
+        .spawn(move || {
+            sound_loop(
+                &receiver,
+                &volume,
+                &worker_epoch,
+                &worker_enabled,
+                &worker_released,
+            )
+        })
         .expect("cannot start the sound thread");
-    jobs
+    SoundPlayback {
+        frames: jobs,
+        epoch,
+        enabled,
+        #[cfg(test)]
+        released,
+    }
 }
 
-fn sound_loop(jobs: &mpsc::Receiver<SoundJob>) {
+pub(crate) fn normalized_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn apply_volume(pcm: &mut [i16], volume: f32) {
+    let volume = normalized_volume(volume);
+    if volume == 1.0 {
+        return;
+    }
+    for sample in pcm {
+        *sample = (f32::from(*sample) * volume).round() as i16;
+    }
+}
+
+fn sound_loop(
+    jobs: &mpsc::Receiver<(u64, Vec<u8>)>,
+    volume: &AtomicU32,
+    epoch: &AtomicU64,
+    enabled: &AtomicBool,
+    released: &AtomicU64,
+) {
     use tsremote_audio::{CHANNELS, Player};
     use tsremote_codec::aac::AacDecoder;
 
@@ -257,23 +490,44 @@ fn sound_loop(jobs: &mpsc::Receiver<SoundJob>) {
     let mut player: Option<Player> = None;
     // When opening the output device failed, for not trying on every frame.
     let mut failed_at: Option<Instant> = None;
+    let mut playing_epoch = epoch.load(Ordering::SeqCst);
+    let mut last_frame = Instant::now();
     loop {
-        let data = match jobs.recv_timeout(SOUND_IDLE) {
-            Ok(SoundJob::Frame(data)) => data,
-            Ok(SoundJob::Reset) | Err(mpsc::RecvTimeoutError::Timeout) => {
-                decoder = None;
-                player = None;
+        let current_epoch = epoch.load(Ordering::SeqCst);
+        if current_epoch != playing_epoch
+            || !enabled.load(Ordering::SeqCst)
+            || last_frame.elapsed() > SOUND_IDLE
+        {
+            decoder = None;
+            player = None;
+            failed_at = None;
+            playing_epoch = current_epoch;
+            released.store(current_epoch, Ordering::SeqCst);
+        }
+        let data = match jobs.recv_timeout(SOUND_POLL) {
+            Ok((frame_epoch, data))
+                if frame_epoch == playing_epoch && enabled.load(Ordering::SeqCst) =>
+            {
+                data
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {
                 continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(decoder);
+                drop(player);
+                released.store(epoch.load(Ordering::SeqCst), Ordering::SeqCst);
+                return;
+            }
         };
+        last_frame = Instant::now();
         if decoder.is_none() {
             decoder = AacDecoder::new().ok();
         }
         let Some(active) = decoder.as_mut() else {
             continue;
         };
-        let pcm = match active.decode(&data) {
+        let mut pcm = match active.decode(&data) {
             Ok(pcm) => pcm,
             Err(_) => {
                 // Start again with the next frame.
@@ -284,6 +538,10 @@ fn sound_loop(jobs: &mpsc::Receiver<SoundJob>) {
         if pcm.is_empty() {
             continue;
         }
+        if epoch.load(Ordering::SeqCst) != playing_epoch || !enabled.load(Ordering::SeqCst) {
+            continue;
+        }
+        apply_volume(&mut pcm, f32::from_bits(volume.load(Ordering::Relaxed)));
         if player.is_none() && failed_at.is_none_or(|at| at.elapsed() > SOUND_IDLE) {
             player = Player::new().ok();
             failed_at = player.is_none().then(Instant::now);
@@ -291,6 +549,9 @@ fn sound_loop(jobs: &mpsc::Receiver<SoundJob>) {
         let Some(output) = player.as_mut() else {
             continue;
         };
+        if epoch.load(Ordering::SeqCst) != playing_epoch || !enabled.load(Ordering::SeqCst) {
+            continue;
+        }
         let queued = output.queued();
         if queued > MAX_QUEUED_SOUND {
             continue;
@@ -456,6 +717,36 @@ fn is_modifier(vk: u16) -> bool {
     (VK_LSHIFT..=VK_RMENU).contains(&vk)
 }
 
+fn ascii_key(character: char) -> Option<u16> {
+    Some(match character {
+        'a'..='z' | 'A'..='Z' => character.to_ascii_uppercase() as u16,
+        '0'..='9' => character as u16,
+        ' ' => 0x20,
+        '!' => 0x31,
+        '@' => 0x32,
+        '#' => 0x33,
+        '$' => 0x34,
+        '%' => 0x35,
+        '^' => 0x36,
+        '&' => 0x37,
+        '*' => 0x38,
+        '(' => 0x39,
+        ')' => 0x30,
+        ';' | ':' => 0xba,
+        '=' | '+' => 0xbb,
+        ',' | '<' => 0xbc,
+        '-' | '_' => 0xbd,
+        '.' | '>' => 0xbe,
+        '/' | '?' => 0xbf,
+        '`' | '~' => 0xc0,
+        '[' | '{' => 0xdb,
+        '\\' | '|' => 0xdc,
+        ']' | '}' => 0xdd,
+        '\'' | '"' => 0xde,
+        _ => return None,
+    })
+}
+
 /// The local pointer that looks like the pointer of the remote device.
 pub fn cursor_icon(kind: u8) -> egui::CursorIcon {
     use egui::CursorIcon;
@@ -554,7 +845,21 @@ impl InputMapper {
     /// Translates the events of one frame. `rect` is where the remote
     /// picture is drawn.
     pub fn translate(&mut self, events: &[egui::Event], rect: Rect) -> Vec<InputEvent> {
+        self.translate_with_native_keyboard(events, rect, false)
+    }
+
+    /// Keeps injected/software keyboard input working while physical keys
+    /// are captured by the native hook. Its modifier stream is authoritative:
+    /// window snapshots can still contain stale Ctrl/Shift/Alt values from
+    /// before capture, and must never synthesize additional remote modifiers.
+    pub fn translate_with_native_keyboard(
+        &mut self,
+        events: &[egui::Event],
+        rect: Rect,
+        native_keyboard: bool,
+    ) -> Vec<InputEvent> {
         let mut out = Vec::new();
+        let mut text_keys = VecDeque::new();
         for event in events {
             match event {
                 egui::Event::PointerMoved(pos) => {
@@ -581,7 +886,9 @@ impl InputMapper {
                         if !rect.contains(*pos) {
                             continue;
                         }
-                        self.sync_modifiers(*modifiers, &mut out);
+                        if !native_keyboard {
+                            self.sync_modifiers(*modifiers, &mut out);
+                        }
                         Self::move_to(*pos, rect, &mut out);
                         if !self.buttons.contains(&which) {
                             self.buttons.push(which);
@@ -626,10 +933,17 @@ impl InputMapper {
                         continue;
                     };
                     if *pressed {
-                        if !is_modifier(vk) {
+                        if !native_keyboard && !is_modifier(vk) {
                             self.sync_modifiers(*modifiers, &mut out);
                         }
                         self.press(vk, &mut out);
+                        if matches!(vk, 0x20 | 0x30..=0x39 | 0x41..=0x5a | 0xba..=0xc0 | 0xdb..=0xde | 0xe2)
+                            && !modifiers.ctrl
+                            && !modifiers.alt
+                            && !modifiers.mac_cmd
+                        {
+                            text_keys.push_back(vk);
+                        }
                     } else {
                         self.release(vk, &mut out);
                     }
@@ -642,14 +956,25 @@ impl InputMapper {
                     self.shortcut(0x56, &mut out);
                 }
                 egui::Event::ModifiersChanged(modifiers) => {
-                    self.sync_modifiers(*modifiers, &mut out);
-                }
-                // Latin text is typed by the keys themselves; anything else
-                // (dead keys, other scripts) has no key to press.
-                egui::Event::Text(text) => {
-                    if !text.is_ascii() {
-                        Self::text(text, &mut out);
+                    if !native_keyboard {
+                        self.sync_modifiers(*modifiers, &mut out);
                     }
+                }
+                egui::Event::Text(text) => {
+                    let mut remaining = String::new();
+                    for character in text.chars() {
+                        if ascii_key(character).is_some_and(|vk| text_keys.front() == Some(&vk)) {
+                            // A normal key and its text message represent
+                            // the same character. Text-only sources (IME,
+                            // virtual keyboards, Unicode injection) have no
+                            // such key and must still be forwarded.
+                            text_keys.pop_front();
+                        } else {
+                            text_keys.clear();
+                            remaining.push(character);
+                        }
+                    }
+                    Self::text(&remaining, &mut out);
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => Self::text(text, &mut out),
                 egui::Event::WindowFocused(false) => out.extend(self.release_all()),
@@ -711,6 +1036,216 @@ mod tests {
     use eframe::egui::{pos2, vec2};
 
     use super::*;
+
+    #[test]
+    fn playback_reset_closes_the_gate_and_releases_output_without_draining_the_backlog() {
+        let sound = spawn_sound(Arc::new(AtomicU32::new(0.0_f32.to_bits())));
+        sound.set_enabled(true);
+        for _ in 0..10_000 {
+            let _ = sound.send(SoundJob::Frame(vec![0; 64]));
+        }
+        sound.reset();
+        assert!(!sound.enabled());
+        let expected = sound.epoch.load(Ordering::SeqCst);
+        // A late packet cannot reopen playback after an explicit exit.
+        sound.send(SoundJob::Frame(vec![1; 64])).unwrap();
+        assert!(!sound.enabled());
+        let started = Instant::now();
+        while sound.released.load(Ordering::SeqCst) < expected {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the output device was not released after reset"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn playback_volume_scales_pcm_without_changing_sign_or_clipping() {
+        let source = [i16::MIN, -1000, 0, 1000, i16::MAX];
+        let mut samples = source;
+        apply_volume(&mut samples, 0.5);
+        assert_eq!(samples, [-16384, -500, 0, 500, 16384]);
+        apply_volume(&mut samples, 0.0);
+        assert_eq!(samples, [0; 5]);
+        samples = source;
+        apply_volume(&mut samples, 2.0);
+        assert_eq!(samples, source);
+        apply_volume(&mut samples, f32::NAN);
+        assert_eq!(samples, source);
+    }
+
+    fn queued_picture(timestamp_us: u64, keyframe: bool) -> Job {
+        Job::Picture(
+            7,
+            VideoFrameMsg {
+                width: 128,
+                height: 96,
+                timestamp_us,
+                keyframe,
+                data: vec![0; 16],
+            },
+        )
+    }
+
+    #[test]
+    fn a_slow_decoder_drops_a_whole_chain_and_requests_an_independent_picture() {
+        let (sender, receiver) = decoder_inbox();
+        for timestamp in 0..10_000 {
+            sender.send(queued_picture(timestamp, false)).unwrap();
+        }
+        {
+            let queue = sender.queue.lock().unwrap();
+            assert_eq!(queue.jobs.len(), 1, "the backlog must remain bounded");
+            assert_eq!(queue.waiting_for_keyframe, Some(7));
+        }
+        assert!(matches!(receiver.recv(), Some(Job::Recover(7))));
+        sender.send(queued_picture(10_000, true)).unwrap();
+        sender.send(queued_picture(10_001, false)).unwrap();
+        assert!(matches!(
+            receiver.recv(),
+            Some(Job::Picture(
+                7,
+                VideoFrameMsg {
+                    keyframe: true,
+                    timestamp_us: 10_000,
+                    ..
+                }
+            ))
+        ));
+        assert!(matches!(
+            receiver.recv(),
+            Some(Job::Picture(
+                7,
+                VideoFrameMsg {
+                    keyframe: false,
+                    timestamp_us: 10_001,
+                    ..
+                }
+            ))
+        ));
+        drop(receiver);
+        assert!(sender.send(Job::Reset).is_err());
+    }
+
+    #[test]
+    fn refreshing_discards_pictures_waiting_for_the_old_decoder() {
+        let (sender, receiver) = decoder_inbox();
+        sender.send(queued_picture(1, true)).unwrap();
+        sender.send(queued_picture(2, false)).unwrap();
+        sender.send(Job::Reset).unwrap();
+        sender.send(queued_picture(3, true)).unwrap();
+        assert!(matches!(receiver.recv(), Some(Job::Reset)));
+        assert!(matches!(
+            receiver.recv(),
+            Some(Job::Picture(
+                7,
+                VideoFrameMsg {
+                    timestamp_us: 3,
+                    ..
+                }
+            ))
+        ));
+        drop(sender);
+        assert!(receiver.recv().is_none());
+    }
+
+    #[test]
+    fn a_continuous_backlog_still_presents_pictures() {
+        assert!(should_present(true, None));
+        assert!(!should_present(true, Some(Duration::from_millis(50))));
+        assert!(should_present(true, Some(Duration::from_millis(100))));
+        assert!(should_present(false, Some(Duration::ZERO)));
+    }
+
+    #[test]
+    fn decoding_recovers_from_a_missing_keyframe_and_a_resolution_change() {
+        use tsremote_codec::{CodecError, EncoderConfig, H264Encoder};
+
+        let make_encoder = |width, height| {
+            H264Encoder::new(EncoderConfig {
+                width,
+                height,
+                fps: 30,
+                bitrate: 1_000_000,
+            })
+        };
+        let mut encoder = match make_encoder(128, 96) {
+            Ok(encoder) => encoder,
+            Err(CodecError::Unavailable(reason))
+                if std::env::var_os("TSREMOTE_REQUIRE_CODEC").is_none() =>
+            {
+                eprintln!("skipped: {reason}");
+                return;
+            }
+            Err(error) => panic!("the H.264 codec is required: {error}"),
+        };
+        let screen = SharedScreen::default();
+        let (notes, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let sender = spawn_decoder(screen.clone(), Arc::new(|| {}), notes);
+        sender.send(queued_picture(0, false)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(note) = received.try_recv() {
+                assert_eq!(note, DecodeNote::NeedKeyframe(7));
+                break;
+            }
+            assert!(Instant::now() < deadline, "no keyframe recovery request");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        for (index, (width, height)) in [(128u32, 96u32), (256, 144), (128, 96)]
+            .into_iter()
+            .enumerate()
+        {
+            if encoder.config().width != width {
+                encoder = make_encoder(width, height).unwrap();
+            }
+            let mut nv12 = vec![128; (width * height * 3 / 2) as usize];
+            nv12[..(width * height) as usize].fill(100);
+            let encoded = encoder
+                .encode(&nv12, (index as u64 + 1) * 33_333, true)
+                .unwrap();
+            assert!(encoded.iter().any(|frame| frame.keyframe));
+            for frame in encoded {
+                sender
+                    .send(Job::Picture(
+                        7,
+                        VideoFrameMsg {
+                            width: width as u16,
+                            height: height as u16,
+                            timestamp_us: frame.timestamp_us,
+                            keyframe: frame.keyframe,
+                            data: frame.data,
+                        },
+                    ))
+                    .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = lock_screen(&screen);
+                let shown = state
+                    .as_ref()
+                    .is_some_and(|s| s.width == width && s.height == height && s.image.is_some());
+                if shown {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no {width}x{height} picture after resize; decoder state: {:?}",
+                    state.as_ref().map(|s| (
+                        s.width,
+                        s.height,
+                        s.pictures,
+                        s.bytes,
+                        s.error.as_deref()
+                    ))
+                );
+                drop(state);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 
     fn rect() -> Rect {
         Rect::from_min_size(pos2(100.0, 50.0), vec2(800.0, 450.0))
@@ -915,12 +1450,54 @@ mod tests {
     }
 
     #[test]
-    fn typed_latin_text_is_left_to_the_keys() {
+    fn text_only_input_is_forwarded_and_normal_keys_are_not_typed_twice() {
         let mut mapper = InputMapper::default();
-        assert!(
-            mapper
-                .translate(&[egui::Event::Text("a".into())], rect())
-                .is_empty()
+        assert_eq!(
+            mapper.translate(&[egui::Event::Text("a".into())], rect()),
+            [InputEvent::Text { text: "a".into() }]
+        );
+        let out = mapper.translate(
+            &[
+                key(Key::A, true, Modifiers::NONE),
+                egui::Event::Text("a".into()),
+                key(Key::A, false, Modifiers::NONE),
+            ],
+            rect(),
+        );
+        assert_eq!(
+            out,
+            [
+                InputEvent::Key {
+                    vk: 0x41,
+                    down: true
+                },
+                InputEvent::Key {
+                    vk: 0x41,
+                    down: false
+                },
+            ]
+        );
+        let out = mapper.translate(
+            &[
+                key(Key::A, true, Modifiers::NONE),
+                egui::Event::Text("abc".into()),
+                key(Key::A, false, Modifiers::NONE),
+            ],
+            rect(),
+        );
+        assert_eq!(
+            out,
+            [
+                InputEvent::Key {
+                    vk: 0x41,
+                    down: true
+                },
+                InputEvent::Text { text: "bc".into() },
+                InputEvent::Key {
+                    vk: 0x41,
+                    down: false
+                },
+            ]
         );
         let out = mapper.translate(&[egui::Event::Text("é".into())], rect());
         assert_eq!(out, [InputEvent::Text { text: "é".into() }]);
@@ -929,6 +1506,71 @@ mod tests {
         let out = mapper.translate(&[egui::Event::Text(long)], rect());
         assert!(out.len() > 1);
         assert!(out.iter().all(InputEvent::is_valid));
+    }
+
+    #[test]
+    fn native_capture_keeps_unicode_and_software_keyboard_input_without_stale_modifiers() {
+        let mut mapper = InputMapper::default();
+        let events = [
+            // A stale window snapshot must not create another remote Shift.
+            egui::Event::ModifiersChanged(Modifiers::SHIFT),
+            key(Key::A, true, Modifiers::SHIFT),
+            egui::Event::Text("A".into()),
+            key(Key::A, false, Modifiers::SHIFT),
+            // Unicode injection and software keyboard commits remain usable.
+            egui::Event::Text("中文".into()),
+            egui::Event::Ime(egui::ImeEvent::Commit("输入".into())),
+        ];
+        assert_eq!(
+            mapper.translate_with_native_keyboard(&events, rect(), true),
+            [
+                InputEvent::Key {
+                    vk: 0x41,
+                    down: true
+                },
+                InputEvent::Key {
+                    vk: 0x41,
+                    down: false
+                },
+                InputEvent::Text {
+                    text: "中文".into()
+                },
+                InputEvent::Text {
+                    text: "输入".into()
+                },
+            ]
+        );
+        assert!(!mapper.holds_anything());
+        assert!(mapper.release_all().is_empty());
+    }
+
+    #[test]
+    fn native_capture_pointer_click_does_not_duplicate_hook_modifier_ownership() {
+        let mut mapper = InputMapper::default();
+        let event = egui::Event::PointerButton {
+            pos: rect().center(),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+        };
+        let out = mapper.translate_with_native_keyboard(&[event], rect(), true);
+        assert_eq!(
+            out,
+            [
+                InputEvent::MouseMove { x: 32768, y: 32768 },
+                InputEvent::MouseButton {
+                    button: button::LEFT,
+                    down: true
+                },
+            ]
+        );
+        assert_eq!(
+            mapper.release_all(),
+            [InputEvent::MouseButton {
+                button: button::LEFT,
+                down: false
+            }]
+        );
     }
 
     #[test]

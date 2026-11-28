@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use tsremote_core::paths::control_pipe_name;
 use tsremote_core::version::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, exe};
+use tsremote_ipc::client::{ClientError, ControlClient};
+use tsremote_ipc::control::{Request, Response};
 use tsremote_platform::PlatformError;
 use tsremote_platform::security::is_elevated;
 use tsremote_platform::service::{
@@ -119,7 +122,59 @@ pub fn registered_program(command_line: &Path) -> PathBuf {
     }
 }
 
-pub fn install(start: bool, in_place: bool, firewall: bool) -> anyhow::Result<()> {
+/// Called after local administrator approval. A default per-user daemon
+/// owns the same pipe as the installed service, so stop it gracefully before
+/// starting the service; isolated instances and their data are left alone.
+async fn stop_default_user_daemon() -> anyhow::Result<()> {
+    let client =
+        match ControlClient::connect(&control_pipe_name(None), Duration::from_secs(2)).await {
+            Ok(client) => client,
+            Err(ClientError::ServiceNotRunning(_)) => return Ok(()),
+            Err(error) => {
+                return Err(error).context(
+                    "cannot inspect the existing background process before installing the service",
+                );
+            }
+        };
+    let Response::Status(status) = client
+        .call(Request::GetStatus, Duration::from_secs(3))
+        .await?
+    else {
+        bail!("the existing background process returned an unexpected status");
+    };
+    if status.mode == "service" {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        status.mode == "console" && status.instance.is_none(),
+        "the default pipe belongs to an unexpected background process; it was not stopped"
+    );
+    let image = tsremote_platform::process::process_image_path(status.process_id)?;
+    anyhow::ensure!(
+        image
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(exe::MAIN)),
+        "the reported background process is not tsremote.exe; it was not stopped"
+    );
+    let exit = tsremote_platform::process::ProcessExitWaiter::open(status.process_id)?;
+    let shutdown = client.call(Request::Shutdown, Duration::from_secs(5)).await;
+    drop(client);
+    let exited = exit.wait(STOP_TIMEOUT).await?;
+    if !exited {
+        shutdown.context("the existing user background did not accept shutdown")?;
+        bail!(
+            "the existing user background did not exit; close it locally and retry installing the service"
+        );
+    }
+    println!(
+        "Stopped the previous per-user background. Its identity and pairings remain in {}. The installed service uses %ProgramData%\\TSRemote.",
+        status.data_dir
+    );
+    Ok(())
+}
+
+pub async fn install(start: bool, in_place: bool, firewall: bool) -> anyhow::Result<()> {
     let source = service_executable()?;
     require_elevation()?;
 
@@ -171,7 +226,7 @@ pub fn install(start: bool, in_place: bool, firewall: bool) -> anyhow::Result<()
         println!("with --firewall.");
     }
     if start {
-        self::start()?;
+        self::start().await?;
     } else {
         println!("Start it with `tsremote service start`.");
     }
@@ -180,18 +235,34 @@ pub fn install(start: bool, in_place: bool, firewall: bool) -> anyhow::Result<()
 
 pub fn uninstall() -> anyhow::Result<()> {
     require_elevation()?;
-    service::uninstall(SERVICE_NAME, STOP_TIMEOUT).map_err(explain)?;
-    println!("Removed the service {SERVICE_NAME}.");
-    if remove_firewall_rule().unwrap_or(false) {
+    match service::uninstall(SERVICE_NAME, STOP_TIMEOUT) {
+        Ok(()) => println!("Removed the service {SERVICE_NAME}."),
+        Err(PlatformError::ServiceNotInstalled(_)) => {
+            println!("The service {SERVICE_NAME} was already removed.")
+        }
+        Err(error) => return Err(explain(error)),
+    }
+    if remove_firewall_rule().context("service removed, but Windows Firewall cleanup failed")? {
         println!("Removed the firewall rule \"{FIREWALL_RULE}\".");
+    } else {
+        println!(
+            "No matching TS Remote firewall rule was found, or Windows Firewall did not remove it. Inspect Windows Firewall if removal was expected."
+        );
     }
     println!("Device identity and paired devices were kept in %ProgramData%\\TSRemote.");
     println!("The program file itself was not deleted.");
+    println!(
+        "For program/startup cleanup use the package's uninstall.ps1; -RemoveData explicitly also clears stored data."
+    );
     Ok(())
 }
 
-pub fn start() -> anyhow::Result<()> {
+pub async fn start() -> anyhow::Result<()> {
     require_elevation()?;
+    if service::query(SERVICE_NAME).map_err(explain)?.state == RunState::NotInstalled {
+        bail!("the TS Remote service is not installed; install it with `tsremote service install`");
+    }
+    stop_default_user_daemon().await?;
     service::start(SERVICE_NAME, START_TIMEOUT).map_err(explain)?;
     println!("The service {SERVICE_NAME} is running.");
     Ok(())
@@ -281,12 +352,17 @@ mod tests {
         assert!(!TAILSCALE_RANGES.contains("any"));
     }
 
-    #[test]
-    fn changing_the_service_is_refused_without_elevation() {
+    #[tokio::test]
+    async fn changing_the_service_is_refused_without_elevation() {
         if is_elevated() {
             return;
         }
-        for result in [install(true, true, false), uninstall(), start(), stop()] {
+        for result in [
+            install(true, true, false).await,
+            uninstall(),
+            start().await,
+            stop(),
+        ] {
             let message = result.unwrap_err().to_string();
             assert!(message.contains("administrator"), "{message}");
         }

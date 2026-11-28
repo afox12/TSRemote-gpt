@@ -40,6 +40,16 @@ fn env_dir(name: &'static str) -> Result<PathBuf> {
     }
 }
 
+fn absolute_data_dir(dir: PathBuf) -> Result<PathBuf> {
+    if !dir.is_absolute() {
+        return Err(Error::InvalidValue(format!(
+            "data directory {} must be an absolute path; relative data paths change when a new package is opened",
+            dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
 /// Checks an instance name: 1..=32 characters of `[A-Za-z0-9_-]`.
 pub fn validate_instance_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
@@ -94,13 +104,22 @@ impl AppPaths {
             validate_instance_name(name)?;
         }
         let base = match std::env::var_os(ENV_DATA_DIR) {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => match scope {
-                DataScope::Machine => env_dir("ProgramData")?.join(APP_DIR_NAME),
-                DataScope::User => env_dir("LOCALAPPDATA")?.join(APP_DIR_NAME),
-            },
+            Some(dir) if !dir.is_empty() => absolute_data_dir(PathBuf::from(dir))?,
+            _ => return Self::resolve_default(scope, instance),
         };
         Ok(Self::from_base(scope, base, instance))
+    }
+
+    /// Stable installation-independent location, ignoring development overrides.
+    pub fn resolve_default(scope: DataScope, instance: Option<&str>) -> Result<Self> {
+        if let Some(name) = instance {
+            validate_instance_name(name)?;
+        }
+        let base = match scope {
+            DataScope::Machine => env_dir("ProgramData")?.join(APP_DIR_NAME),
+            DataScope::User => env_dir("LOCALAPPDATA")?.join(APP_DIR_NAME),
+        };
+        Ok(Self::from_base(scope, absolute_data_dir(base)?, instance))
     }
 
     /// Uses an explicit data directory (tests, `--data-dir`).
@@ -115,7 +134,7 @@ impl AppPaths {
         Ok(Self {
             scope,
             instance: instance.map(str::to_owned),
-            data_dir: data_dir.into(),
+            data_dir: absolute_data_dir(data_dir.into())?,
         })
     }
 
@@ -226,6 +245,8 @@ mod tests {
         );
         assert_eq!(paths.control_pipe_name(), r"\\.\pipe\tsremote-control-a");
         assert!(AppPaths::with_data_dir(DataScope::User, r"C:\x", Some("bad name")).is_err());
+        assert!(AppPaths::with_data_dir(DataScope::User, "relative-data", None).is_err());
+        assert!(AppPaths::with_data_dir(DataScope::User, r"C:relative-data", None).is_err());
     }
 
     #[test]

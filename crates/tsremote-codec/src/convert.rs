@@ -20,6 +20,112 @@ pub fn shrink_factor(width: u32, max_width: u32) -> u32 {
     width.div_ceil(max_width.max(2)).max(1)
 }
 
+/// Even, aspect-preserving stream size at the requested maximum width.
+/// A zero limit retains the original size; smaller screens are never enlarged.
+pub fn limited_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    assert!(
+        width >= 2 && height >= 2,
+        "NV12 requires at least 2 × 2 pixels"
+    );
+    if max_width == 0 || max_width >= width {
+        return (width & !1, height & !1);
+    }
+    let limit = if max_width == 0 {
+        width
+    } else {
+        max_width.max(2)
+    };
+    let output_width = width.min(limit) & !1;
+    let output_height =
+        ((u64::from(height) * u64::from(output_width) / u64::from(width)) as u32 & !1).max(2);
+    (output_width, output_height)
+}
+
+/// Converts BGRA to NV12 at the requested width instead of rounding the
+/// scaling ratio to an integer. Exact integer reductions keep the box filter;
+/// other ratios use bilinear sampling with centered pixel coordinates.
+pub fn bgra_to_nv12_limited(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    out: &mut Vec<u8>,
+) -> (u32, u32) {
+    bgra_to_nv12_limited_impl(bgra, width, height, max_width, out, true)
+}
+
+fn bgra_to_nv12_limited_impl(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    out: &mut Vec<u8>,
+    vectorized: bool,
+) -> (u32, u32) {
+    let size = limited_size(width, height, max_width);
+    if vectorized && std::is_x86_feature_detected!("avx2") {
+        assert!(
+            bgra.len() >= width as usize * height as usize * 4,
+            "BGRA buffer is too small"
+        );
+        let factor = if max_width == 0 || max_width >= width {
+            Some(1)
+        } else {
+            let factor = shrink_factor(width, size.0);
+            (shrunk_size(width, height, factor) == size).then_some(factor)
+        };
+        // SAFETY: runtime feature detection guards AVX2; geometry and source
+        // length are validated above. The implementation clamps every gather.
+        unsafe { crate::simd::bgra_to_nv12(bgra, width, height, size.0, size.1, factor, out) };
+        return size;
+    }
+    if max_width == 0 || max_width >= width {
+        return bgra_to_nv12(bgra, width, height, 1, out);
+    }
+    let factor = shrink_factor(width, size.0);
+    if shrunk_size(width, height, factor) == size {
+        return bgra_to_nv12(bgra, width, height, factor, out);
+    }
+    assert!(
+        bgra.len() >= width as usize * height as usize * 4,
+        "BGRA buffer is too small"
+    );
+    let axis = |source: u32, target: u32| {
+        (0..target)
+            .map(|position| {
+                let coordinate = ((u64::from(position) * 2 + 1) * u64::from(source) * 128
+                    / u64::from(target))
+                .saturating_sub(128);
+                let first = ((coordinate >> 8) as u32).min(source - 1);
+                let second = (first + 1).min(source - 1);
+                (first as usize, second as usize, (coordinate & 255) as u32)
+            })
+            .collect::<Vec<_>>()
+    };
+    let horizontal = axis(width, size.0);
+    let vertical = axis(height, size.1);
+    let pixel = |x: usize, y: usize| {
+        let (left, right, fx) = horizontal[x];
+        let (top, bottom, fy) = vertical[y];
+        let offsets = [
+            (top * width as usize + left) * 4,
+            (top * width as usize + right) * 4,
+            (bottom * width as usize + left) * 4,
+            (bottom * width as usize + right) * 4,
+        ];
+        let channel = |channel: usize| {
+            let upper = u32::from(bgra[offsets[0] + channel]) * (256 - fx)
+                + u32::from(bgra[offsets[1] + channel]) * fx;
+            let lower = u32::from(bgra[offsets[2] + channel]) * (256 - fx)
+                + u32::from(bgra[offsets[3] + channel]) * fx;
+            ((upper * (256 - fy) + lower * fy + 32_768) >> 16) as i32
+        };
+        (channel(2), channel(1), channel(0))
+    };
+    rgb_to_nv12(size.0, size.1, out, pixel);
+    size
+}
+
 #[inline]
 fn luma(r: i32, g: i32, b: i32) -> u8 {
     (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
@@ -38,14 +144,11 @@ pub fn bgra_to_nv12(
 ) -> (u32, u32) {
     let factor = factor.max(1) as usize;
     let (ow, oh) = shrunk_size(width, height, factor as u32);
-    let (w, ow_us, oh_us) = (width as usize, ow as usize, oh as usize);
+    let w = width as usize;
     assert!(
         bgra.len() >= w * height as usize * 4,
         "BGRA buffer is too small"
     );
-    out.clear();
-    out.resize(nv12_len(ow, oh), 0);
-    let (y_plane, uv_plane) = out.split_at_mut(ow_us * oh_us);
     let area = (factor * factor) as i32;
 
     // Averaged RGB of one output pixel.
@@ -67,6 +170,20 @@ pub fn bgra_to_nv12(
         (r / area, g / area, b / area)
     };
 
+    rgb_to_nv12(ow, oh, out, pixel);
+    (ow, oh)
+}
+
+fn rgb_to_nv12(
+    width: u32,
+    height: u32,
+    out: &mut Vec<u8>,
+    pixel: impl Fn(usize, usize) -> (i32, i32, i32),
+) {
+    let (ow_us, oh_us) = (width as usize, height as usize);
+    out.clear();
+    out.resize(nv12_len(width, height), 0);
+    let (y_plane, uv_plane) = out.split_at_mut(ow_us * oh_us);
     for oy in (0..oh_us).step_by(2) {
         for ox in (0..ow_us).step_by(2) {
             let (mut sr, mut sg, mut sb) = (0i32, 0i32, 0i32);
@@ -83,7 +200,6 @@ pub fn bgra_to_nv12(
             uv_plane[uv + 1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
         }
     }
-    (ow, oh)
 }
 
 /// Converts NV12 to RGBA (alpha 255).
@@ -105,6 +221,11 @@ pub fn nv12_to_rgba(
         nv12.len() >= uv_offset + (h.div_ceil(2) - 1) * stride + w,
         "NV12 buffer is too small"
     );
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime detection guards AVX2 and both planes were checked.
+        unsafe { crate::simd::nv12_to_rgba(nv12, stride, uv_offset, width, height, out) };
+        return;
+    }
     out.clear();
     out.resize(w * h * 4, 255);
     let clip = |v: i32| v.clamp(0, 255) as u8;
@@ -128,6 +249,61 @@ pub fn nv12_to_rgba(
 mod tests {
     use super::*;
 
+    #[test]
+    fn vectorized_resize_matches_scalar_for_native_bilinear_box_and_short_tails() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for (width, height, max_width) in [
+            (34, 22, 0),
+            (35, 23, 0),
+            (34, 22, 18),
+            (36, 24, 12),
+            (34, 22, 16),
+            (66, 42, 22),
+            (66, 42, 2),
+        ] {
+            let source: Vec<_> = (0..width * height * 4)
+                .map(|i| ((i * 13 + i / 7) % 256) as u8)
+                .collect();
+            let (mut vector, mut scalar) = (Vec::new(), Vec::new());
+            let size =
+                bgra_to_nv12_limited_impl(&source, width, height, max_width, &mut vector, true);
+            assert_eq!(
+                size,
+                bgra_to_nv12_limited_impl(&source, width, height, max_width, &mut scalar, false)
+            );
+            assert_eq!(vector, scalar, "{width}x{height}, limit {max_width}");
+            let mut rgba = Vec::new();
+            nv12_to_rgba(
+                &vector,
+                size.0 as usize,
+                (size.0 * size.1) as usize,
+                size.0,
+                size.1,
+                &mut rgba,
+            );
+            for y in 0..size.1 as usize {
+                for x in 0..size.0 as usize {
+                    let w = size.0 as usize;
+                    let c = 298 * (i32::from(vector[y * w + x]) - 16);
+                    let uv = (size.0 * size.1) as usize + y / 2 * w + (x & !1);
+                    let d = i32::from(vector[uv]) - 128;
+                    let e = i32::from(vector[uv + 1]) - 128;
+                    assert_eq!(
+                        &rgba[(y * w + x) * 4..(y * w + x) * 4 + 4],
+                        &[
+                            ((c + 409 * e + 128) >> 8).clamp(0, 255) as u8,
+                            ((c - 100 * d - 208 * e + 128) >> 8).clamp(0, 255) as u8,
+                            ((c + 516 * d + 128) >> 8).clamp(0, 255) as u8,
+                            255
+                        ]
+                    );
+                }
+            }
+        }
+    }
+
     fn solid(width: u32, height: u32, bgra: [u8; 4]) -> Vec<u8> {
         bgra.iter()
             .copied()
@@ -146,6 +322,52 @@ mod tests {
         assert_eq!(shrink_factor(1920, 1920), 1);
         assert_eq!(shrink_factor(2560, 1920), 2);
         assert_eq!(shrink_factor(5120, 1920), 3);
+    }
+
+    #[test]
+    fn requested_widths_preserve_detail_instead_of_rounding_the_scale_to_an_integer() {
+        assert_eq!(limited_size(1920, 1080, 1280), (1280, 720));
+        assert_eq!(limited_size(2560, 1440, 1920), (1920, 1080));
+        assert_eq!(limited_size(3440, 1440, 1920), (1920, 802));
+        assert_eq!(limited_size(1920, 1080, 2560), (1920, 1080));
+        assert_eq!(limited_size(1921, 1080, 0), (1920, 1080));
+        assert_eq!(limited_size(1367, 769, 1920), (1366, 768));
+        assert_eq!(limited_size(1920, 1080, 1279), (1278, 718));
+        assert_eq!(limited_size(1920, 1080, 1), (2, 2));
+    }
+
+    #[test]
+    fn non_integer_resizing_preserves_colours_and_the_full_image_extent() {
+        let mut source = solid(192, 108, [0, 0, 255, 255]);
+        let mut nv12 = Vec::new();
+        let mut rgba = Vec::new();
+        assert_eq!(
+            bgra_to_nv12_limited(&source, 192, 108, 128, &mut nv12),
+            (128, 72)
+        );
+        assert_eq!(nv12.len(), 128 * 72 * 3 / 2);
+        nv12_to_rgba(&nv12, 128, 128 * 72, 128, 72, &mut rgba);
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[0] >= 250 && px[1] <= 3 && px[2] <= 3)
+        );
+
+        // The last source columns remain in the right edge of a resized
+        // picture: this is scaling the whole desktop, not cropping it.
+        for row in source.as_chunks_mut::<{ 192 * 4 }>().0 {
+            for pixel in row[188 * 4..].as_chunks_mut::<4>().0 {
+                pixel.copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        bgra_to_nv12_limited(&source, 192, 108, 128, &mut nv12);
+        for row in nv12[..128 * 72].as_chunks::<128>().0 {
+            assert_eq!(
+                row[127], 235,
+                "right edge of the desktop must remain visible"
+            );
+        }
     }
 
     #[test]

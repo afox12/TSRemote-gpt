@@ -3,31 +3,43 @@
 //! One thread owns the capturer and the encoder (both must stay on the
 //! thread that created them). It idles until the service asks for pictures
 //! and hands each encoded picture to the pipe writer through a small bounded
-//! channel: when the viewer's network is slow the channel fills up and the
-//! thread waits, which lowers the frame rate instead of building a backlog.
+//! channel: when the viewer's network is slow the capture pauses, but keeps
+//! handling stop, refresh and quality changes instead of blocking on a send.
+//! Encoder scaling affects pixels only. Explicit desktop-setting orders use
+//! a separate temporary mode lease, restored when the view stops or exits.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc as async_mpsc;
-use tsremote_capture::Capturer;
-use tsremote_codec::convert::{bgra_to_nv12, shrink_factor};
+use tokio::sync::mpsc::{self as async_mpsc, error::TrySendError};
+use tsremote_capture::{Capturer, Frame};
+use tsremote_codec::convert::bgra_to_nv12_limited;
 use tsremote_codec::{EncoderConfig, H264Encoder};
 use tsremote_input::DesktopRect;
 use tsremote_ipc::VideoFrameMsg;
 use tsremote_ipc::agent::AgentMessage;
 use tsremote_protocol::limits::{MAX_DISPLAYS, MAX_VIDEO_DATA};
-use tsremote_protocol::message::{DisplayDesc, ScreenInfo, VideoRequest};
+use tsremote_protocol::message::{DesktopConfigure, DisplayDesc, ScreenInfo, VideoRequest};
+
+use crate::desktop_settings::DesktopSettings;
 
 /// Lowest bit rate the encoder is asked for.
-const MIN_BITRATE: u32 = 200_000;
+const MIN_BITRATE: u32 = VideoRequest::MIN_BITRATE_KBPS * 1000;
 /// Highest bit rate the encoder is asked for.
-const MAX_BITRATE: u32 = 50_000_000;
+const MAX_BITRATE: u32 = VideoRequest::MAX_BITRATE_KBPS * 1000;
+const CAPTURE_RETRY: Duration = Duration::from_millis(250);
+const COMMAND_POLL: Duration = Duration::from_millis(10);
+const MAX_CAPTURE_WAIT: Duration = Duration::from_millis(50);
 
 enum Order {
     Start(VideoRequest),
+    Configure(DesktopConfigure),
+    Security(tsremote_protocol::message::SecurityConfigure),
+    HostDevices(tsremote_protocol::message::HostDevicesConfigure),
     Stop,
+    Exit,
 }
 
 /// What the viewer asked for, limited to what this device supports.
@@ -48,12 +60,79 @@ impl Params {
                 0 => u32::from(u16::MAX),
                 width => u32::from(width).max(320),
             },
-            fps: u32::from(request.fps).clamp(1, 60),
+            fps: u32::from(request.fps).clamp(1, u32::from(VideoRequest::MAX_FPS)),
             bitrate: request
                 .bitrate_kbps
                 .saturating_mul(1000)
                 .clamp(MIN_BITRATE, MAX_BITRATE),
         }
+    }
+}
+
+/// Keep the full-size source, not just its converted pixels: a quality
+/// change must also work while DXGI reports that the desktop is unchanged.
+#[derive(Default)]
+struct PictureBuffer {
+    source: Option<Frame>,
+    recycled: Option<Frame>,
+    data: Vec<u8>,
+    size: (u32, u32),
+    max_width: u32,
+}
+
+impl PictureBuffer {
+    fn update(&mut self, frame: Option<Frame>, max_width: u32) -> bool {
+        // Some display drivers present an unchanged surface repeatedly.
+        // Avoid full resize/colour conversion and H.264 work for those
+        // duplicate frames, while retaining the original for quality changes.
+        let changed = max_width != self.max_width
+            || frame.as_ref().is_some_and(|frame| {
+                self.source.as_ref().is_none_or(|previous| {
+                    frame.width != previous.width
+                        || frame.height != previous.height
+                        || frame.data != previous.data
+                })
+            });
+        if let Some(frame) = frame {
+            self.recycled = self.source.replace(frame);
+        }
+        if !changed {
+            return false;
+        }
+        let Some(frame) = self.source.as_ref() else {
+            return false;
+        };
+        self.size = bgra_to_nv12_limited(
+            &frame.data,
+            frame.width,
+            frame.height,
+            max_width,
+            &mut self.data,
+        );
+        self.max_width = max_width;
+        true
+    }
+}
+
+/// Low-latency codecs may still hold a picture until later input arrives.
+/// After an independent picture, send two cached follow-ups even if DXGI
+/// reports no desktop changes; then an idle desktop can become idle again.
+#[derive(Default)]
+struct PictureWarmup {
+    remaining: u8,
+}
+
+impl PictureWarmup {
+    fn needed(&self) -> bool {
+        self.remaining != 0
+    }
+
+    fn sent(&mut self, keyframe: bool) {
+        self.remaining = if keyframe {
+            2
+        } else {
+            self.remaining.saturating_sub(1)
+        };
     }
 }
 
@@ -107,21 +186,40 @@ enum Ended {
 /// Handle of the capture thread.
 pub(crate) struct ScreenShare {
     orders: mpsc::Sender<Order>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ScreenShare {
     /// Starts the (idle) capture thread. Pictures go to `pictures`, failures
     /// to `notices`. The thread ends when the handle is dropped.
+    #[cfg(test)]
     pub(crate) fn spawn(
         pictures: async_mpsc::Sender<AgentMessage>,
         notices: async_mpsc::UnboundedSender<AgentMessage>,
         shared_display: SharedDisplay,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_journal(
+            pictures,
+            notices,
+            shared_display,
+            std::env::temp_dir().join(format!("tsremote-capture-tests-{}", std::process::id())),
+        )
+    }
+
+    pub(crate) fn spawn_with_journal(
+        pictures: async_mpsc::Sender<AgentMessage>,
+        notices: async_mpsc::UnboundedSender<AgentMessage>,
+        shared_display: SharedDisplay,
+        journal_dir: PathBuf,
+    ) -> std::io::Result<Self> {
         let (orders, receiver) = mpsc::channel();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("tsremote-screen".into())
-            .spawn(move || run(&receiver, &pictures, &notices, &shared_display))?;
-        Ok(Self { orders })
+            .spawn(move || run(&receiver, &pictures, &notices, &shared_display, journal_dir))?;
+        Ok(Self {
+            orders,
+            thread: Some(thread),
+        })
     }
 
     /// Starts sharing, changes the parameters of a running capture or (with
@@ -133,6 +231,34 @@ impl ScreenShare {
     pub(crate) fn stop(&self) {
         let _ = self.orders.send(Order::Stop);
     }
+
+    pub(crate) fn configure(&self, request: DesktopConfigure) {
+        let _ = self.orders.send(Order::Configure(request));
+    }
+
+    pub(crate) fn configure_security(
+        &self,
+        request: tsremote_protocol::message::SecurityConfigure,
+    ) {
+        let _ = self.orders.send(Order::Security(request));
+    }
+
+    pub(crate) fn configure_host_devices(
+        &self,
+        request: tsremote_protocol::message::HostDevicesConfigure,
+    ) {
+        let _ = self.orders.send(Order::HostDevices(request));
+    }
+}
+
+impl Drop for ScreenShare {
+    fn drop(&mut self) {
+        // Wait for the capture worker to restore its mode before process exit.
+        let _ = self.orders.send(Order::Exit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn run(
@@ -140,21 +266,30 @@ fn run(
     pictures: &async_mpsc::Sender<AgentMessage>,
     notices: &async_mpsc::UnboundedSender<AgentMessage>,
     shared_display: &SharedDisplay,
+    journal_dir: PathBuf,
 ) {
+    // Recovery also runs while idle, after an earlier agent crashed.
+    let mut desktop = DesktopSettings::new(journal_dir);
     loop {
         let request = match orders.recv() {
             Ok(Order::Start(request)) => request,
-            Ok(Order::Stop) => continue,
+            Ok(Order::Stop | Order::Configure(_) | Order::Security(_) | Order::HostDevices(_)) => {
+                continue;
+            }
+            Ok(Order::Exit) => return,
             Err(_) => return,
         };
         tracing::info!(?request, "screen sharing started");
+        desktop.begin(u32::from(request.display), notices);
         let outcome = share(
             Params::of(&request),
             orders,
             pictures,
             notices,
             shared_display,
+            &mut desktop,
         );
+        desktop.finish(notices);
         // Pointer positions refer to the primary display again.
         *lock_display(shared_display) = None;
         match outcome {
@@ -179,17 +314,21 @@ fn share(
     pictures: &async_mpsc::Sender<AgentMessage>,
     notices: &async_mpsc::UnboundedSender<AgentMessage>,
     shared_display: &SharedDisplay,
+    desktop: &mut DesktopSettings,
 ) -> Result<Ended, String> {
-    let mut capturer = Capturer::new(params.display).map_err(|e| e.to_string())?;
-    *lock_display(shared_display) = Some(rect_of(&capturer));
+    // A SYSTEM service helper follows Default/Winlogon on this dedicated
+    // capture thread. Portable user agents wait when Windows denies access.
+    let mut input_desktop = tsremote_platform::desktop::InputDesktop::default();
+    let mut capturer: Option<Capturer> = None;
+    let mut next_open = Instant::now();
+    let mut unavailable_logged = false;
+    let mut capture_generation = 0;
     let mut info = screen_info(params.display);
     let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
     let started = Instant::now();
     let mut encoder: Option<H264Encoder> = None;
-    // The most recent picture, converted. Encoded again when a key frame is
-    // wanted while the desktop does not change.
-    let mut nv12 = Vec::new();
-    let mut size = (0u32, 0u32);
+    let mut buffer = PictureBuffer::default();
+    let mut warmup = PictureWarmup::default();
     let mut force_keyframe = true;
     let mut next_frame = Instant::now();
     let mut sent = 0u64;
@@ -199,29 +338,112 @@ fn share(
             match orders.try_recv() {
                 Ok(Order::Start(request)) => {
                     let wanted = Params::of(&request);
-                    force_keyframe |= request.keyframe;
+                    force_keyframe |= request.keyframe || wanted != params;
                     if wanted.display != params.display {
-                        capturer = Capturer::new(wanted.display).map_err(|e| e.to_string())?;
-                        *lock_display(shared_display) = Some(rect_of(&capturer));
-                        info = screen_info(wanted.display);
-                        let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
-                        size = (0, 0);
+                        capturer = None;
+                        desktop.restore(notices);
+                        *lock_display(shared_display) = None;
+                        next_open = Instant::now();
+                        unavailable_logged = false;
+                        buffer = PictureBuffer::default();
                         encoder = None;
-                    } else if wanted.fps != params.fps {
+                    } else if wanted.fps != params.fps || wanted.bitrate != params.bitrate {
+                        // Hardware encoders may reject live CODECAPI bitrate
+                        // changes. Recreate with the requested output media
+                        // type instead of reporting a value never accepted.
                         encoder = None;
-                    } else if wanted.bitrate != params.bitrate
-                        && let Some(encoder) = encoder.as_mut()
-                    {
-                        encoder.set_bitrate(wanted.bitrate);
                     }
                     if wanted != params {
                         tracing::info!(?wanted, "screen sharing parameters changed");
                     }
                     params = wanted;
+                    desktop.report(params.display, notices);
+                }
+                Ok(Order::Configure(request)) => {
+                    if request.mode.is_none() && !request.restore_mode {
+                        desktop.configure(request, params.display, notices);
+                        continue;
+                    }
+                    // DXGI duplication and cached pixels must be released
+                    // before changing the real monitor mode. Reopening sends
+                    // new geometry and starts a fresh decoder chain.
+                    capturer = None;
+                    encoder = None;
+                    buffer = PictureBuffer::default();
+                    warmup = PictureWarmup::default();
+                    *lock_display(shared_display) = None;
+                    desktop.configure(request, params.display, notices);
+                    next_open = Instant::now();
+                    next_frame = Instant::now();
+                    force_keyframe = true;
+                    info = screen_info(params.display);
+                    let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
+                }
+                Ok(Order::Security(request)) => {
+                    desktop.configure_security(request, notices);
+                }
+                Ok(Order::HostDevices(request)) => {
+                    desktop.configure_host_devices(request, notices);
                 }
                 Ok(Order::Stop) => return Ok(Ended::Stopped),
+                Ok(Order::Exit) => return Ok(Ended::Exiting),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(Ended::Exiting),
+            }
+        }
+
+        if pictures.is_closed() {
+            return Ok(Ended::Exiting);
+        }
+        if input_desktop.has_changed().unwrap_or(true) {
+            // Release desktop-bound objects before SetThreadDesktop. Never
+            // encode a cached frame belonging to the desktop we just left.
+            capturer = None;
+            encoder = None;
+            buffer = PictureBuffer::default();
+            warmup = PictureWarmup::default();
+            *lock_display(shared_display) = None;
+            force_keyframe = true;
+            next_open = Instant::now();
+            next_frame = Instant::now();
+            if input_desktop.attach_current().is_err() {
+                std::thread::sleep(COMMAND_POLL);
+                continue;
+            }
+        }
+        if pictures.capacity() == 0 {
+            // Never wait inside blocking_send: orders must still be read
+            // when a viewer or pipe is stalled. No dependent frame is lost.
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        if capturer.is_none() {
+            if Instant::now() < next_open {
+                std::thread::sleep(COMMAND_POLL);
+                continue;
+            }
+            next_open = Instant::now() + CAPTURE_RETRY;
+            match Capturer::new(params.display) {
+                Ok(opened) => {
+                    *lock_display(shared_display) = Some(rect_of(&opened));
+                    capture_generation = opened.generation();
+                    capturer = Some(opened);
+                    info = screen_info(params.display);
+                    let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
+                    if unavailable_logged {
+                        tracing::info!("screen sharing resumed on the active input desktop");
+                    }
+                    unavailable_logged = false;
+                    force_keyframe = true;
+                }
+                Err(e) if e.is_recoverable() => {
+                    if !unavailable_logged {
+                        tracing::debug!(error = %e, "waiting for a capturable desktop");
+                        unavailable_logged = true;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
             }
         }
 
@@ -236,35 +458,45 @@ fn share(
         // desktop keeps changing.
         let now = Instant::now();
         if now < next_frame {
-            std::thread::sleep(next_frame - now);
+            // Even a 1 FPS stream must handle Stop or a quality change promptly.
+            std::thread::sleep((next_frame - now).min(COMMAND_POLL));
+            continue;
         }
         let interval = Duration::from_micros(1_000_000 / u64::from(params.fps));
         next_frame = Instant::now() + interval;
 
+        let capturer = capturer.as_mut().expect("capture was opened above");
         let frame = capturer
-            .capture(interval.as_millis().max(1) as u32)
+            .capture(interval.min(MAX_CAPTURE_WAIT).as_millis().max(1) as u32)
             .map_err(|e| e.to_string())?;
-        let fresh = match frame {
-            Some(frame) => {
-                let factor = shrink_factor(frame.width, params.max_width);
-                let converted =
-                    bgra_to_nv12(&frame.data, frame.width, frame.height, factor, &mut nv12);
-                if converted != size {
-                    tracing::info!(
-                        width = converted.0,
-                        height = converted.1,
-                        display_width = frame.width,
-                        display_height = frame.height,
-                        "picture size"
-                    );
-                    size = converted;
-                    encoder = None;
-                }
-                true
-            }
-            None => false,
-        };
-        if size.0 == 0 || !(fresh || force_keyframe) {
+        if capturer.is_recovering() {
+            // Never encode the cached pre-UAC desktop as though it were new.
+            // The first frame after recovery starts a new independent chain.
+            buffer = PictureBuffer::default();
+            encoder = None;
+            force_keyframe = true;
+            continue;
+        }
+        if capturer.generation() != capture_generation {
+            capture_generation = capturer.generation();
+            buffer = PictureBuffer::default();
+            encoder = None;
+            force_keyframe = true;
+            *lock_display(shared_display) = Some(rect_of(capturer));
+            info = screen_info(params.display);
+            let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
+        }
+        let old_size = buffer.size;
+        let fresh = buffer.update(frame, params.max_width);
+        if let Some(previous) = buffer.recycled.take() {
+            capturer.recycle_frame(previous);
+        }
+        let size = buffer.size;
+        if size != old_size {
+            tracing::info!(width = size.0, height = size.1, "picture size");
+            encoder = None;
+        }
+        if size.0 == 0 || !(fresh || force_keyframe || warmup.needed()) {
             continue;
         }
 
@@ -285,7 +517,7 @@ fn share(
         };
         let timestamp_us = started.elapsed().as_micros() as u64;
         let encoded = encoder
-            .encode(&nv12, timestamp_us, force_keyframe)
+            .encode(&buffer.data, timestamp_us, force_keyframe)
             .map_err(|e| e.to_string())?;
         for picture in encoded {
             if picture.data.len() > MAX_VIDEO_DATA {
@@ -298,11 +530,14 @@ fn share(
                 );
                 encoder.set_bitrate(bitrate);
                 force_keyframe = true;
+                break;
+            }
+            if force_keyframe && !picture.keyframe {
+                // An encoder can still have output from before the IDR
+                // request. None of it may extend a chain we already lost.
                 continue;
             }
-            if picture.keyframe {
-                force_keyframe = false;
-            }
+            let keyframe = picture.keyframe;
             let message = AgentMessage::Video {
                 frame: VideoFrameMsg {
                     width: size.0 as u16,
@@ -312,8 +547,20 @@ fn share(
                     data: picture.data,
                 },
             };
-            if pictures.blocking_send(message).is_err() {
-                return Ok(Ended::Exiting);
+            match pictures.try_send(message) {
+                Ok(()) => {
+                    warmup.sent(keyframe);
+                    if keyframe {
+                        force_keyframe = false;
+                    }
+                }
+                Err(TrySendError::Full(_)) => {
+                    // A transform may return several frames at once. If a
+                    // frame cannot be queued, the next one must be an IDR.
+                    force_keyframe = true;
+                    break;
+                }
+                Err(TrySendError::Closed(_)) => return Ok(Ended::Exiting),
             }
             sent += 1;
             if sent == 1 {
@@ -326,6 +573,9 @@ fn share(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // DXGI limits concurrent duplications of the same output.
+    static CAPTURE_TEST: Mutex<()> = Mutex::new(());
 
     fn request(max_width: u16, fps: u8, bitrate_kbps: u32) -> VideoRequest {
         VideoRequest {
@@ -345,13 +595,179 @@ mod tests {
         let p = Params::of(&request(1, 0, 0));
         assert_eq!((p.max_width, p.fps, p.bitrate), (320, 1, MIN_BITRATE));
         let p = Params::of(&request(0, 255, u32::MAX));
-        assert_eq!((p.max_width, p.fps, p.bitrate), (65_535, 60, MAX_BITRATE));
+        assert_eq!((p.max_width, p.fps, p.bitrate), (65_535, 144, MAX_BITRATE));
+    }
+
+    #[test]
+    fn a_static_desktop_is_rescaled_when_quality_changes() {
+        let mut buffer = PictureBuffer::default();
+        let frame = Frame {
+            width: 640,
+            height: 360,
+            data: vec![127; 640 * 360 * 4],
+            captured_at: Instant::now(),
+        };
+        assert!(buffer.update(Some(frame), 320));
+        assert_eq!(buffer.size, (320, 180));
+        assert_eq!(buffer.data.len(), 320 * 180 * 3 / 2);
+        assert!(!buffer.update(None, 320));
+        // A 75% width change used to round down to another 50% frame.
+        // It must reach the requested width, even on an idle desktop.
+        assert!(buffer.update(None, 480));
+        assert_eq!(buffer.size, (480, 270));
+        assert_eq!(buffer.data.len(), 480 * 270 * 3 / 2);
+        assert!(!buffer.update(None, 480));
+
+        // DXGI supplies no fresh frame while the desktop is unchanged.
+        // Original size must still use all pixels of the cached source.
+        let original = Params::of(&request(0, 30, 8000));
+        assert!(buffer.update(None, original.max_width));
+        assert_eq!(buffer.size, (640, 360));
+        assert_eq!(buffer.data.len(), 640 * 360 * 3 / 2);
+        assert!(buffer.update(None, 320));
+        assert_eq!(buffer.size, (320, 180));
+        // Quality changes only the converted output. Original capture pixels
+        // remain intact; no host resolution or display mode is modified.
+        let source = buffer.source.as_ref().unwrap();
+        assert_eq!((source.width, source.height), (640, 360));
+        assert_eq!(source.data.len(), 640 * 360 * 4);
+    }
+
+    #[test]
+    fn repeated_driver_presents_do_not_reconvert_or_encode_an_unchanged_picture() {
+        let frame = || Frame {
+            width: 640,
+            height: 360,
+            data: vec![127; 640 * 360 * 4],
+            captured_at: Instant::now(),
+        };
+        let mut buffer = PictureBuffer::default();
+        assert!(buffer.update(Some(frame()), 640));
+        assert!(!buffer.update(Some(frame()), 640));
+        assert!(buffer.recycled.is_some());
+        assert!(
+            buffer.update(Some(frame()), 480),
+            "quality changes still reprocess cached pixels"
+        );
+        let mut changed = frame();
+        changed.data[0] = 0;
+        assert!(buffer.update(Some(changed), 480));
+    }
+
+    #[test]
+    fn static_picture_recovery_supplies_the_codec_a_finite_warmup() {
+        use tsremote_codec::{CodecError, H264Decoder};
+
+        let mut timestamp = 0;
+        for (width, height) in [(128, 96), (256, 144), (128, 96)] {
+            let mut encoder = match H264Encoder::new(EncoderConfig {
+                width,
+                height,
+                fps: 30,
+                bitrate: 1_000_000,
+            }) {
+                Ok(encoder) => encoder,
+                Err(CodecError::Unavailable(reason))
+                    if std::env::var_os("TSREMOTE_REQUIRE_CODEC").is_none() =>
+                {
+                    eprintln!("skipped: {reason}");
+                    return;
+                }
+                Err(error) => panic!("the H.264 codec is required: {error}"),
+            };
+            let mut decoder = H264Decoder::new().unwrap();
+            let mut buffer = PictureBuffer::default();
+            assert!(buffer.update(
+                Some(Frame {
+                    width,
+                    height,
+                    data: vec![127; (width * height * 4) as usize],
+                    captured_at: Instant::now(),
+                }),
+                width,
+            ));
+            let mut warmup = PictureWarmup::default();
+            let mut force_keyframe = true;
+            let mut sent = 0;
+            let mut shown = false;
+            for _ in 0..8 {
+                let fresh = buffer.update(None, width);
+                assert!(!fresh, "the test desktop must remain unchanged");
+                if !(fresh || force_keyframe || warmup.needed()) {
+                    break;
+                }
+                timestamp += 33_333;
+                for frame in encoder
+                    .encode(&buffer.data, timestamp, force_keyframe)
+                    .unwrap()
+                {
+                    if force_keyframe && !frame.keyframe {
+                        continue;
+                    }
+                    warmup.sent(frame.keyframe);
+                    if frame.keyframe {
+                        force_keyframe = false;
+                    }
+                    sent += 1;
+                    for picture in decoder.decode(&frame.data, frame.timestamp_us).unwrap() {
+                        assert!(picture.coded_width >= width && picture.coded_height >= height);
+                        let mut rgba = Vec::new();
+                        picture.to_rgba(width, height, &mut rgba);
+                        assert_eq!(rgba.len(), (width * height * 4) as usize);
+                        shown = true;
+                    }
+                }
+            }
+            assert!(shown, "no {width}x{height} picture from a static recovery");
+            assert!(!force_keyframe && !warmup.needed());
+            assert_eq!(
+                sent, 3,
+                "an idle desktop must stop after IDR plus two follow-ups"
+            );
+        }
+    }
+
+    #[test]
+    fn a_one_fps_capture_stops_without_waiting_for_the_next_picture() {
+        let _turn = CAPTURE_TEST.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(e) = Capturer::new(0) {
+            assert!(
+                std::env::var_os("TSREMOTE_REQUIRE_DISPLAY").is_none(),
+                "no desktop to capture: {e}"
+            );
+            eprintln!("skipped: no desktop to capture ({e})");
+            return;
+        }
+        let (picture_tx, mut picture_rx) = async_mpsc::channel(2);
+        let (notice_tx, mut notice_rx) = async_mpsc::unbounded_channel();
+        let display = SharedDisplay::default();
+        let share = ScreenShare::spawn(picture_tx, notice_tx, display.clone()).unwrap();
+        share.start(request(640, 1, 1000));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while picture_rx.try_recv().is_err() {
+            if let Ok(AgentMessage::CaptureFailed { reason }) = notice_rx.try_recv() {
+                panic!("capture failed: {reason}");
+            }
+            assert!(Instant::now() < deadline, "no first picture");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lock_display(&display).is_some());
+        share.stop();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while lock_display(&display).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "stop waited for the one-second frame interval"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The whole capture thread against the real desktop: it produces a key
     /// frame first, another one on request, and stops when told to.
     #[test]
     fn the_capture_thread_shares_the_real_desktop() {
+        let _turn = CAPTURE_TEST.lock().unwrap_or_else(|p| p.into_inner());
         if let Err(e) = Capturer::new(0) {
             assert!(
                 std::env::var_os("TSREMOTE_REQUIRE_DISPLAY").is_none(),
@@ -376,6 +792,9 @@ mod tests {
                     Err(_) => {
                         match notice_rx.try_recv() {
                             Ok(AgentMessage::ScreenInfo { info }) => infos.push(info),
+                            Ok(AgentMessage::DesktopState { .. }) => {}
+                            Ok(AgentMessage::SecurityState { .. }) => {}
+                            Ok(AgentMessage::HostDevicesState { .. }) => {}
                             Ok(notice) => {
                                 panic!("capture failed while waiting for {what}: {notice:?}")
                             }
@@ -420,6 +839,31 @@ mod tests {
             );
         }
 
+        // Changing source quality while the capture thread is running must
+        // produce the exact even stream size and start an independent chain.
+        // A static desktop still supplies the cached pixels for each change.
+        let shared_rect = lock_display(&display).expect("the shared display");
+        for width in [640, 960, 0] {
+            let expected = tsremote_codec::convert::limited_size(
+                shared_rect.width,
+                shared_rect.height,
+                u32::from(width),
+            );
+            share.start(request(width, 20, 2000));
+            let mut changed = None;
+            for _ in 0..20 {
+                let picture = next("the changed picture size");
+                if picture.keyframe
+                    && (u32::from(picture.width), u32::from(picture.height)) == expected
+                {
+                    changed = Some(picture);
+                    break;
+                }
+            }
+            let picture = changed.expect("quality change did not produce the requested frame size");
+            assert!(tsremote_codec::contains_keyframe(&picture.data));
+        }
+
         // The viewer was told what is shared, and mouse events are mapped
         // to that display while it is.
         let first_info = infos.first().expect("a description of the screen");
@@ -429,9 +873,25 @@ mod tests {
         let rect = lock_display(&display).expect("the shared display");
         assert!(rect.width >= 320 && rect.height >= 200, "{rect:?}");
 
+        // Fill the output queue without reading it. Stop must still be
+        // processed; a blocking picture send used to trap this thread.
+        for _ in 0..12 {
+            share.start(VideoRequest {
+                keyframe: true,
+                ..request(1280, 20, 2000)
+            });
+            std::thread::sleep(Duration::from_millis(100));
+        }
         share.stop();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lock_display(&display).is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "stop was blocked behind pictures that the viewer is not reading"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // Whatever was already under way arrives; then it is quiet.
-        std::thread::sleep(Duration::from_millis(500));
         while picture_rx.try_recv().is_ok() {}
         std::thread::sleep(Duration::from_millis(500));
         assert!(

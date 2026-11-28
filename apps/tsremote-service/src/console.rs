@@ -3,11 +3,14 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
+use anyhow::ensure;
 use tsremote_core::config::BindMode;
 use tsremote_core::logging::{self, LogOptions};
 use tsremote_core::{AppPaths, Config, DataScope};
 
 use crate::daemon::{Daemon, DaemonOptions, RunMode};
+
+mod restart;
 
 /// Options of `tsremote service console`.
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -25,6 +28,40 @@ pub struct ConsoleArgs {
     /// Do not start the desktop agent.
     #[arg(long)]
     pub no_agent: bool,
+    /// Internal handoff after the local user has approved a UAC prompt.
+    #[arg(long, hide = true)]
+    pub restart_elevated: bool,
+    /// Binds an administrator handoff to the original account's DPAPI store.
+    #[arg(long, hide = true)]
+    pub expected_user: Option<String>,
+}
+
+fn validate_restart(args: &ConsoleArgs, elevated: bool) -> anyhow::Result<()> {
+    if args.restart_elevated {
+        ensure!(
+            elevated,
+            "administrator restart requires local UAC approval"
+        );
+        ensure!(
+            args.data_dir.is_none() && args.port.is_none() && !args.loopback && !args.no_agent,
+            "administrator restart preserves the running instance; overrides are not allowed"
+        );
+    }
+    Ok(())
+}
+
+fn validate_account(args: &ConsoleArgs, actual_sid: &str) -> anyhow::Result<()> {
+    if let Some(expected) = &args.expected_user {
+        ensure!(
+            args.restart_elevated,
+            "expected user is only valid for an administrator handoff"
+        );
+        ensure!(
+            expected == actual_sid,
+            "administrator restart must use the same Windows account; selecting a different administrator would switch the DPAPI identity and pairing store, so no data was changed"
+        );
+    }
+    Ok(())
 }
 
 /// Runs the daemon until Ctrl+C or until a client asks it to stop.
@@ -33,11 +70,30 @@ pub struct ConsoleArgs {
 /// per-user directory. `instance` selects a separate data directory and
 /// separate pipe names.
 pub fn run(args: ConsoleArgs, instance: Option<String>) -> anyhow::Result<()> {
-    let paths = match args.data_dir {
-        Some(dir) => AppPaths::with_data_dir(DataScope::User, dir, instance.as_deref())?,
-        None => AppPaths::resolve(DataScope::User, instance.as_deref())?,
+    // This check is before any pipe request, file write or shutdown.
+    let token = tsremote_platform::security::current_token_info()?;
+    validate_restart(&args, token.elevated)?;
+    validate_account(&args, &token.user_sid)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("tsremote-service")
+        .build()
+        .context("cannot start the async runtime")?;
+    let preserved = if args.restart_elevated {
+        runtime.block_on(restart::request(instance.as_deref()))?
+    } else {
+        None
     };
-    let mut config = Config::load(&paths.config_file())?;
+    let (paths, mut config) = if let Some(preserved) = preserved {
+        preserved
+    } else {
+        let paths = match args.data_dir {
+            Some(dir) => AppPaths::with_data_dir(DataScope::User, dir, instance.as_deref())?,
+            None => AppPaths::resolve(DataScope::User, instance.as_deref())?,
+        };
+        let config = Config::load(&paths.config_file())?;
+        (paths, config)
+    };
     if let Some(port) = args.port {
         config.network.port = port;
     }
@@ -58,11 +114,6 @@ pub fn run(args: ConsoleArgs, instance: Option<String>) -> anyhow::Result<()> {
         console: true,
     })?;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("tsremote-service")
-        .build()
-        .context("cannot start the async runtime")?;
     runtime.block_on(async {
         let daemon = Daemon::start(DaemonOptions::new(RunMode::Console, paths, config)).await?;
         eprintln!(
@@ -76,4 +127,51 @@ pub fn run(args: ConsoleArgs, instance: Option<String>) -> anyhow::Result<()> {
         daemon.shutdown().await;
         anyhow::Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct CommandLine {
+        #[command(flatten)]
+        console: ConsoleArgs,
+    }
+
+    #[test]
+    fn administrator_restart_is_an_explicit_hidden_option() {
+        let args = CommandLine::try_parse_from(["test", "--restart-elevated"])
+            .unwrap()
+            .console;
+        assert!(args.restart_elevated);
+        assert!(!ConsoleArgs::default().restart_elevated);
+        assert!(validate_restart(&args, false).is_err());
+        assert!(validate_restart(&args, true).is_ok());
+    }
+
+    #[test]
+    fn administrator_restart_cannot_change_the_instance_settings() {
+        let args = ConsoleArgs {
+            restart_elevated: true,
+            port: Some(55000),
+            ..Default::default()
+        };
+        assert!(validate_restart(&args, true).is_err());
+        assert!(validate_restart(&ConsoleArgs::default(), false).is_ok());
+    }
+
+    #[test]
+    fn administrator_restart_cannot_select_another_dpapi_account() {
+        let mut args = ConsoleArgs {
+            restart_elevated: true,
+            expected_user: Some("S-1-5-21-1".to_owned()),
+            ..Default::default()
+        };
+        assert!(validate_account(&args, "S-1-5-21-1").is_ok());
+        assert!(validate_account(&args, "S-1-5-21-2").is_err());
+        args.restart_elevated = false;
+        assert!(validate_account(&args, "S-1-5-21-1").is_err());
+    }
 }

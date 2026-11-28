@@ -1,13 +1,13 @@
 //! Client of the control pipe, used by the GUI and the CLI.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::windows::named_pipe::NamedPipeClient;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, MutexGuard, mpsc, oneshot};
 use tsremote_platform::pipe::{self, ConnectError};
 
 use crate::codec::{CodecError, MessageReader, MessageWriter};
@@ -53,14 +53,50 @@ impl ClientError {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Response, IpcError>>>>>;
+// These locks only protect short map operations and are never held over an
+// await. A synchronous lock also lets cancellation remove a waiter in Drop.
+type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Response, IpcError>>>>>;
+type PipeWriter = MessageWriter<WriteHalf<NamedPipeClient>>;
+
+struct PendingRequest {
+    pending: Pending,
+    id: u64,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// A cancelled write may have sent only part of a JSON line. That pipe must
+/// never be reused, even when the cancellation came from the caller rather
+/// than our own deadline.
+struct WriteInProgress<'a> {
+    writer: MutexGuard<'a, Option<PipeWriter>>,
+    client: &'a ControlClient,
+    finished: bool,
+}
+
+impl Drop for WriteInProgress<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.writer.take();
+            self.client.disconnect();
+        }
+    }
+}
 
 /// A connection to the service's control pipe.
 ///
 /// Requests can be issued concurrently; replies are matched by id.
 pub struct ControlClient {
-    writer: Mutex<MessageWriter<WriteHalf<NamedPipeClient>>>,
+    writer: Mutex<Option<PipeWriter>>,
     pending: Pending,
+    closed: Arc<AtomicBool>,
     next_id: AtomicU64,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
     video: Mutex<Option<mpsc::UnboundedReceiver<(u64, VideoFrameMsg)>>>,
@@ -78,7 +114,8 @@ impl ControlClient {
             e => ClientError::Connect(e.to_string()),
         })?;
         let (read, write) = tokio::io::split(pipe);
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (video_tx, video_rx) = mpsc::unbounded_channel();
         let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
@@ -86,14 +123,16 @@ impl ControlClient {
         let reader_task = tokio::spawn(read_loop(
             MessageReader::new(read),
             pending.clone(),
+            closed.clone(),
             event_tx,
             video_tx,
             clipboard_tx,
             audio_tx,
         ));
         Ok(Self {
-            writer: Mutex::new(MessageWriter::new(write)),
+            writer: Mutex::new(Some(MessageWriter::new(write))),
             pending,
+            closed,
             next_id: AtomicU64::new(1),
             events: Mutex::new(Some(event_rx)),
             video: Mutex::new(Some(video_rx)),
@@ -103,34 +142,74 @@ impl ControlClient {
         })
     }
 
-    /// Sends a request and waits for its reply.
+    /// Sends a request and waits for its reply. The deadline includes waiting
+    /// for the writer and sending the message, not only waiting for a reply.
     pub async fn call(&self, request: Request, timeout: Duration) -> Result<Response, ClientError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Disconnected);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        let sent = self
-            .writer
+        self.pending
             .lock()
-            .await
-            .write(&ClientMessage { id, request })
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, tx);
+        let _pending = PendingRequest {
+            pending: self.pending.clone(),
+            id,
+        };
+        let request = async {
+            self.send(&ClientMessage { id, request }).await?;
+            rx.await
+                .map_err(|_| ClientError::Disconnected)?
+                .map_err(ClientError::Service)
+        };
+        match tokio::time::timeout_at(deadline, request).await {
+            Ok(result) => result,
+            Err(_) => Err(ClientError::Timeout(timeout)),
+        }
+    }
+
+    async fn send(&self, message: &ClientMessage) -> Result<(), ClientError> {
+        let writer = self.writer.lock().await;
+        if self.closed.load(Ordering::Acquire) || writer.is_none() {
+            return Err(ClientError::Disconnected);
+        }
+        let mut write = WriteInProgress {
+            writer,
+            client: self,
+            finished: false,
+        };
+        let result = write
+            .writer
+            .as_mut()
+            .expect("checked above")
+            .write(message)
             .await;
-        if let Err(e) = sent {
-            self.pending.lock().await.remove(&id);
-            return Err(match e {
-                CodecError::TooLarge => {
-                    ClientError::Service(IpcError::invalid("the request is too large"))
-                }
-                _ => ClientError::Disconnected,
-            });
-        }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result.map_err(ClientError::Service),
-            Ok(Err(_)) => Err(ClientError::Disconnected),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(ClientError::Timeout(timeout))
+        match result {
+            Ok(()) => {
+                write.finished = true;
+                Ok(())
             }
+            Err(CodecError::TooLarge) => {
+                // Serialization rejected it before touching the pipe.
+                write.finished = true;
+                Err(ClientError::Service(IpcError::invalid(
+                    "the request is too large",
+                )))
+            }
+            Err(_) => Err(ClientError::Disconnected),
         }
+    }
+
+    fn disconnect(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.reader_task.abort();
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     /// Subscribes to service events. Can be called once per connection.
@@ -176,13 +255,14 @@ impl ControlClient {
 
 impl Drop for ControlClient {
     fn drop(&mut self) {
-        self.reader_task.abort();
+        self.disconnect();
     }
 }
 
 async fn read_loop(
     mut reader: MessageReader<ReadHalf<NamedPipeClient>>,
     pending: Pending,
+    closed: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<Event>,
     video: mpsc::UnboundedSender<(u64, VideoFrameMsg)>,
     clipboard: mpsc::UnboundedSender<(u64, String)>,
@@ -191,7 +271,11 @@ async fn read_loop(
     loop {
         match reader.read::<ServerMessage>().await {
             Ok(ServerMessage::Reply { id, ok, error }) => {
-                if let Some(waiter) = pending.lock().await.remove(&id) {
+                if let Some(waiter) = pending
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id)
+                {
                     let result = match (ok, error) {
                         (Some(response), None) => Ok(response),
                         (_, Some(error)) => Err(error),
@@ -225,5 +309,221 @@ async fn read_loop(
         }
     }
     // Wake everybody who still waits for a reply.
-    pending.lock().await.clear();
+    closed.store(true, Ordering::Release);
+    pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::windows::named_pipe::NamedPipeServer;
+    use tsremote_platform::pipe::{PipeAccess, PipeListener};
+    use tsremote_platform::security::current_user_sid;
+
+    async fn connected_pair() -> (ControlClient, NamedPipeServer) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            r"\\.\pipe\tsremote-client-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        );
+        let access = PipeAccess::User(current_user_sid().unwrap());
+        let mut listener = PipeListener::new(&name, &access, 1).unwrap();
+        let server = listener.create().unwrap();
+        let (client, connected) = tokio::join!(
+            ControlClient::connect(&name, Duration::from_secs(2)),
+            server.connect(),
+        );
+        connected.unwrap();
+        (client.unwrap(), server)
+    }
+
+    fn large_request() -> Request {
+        // Larger than the real pipe's 64 KiB input buffer, but a legal IPC
+        // line. A server that does not read it makes write_all wait.
+        Request::SendText {
+            local_id: 1,
+            text: "x".repeat(1024 * 1024),
+        }
+    }
+
+    fn no_pending(client: &ControlClient) {
+        assert!(client.pending.lock().unwrap().is_empty(), "a waiter leaked");
+    }
+
+    #[tokio::test]
+    async fn a_request_deadline_includes_waiting_for_the_writer() {
+        let (client, server) = connected_pair().await;
+        let held = client.writer.lock().await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call(Request::GetStatus, Duration::from_millis(50)),
+        )
+        .await
+        .expect("waiting for the writer ignored the request deadline");
+        assert!(matches!(result, Err(ClientError::Timeout(_))));
+        no_pending(&client);
+        assert!(!client.closed.load(Ordering::Acquire));
+        drop(held);
+
+        // Nothing was written by the expired request, and the connection
+        // remains usable by the next one.
+        let (read, write) = tokio::io::split(server);
+        let mut reader = MessageReader::new(read);
+        let mut writer = MessageWriter::new(write);
+        let serve = async {
+            let request =
+                tokio::time::timeout(Duration::from_secs(2), reader.read::<ClientMessage>())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(request.request, Request::GetStatus);
+            writer
+                .write(&ServerMessage::reply(request.id, Ok(Response::Ok)))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            client.call(Request::GetStatus, Duration::from_secs(2)),
+            serve
+        );
+        assert!(matches!(result, Ok(Response::Ok)));
+        no_pending(&client);
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_pipe_write_disconnects_only_if_it_was_partial() {
+        let (client, server) = connected_pair().await;
+        // Keep the real server connected but deliberately do not read. Windows
+        // may buffer this whole message before the deadline on some machines.
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call(large_request(), Duration::from_millis(100)),
+        )
+        .await
+        .expect("a pipe write ignored the request deadline");
+        assert!(matches!(result, Err(ClientError::Timeout(_))));
+        no_pending(&client);
+        if client.closed.load(Ordering::Acquire) {
+            assert!(
+                client.writer.lock().await.is_none(),
+                "the partial line was retained"
+            );
+            assert!(matches!(
+                client
+                    .call(Request::GetStatus, Duration::from_secs(2))
+                    .await,
+                Err(ClientError::Disconnected),
+            ));
+        } else {
+            // The OS accepted the complete write, so timing out while waiting
+            // for its reply must leave the byte-stream connection reusable.
+            assert!(client.writer.lock().await.is_some());
+            let (read, write) = tokio::io::split(server);
+            let mut reader = MessageReader::new(read);
+            let mut writer = MessageWriter::new(write);
+            let serve = async {
+                let abandoned =
+                    tokio::time::timeout(Duration::from_secs(2), reader.read::<ClientMessage>())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert!(matches!(
+                    abandoned.request,
+                    Request::SendText { local_id: 1, text } if text.len() == 1024 * 1024
+                ));
+                let request =
+                    tokio::time::timeout(Duration::from_secs(2), reader.read::<ClientMessage>())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(request.request, Request::GetStatus);
+                writer
+                    .write(&ServerMessage::reply(request.id, Ok(Response::Ok)))
+                    .await
+                    .unwrap();
+            };
+            let (result, ()) = tokio::join!(
+                client.call(Request::GetStatus, Duration::from_secs(2)),
+                serve
+            );
+            assert!(matches!(result, Ok(Response::Ok)));
+            no_pending(&client);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_partial_write_closes_the_pipe_and_removes_its_waiter() {
+        let (client, _server) = connected_pair().await;
+        let client = Arc::new(client);
+        let calling = client.clone();
+        let task =
+            tokio::spawn(
+                async move { calling.call(large_request(), Duration::from_secs(30)).await },
+            );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if client.writer.try_lock().is_err() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the write did not start"
+            );
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(client.closed.load(Ordering::Acquire));
+        assert!(client.writer.lock().await.is_none());
+        no_pending(&client);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_reply_wait_removes_only_that_request() {
+        let (client, server) = connected_pair().await;
+        let client = Arc::new(client);
+        let (read, write) = tokio::io::split(server);
+        let mut reader = MessageReader::new(read);
+        let mut writer = MessageWriter::new(write);
+        let calling = client.clone();
+        let task = tokio::spawn(async move {
+            calling
+                .call(Request::GetStatus, Duration::from_secs(30))
+                .await
+        });
+        let abandoned =
+            tokio::time::timeout(Duration::from_secs(2), reader.read::<ClientMessage>())
+                .await
+                .unwrap()
+                .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        no_pending(&client);
+        assert!(!client.closed.load(Ordering::Acquire));
+        // A late reply to the cancelled call is ignored; it cannot satisfy
+        // the next call, whose id is different.
+        writer
+            .write(&ServerMessage::reply(abandoned.id, Ok(Response::Ok)))
+            .await
+            .unwrap();
+        let serve = async {
+            let request =
+                tokio::time::timeout(Duration::from_secs(2), reader.read::<ClientMessage>())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_ne!(request.id, abandoned.id);
+            writer
+                .write(&ServerMessage::reply(request.id, Ok(Response::Ok)))
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            client.call(Request::GetStatus, Duration::from_secs(2)),
+            serve
+        );
+        assert!(matches!(result, Ok(Response::Ok)));
+        no_pending(&client);
+    }
 }

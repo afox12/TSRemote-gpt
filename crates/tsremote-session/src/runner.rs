@@ -115,6 +115,8 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
     // one that views the other's screen.
     let hears_peer = entry.direction == Direction::Outgoing;
     let audio_in = entry.with(|s| s.audio_in.clone());
+    let microphone_entry = entry.clone();
+    let microphone_events = events.clone();
     let _datagram_task = AbortOnDrop(tokio::spawn(async move {
         loop {
             match datagram_connection.read_datagram().await {
@@ -131,6 +133,27 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                                 sequence: datagram.sequence,
                                 data: datagram.payload,
                             }));
+                        }
+                    }
+                    DatagramChannel::Microphone => {
+                        let authorized = microphone_entry.direction == Direction::Incoming
+                            && microphone_entry.with(|state| {
+                                state.video_active
+                                    && state.info.permissions.contains(
+                                        Permissions::VIEW_SCREEN
+                                            | Permissions::CONTROL_INPUT
+                                            | Permissions::AUDIO,
+                                    )
+                                    && state
+                                        .peer_capabilities
+                                        .contains(tsremote_protocol::Capabilities::MICROPHONE)
+                            });
+                        if authorized {
+                            let _ = microphone_events.send(SessionEvent::MicrophoneFrame {
+                                local_id: microphone_entry.local_id,
+                                sequence: datagram.sequence,
+                                data: datagram.payload,
+                            });
                         }
                     }
                 },
@@ -152,6 +175,15 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
     // Outgoing sound: one datagram per frame. A frame that cannot be sent
     // right now is dropped - late sound is worse than a short gap.
     let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(16);
+    let (microphone_tx, mut microphone_rx) = mpsc::channel::<Vec<u8>>(16);
+    let microphone_connection = connection.clone();
+    let _microphone_writer = AbortOnDrop(tokio::spawn(async move {
+        let mut sequence = 0u32;
+        while let Some(frame) = microphone_rx.recv().await {
+            sequence = sequence.wrapping_add(1);
+            let _ = microphone_connection.send_datagram(&Datagram::microphone(sequence, frame));
+        }
+    }));
     let audio_connection = connection.clone();
     let _audio_writer = AbortOnDrop(tokio::spawn(async move {
         let mut sequence = 0u32;
@@ -163,6 +195,7 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
     entry.with(|s| {
         s.video_out = Some(video_tx);
         s.audio_out = Some(audio_tx);
+        s.microphone_out = Some(microphone_tx);
         s.link = Some((connection.clone(), session_id));
     });
     let video_connection = connection.clone();
@@ -328,6 +361,22 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                         }
                     }
                 }
+                Some(Command::Notice { message, reply }) => {
+                    let message = Message::Error(ErrorMessage::non_fatal(ErrorCode::INTERNAL, message));
+                    match writer.send(session_id, &message).await {
+                        Ok(()) => { let _ = reply.send(Ok(())); }
+                        Err(NetworkError::Protocol(error)) => {
+                            let _ = reply.send(Err(SessionError::new(
+                                FailureKind::InvalidRequest, error.to_string(),
+                            )));
+                        }
+                        Err(error) => {
+                            let error = SessionError::from(error);
+                            let _ = reply.send(Err(error.clone()));
+                            break LoopExit::Failed(error);
+                        }
+                    }
+                }
             },
 
             frame = frame_rx.recv() => {
@@ -403,6 +452,7 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     }
                     Message::VideoRequest(request) => {
                         if incoming && permissions.contains(Permissions::VIEW_SCREEN) {
+                            entry.with(|s| s.video_active = true);
                             let _ = events.send(SessionEvent::VideoRequested {
                                 local_id: entry.local_id,
                                 request,
@@ -433,7 +483,70 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                         }
                     }
                     Message::VideoStop(_) => {
+                        entry.with(|s| s.video_active = false);
                         let _ = events.send(SessionEvent::VideoStopped { local_id: entry.local_id });
+                    }
+                    Message::DesktopConfigure(request) => {
+                        let authorized = incoming
+                            && permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT)
+                            && entry.with(|s| s.video_active
+                                && s.peer_capabilities.contains(tsremote_protocol::Capabilities::DESKTOP_SETTINGS));
+                        if authorized {
+                            let _ = events.send(SessionEvent::DesktopConfigure {
+                                local_id: entry.local_id, request,
+                            });
+                        } else {
+                            let refusal = Message::Error(ErrorMessage::non_fatal(
+                                ErrorCode::PERMISSION_DENIED,
+                                "请先打开远控画面，并确认被控端已授予画面与键鼠控制权限。",
+                            ));
+                            if let Err(e) = writer.send(session_id, &refusal).await {
+                                break LoopExit::Failed(e.into());
+                            }
+                        }
+                    }
+                    Message::DesktopState(state) => {
+                        if !incoming && entry.with(|s| s.peer_capabilities.contains(tsremote_protocol::Capabilities::DESKTOP_SETTINGS)) {
+                            let _ = events.send(SessionEvent::DesktopState { local_id: entry.local_id, state });
+                        }
+                    }
+                    Message::SecurityConfigure(request) => {
+                        let authorized = incoming
+                            && permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT)
+                            && entry.with(|s| s.video_active
+                                && s.peer_capabilities.contains(tsremote_protocol::Capabilities::REMOTE_SECURITY));
+                        if authorized {
+                            let _ = events.send(SessionEvent::SecurityConfigure { local_id: entry.local_id, request });
+                        } else {
+                            let refusal = Message::Error(ErrorMessage::non_fatal(
+                                ErrorCode::PERMISSION_DENIED,
+                                "请先打开远控画面，并确认被控端已授予画面与键鼠控制权限。",
+                            ));
+                            if let Err(e) = writer.send(session_id, &refusal).await {
+                                break LoopExit::Failed(e.into());
+                            }
+                        }
+                    }
+                    Message::SecurityState(state) => {
+                        if !incoming && entry.with(|s| s.peer_capabilities.contains(tsremote_protocol::Capabilities::REMOTE_SECURITY)) {
+                            let _ = events.send(SessionEvent::SecurityState { local_id: entry.local_id, state });
+                        }
+                    }
+                    Message::HostDevicesConfigure(request) => {
+                        let authorized = incoming
+                            && permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT | Permissions::AUDIO)
+                            && entry.with(|s| s.video_active && s.peer_capabilities.contains(tsremote_protocol::Capabilities::HOST_DEVICES));
+                        if authorized {
+                            let _ = events.send(SessionEvent::HostDevicesConfigure { local_id: entry.local_id, request });
+                        } else {
+                            let refusal = Message::Error(ErrorMessage::non_fatal(ErrorCode::PERMISSION_DENIED, "请先打开远控画面，并确认被控端已授予画面、键鼠和声音权限。"));
+                            if let Err(e) = writer.send(session_id, &refusal).await { break LoopExit::Failed(e.into()); }
+                        }
+                    }
+                    Message::HostDevicesState(state) => {
+                        if !incoming && entry.with(|s| s.peer_capabilities.contains(tsremote_protocol::Capabilities::HOST_DEVICES)) {
+                            let _ = events.send(SessionEvent::HostDevicesState { local_id: entry.local_id, state });
+                        }
                     }
                     Message::AudioRequest(AudioRequest { enabled }) => {
                         if incoming && permissions.contains(Permissions::AUDIO) {
@@ -449,6 +562,24 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                             if let Err(e) = writer.send(session_id, &refusal).await {
                                 break LoopExit::Failed(e.into());
                             }
+                        }
+                    }
+                    Message::MicrophoneConfigure(command) => {
+                        let authorized = incoming
+                            && permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT | Permissions::AUDIO)
+                            && entry.with(|state| state.video_active && state.peer_capabilities.contains(tsremote_protocol::Capabilities::MICROPHONE));
+                        if authorized {
+                            let _ = events.send(SessionEvent::MicrophoneConfigure { local_id: entry.local_id, command });
+                        } else {
+                            let state = tsremote_protocol::message::MicrophoneState { error: Some("麦克风隧道需要当前远控画面及画面、键鼠、声音权限。".into()), ..Default::default() };
+                            if let Err(error) = writer.send(session_id, &Message::MicrophoneState(state)).await {
+                                break LoopExit::Failed(error.into());
+                            }
+                        }
+                    }
+                    Message::MicrophoneState(state) => {
+                        if !incoming && entry.with(|state| state.peer_capabilities.contains(tsremote_protocol::Capabilities::MICROPHONE)) {
+                            let _ = events.send(SessionEvent::MicrophoneState { local_id: entry.local_id, state });
                         }
                     }
                     Message::Clipboard(ClipboardData { text }) => {
@@ -523,8 +654,10 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
     };
 
     entry.with(|s| {
+        s.video_active = false;
         s.video_out = None;
         s.audio_out = None;
+        s.microphone_out = None;
         s.link = None;
     });
     let _ = events.send(SessionEvent::VideoStopped {

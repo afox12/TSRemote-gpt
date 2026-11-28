@@ -8,9 +8,13 @@
 //! a process is shared by all its threads.
 
 use tsremote_platform::clipboard::{self, TextWatcher};
+use windows::Win32::System::DataExchange::{CloseClipboard, GetOpenClipboardWindow, OpenClipboard};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, CloseWindowStation, CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS,
-    GetProcessWindowStation, SetProcessWindowStation, SetThreadDesktop,
+    GetProcessWindowStation, HDESK, SetProcessWindowStation, SetThreadDesktop,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -99,6 +103,76 @@ fn text_and_watcher_on_a_private_clipboard() {
     assert_eq!(watcher.poll(), None);
     clipboard::write_text("copied again").unwrap();
     assert_eq!(watcher.poll().as_deref(), Some("copied again"));
+
+    // A different thread owns this private clipboard beyond the normal
+    // retry window. Failure must not consume the change or block a write
+    // forever: once ownership is released the same sequence can be read.
+    clipboard::write_text("copied while clipboard is busy").unwrap();
+    let changed = clipboard::sequence();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let desktop_handle = desktop.0 as usize;
+    let holder = std::thread::spawn(move || {
+        // SAFETY: the private desktop stays open until after this thread
+        // joins. A message-only window gives this holder a distinct owner;
+        // NULL would let another OpenClipboard(NULL) share its open state.
+        let owner = unsafe {
+            SetThreadDesktop(HDESK(desktop_handle as *mut _)).unwrap();
+            let owner = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("TS Remote private clipboard holder"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            OpenClipboard(Some(owner)).unwrap();
+            owner
+        };
+        ready_tx.send(owner.0 as usize).unwrap();
+        let _ = release_rx.recv();
+        // SAFETY: this thread owns both the open clipboard and its window.
+        unsafe {
+            CloseClipboard().unwrap();
+            DestroyWindow(owner).unwrap();
+        }
+    });
+    let owner = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    // SAFETY: this query only observes the holder's live message window.
+    assert_eq!(
+        unsafe { GetOpenClipboardWindow() }.unwrap().0 as usize,
+        owner
+    );
+    assert_eq!(watcher.poll(), None);
+    assert_eq!(watcher.try_poll(), None);
+    assert!(watcher.try_apply("remote update after contention").is_err());
+    assert_eq!(clipboard::sequence(), changed);
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        watcher.try_poll().as_deref(),
+        Some("copied while clipboard is busy")
+    );
+    watcher.try_apply("remote update after contention").unwrap();
+    assert_eq!(
+        clipboard::read_text(1024).unwrap().as_deref(),
+        Some("remote update after contention")
+    );
+    assert_eq!(
+        watcher.try_poll(),
+        None,
+        "a retried remote update must not echo"
+    );
+
     // Too long for this watcher: neither applied nor reported.
     assert!(watcher.apply(&"x".repeat(2000)).is_err());
     clipboard::write_text(&"y".repeat(2000)).unwrap();

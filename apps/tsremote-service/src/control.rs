@@ -1,6 +1,6 @@
 //! The control pipe: requests from the GUI and the CLI.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,8 +28,10 @@ use crate::targets;
 /// Requests one connection may have in flight at the same time.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 
-/// Messages queued for a client before events are dropped.
-const OUTBOX: usize = 256;
+/// Messages queued for a client before events are dropped.  Video packets are
+/// large, and the forwarding path deliberately drops when this queue is full,
+/// so keeping hundreds of packets here only increases memory use and latency.
+const OUTBOX: usize = 32;
 
 /// Heartbeat interval of `ping` probes.
 const PING_INTERVAL: Duration = Duration::from_millis(200);
@@ -79,6 +81,8 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
     let mut file: Option<tsremote_session::FileSender> = None;
     // Sessions whose remote screen this client views.
     let mut videos: HashMap<u64, tokio::task::JoinHandle<()>> = HashMap::new();
+    // A muted window must not stop sound requested by another window.
+    let mut listening = HashSet::new();
     let mut shutdown = shared.shutdown.subscribe();
 
     loop {
@@ -131,10 +135,15 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
                     keyframe: true,
                 };
                 // Subscribe before asking, so that the first picture is not missed.
+                // Keep start/stop ordered across independent viewer windows.
+                let mut owners = shared.video_viewers.lock().await;
                 let result = match shared.manager.subscribe_video(local_id) {
                     None => Err(IpcError::invalid(format!("there is no session {local_id}"))),
                     Some(pictures) => match shared.manager.request_video(local_id, video).await {
                         Ok(()) => {
+                            if !videos.contains_key(&local_id) {
+                                owners.acquire(local_id);
+                            }
                             let task = tokio::spawn(forward_video(
                                 shared.clone(),
                                 local_id,
@@ -150,6 +159,7 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
                         Err(e) => Err(e.into()),
                     },
                 };
+                drop(owners);
                 let _ = out_tx.send(ServerMessage::reply(id, result)).await;
                 continue;
             }
@@ -200,14 +210,73 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
                 let _ = out_tx.send(ServerMessage::reply(id, result)).await;
                 continue;
             }
+            Request::SetAudio { local_id, enabled } => {
+                let mut owners = shared.video_viewers.lock().await;
+                let result = if !videos.contains_key(local_id) {
+                    if *enabled {
+                        Err(IpcError::invalid(
+                            "this control client has no active remote view",
+                        ))
+                    } else {
+                        Ok(Response::Ok)
+                    }
+                } else {
+                    let previous = listening.contains(local_id);
+                    let shared_enabled = owners.set_audio(*local_id, previous, *enabled);
+                    match shared
+                        .manager
+                        .request_audio(*local_id, shared_enabled)
+                        .await
+                    {
+                        Ok(()) => {
+                            if *enabled {
+                                listening.insert(*local_id);
+                            } else {
+                                listening.remove(local_id);
+                            }
+                            Ok(Response::Ok)
+                        }
+                        Err(error) => {
+                            owners.set_audio(*local_id, *enabled, previous);
+                            Err(IpcError::from(error))
+                        }
+                    }
+                };
+                drop(owners);
+                let _ = out_tx.send(ServerMessage::reply(id, result)).await;
+                continue;
+            }
             Request::StopVideo { local_id } => {
-                if let Some(task) = videos.remove(local_id) {
+                let task = videos.remove(local_id);
+                let owned = task.is_some();
+                if let Some(task) = task {
                     task.abort();
                 }
-                let _ = shared.manager.stop_video(*local_id).await;
-                let _ = out_tx
-                    .send(ServerMessage::reply(id, Ok(Response::Ok)))
+                let mut owners = shared.video_viewers.lock().await;
+                let previous_audio = owners.audio_enabled(*local_id);
+                let audio_enabled = owners.set_audio(*local_id, listening.remove(local_id), false);
+                let last_viewer = owners.release(*local_id, owned);
+                if last_viewer || previous_audio != audio_enabled {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(1),
+                        shared
+                            .manager
+                            .request_audio(*local_id, audio_enabled && !last_viewer),
+                    )
                     .await;
+                }
+                let result = if last_viewer {
+                    shared
+                        .manager
+                        .stop_video(*local_id)
+                        .await
+                        .map(|()| Response::Ok)
+                        .map_err(IpcError::from)
+                } else {
+                    Ok(Response::Ok)
+                };
+                drop(owners);
+                let _ = out_tx.send(ServerMessage::reply(id, result)).await;
                 continue;
             }
             _ => {}
@@ -267,7 +336,22 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
     // The viewer is gone: stop the remote device from capturing for it.
     for (local_id, task) in videos {
         task.abort();
-        let _ = shared.manager.stop_video(local_id).await;
+        let mut owners = shared.video_viewers.lock().await;
+        let previous_audio = owners.audio_enabled(local_id);
+        let audio_enabled = owners.set_audio(local_id, listening.remove(&local_id), false);
+        let last_viewer = owners.release(local_id, true);
+        if last_viewer || previous_audio != audio_enabled {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                shared
+                    .manager
+                    .request_audio(local_id, audio_enabled && !last_viewer),
+            )
+            .await;
+        }
+        if last_viewer {
+            let _ = shared.manager.stop_video(local_id).await;
+        }
     }
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
@@ -299,8 +383,29 @@ async fn forward_video(
                         local_id,
                         frame: (&*packet).into(),
                     };
-                    if out.send(message).await.is_err() {
-                        break;
+                    // Never wait behind old pictures in the per-client
+                    // outbox.  Waiting here lets hundreds of stale,
+                    // megabyte-sized frames accumulate and makes the
+                    // control window appear frozen even though input still
+                    // travels on its own channel.
+                    match out.try_send(message) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            need_keyframe = true;
+                            let again = VideoRequest {
+                                keyframe: true,
+                                ..request
+                            };
+                            if shared
+                                .manager
+                                .request_video(local_id, again)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
@@ -412,9 +517,8 @@ async fn list_devices(shared: &Shared, refresh: bool) -> Result<Response, IpcErr
                 device: device.clone(),
                 paired: !bound.is_empty(),
                 paired_device_id: bound.first().map(|t| t.device_id),
-                incoming_allowed: bound
-                    .iter()
-                    .any(|t| t.permissions.contains(Permissions::INCOMING_SESSION)),
+                incoming_allowed: !device.is_self
+                    && shared.trust.tailnet_allowed(&device.stable_id),
                 session_local_id: session.map(|s| s.local_id),
                 session_state: session.map(|s| s.state.name().to_owned()),
             }
@@ -435,17 +539,6 @@ async fn connect(
         .map_err(|e| IpcError::invalid(e.to_string()))?;
     let resolved = targets::resolve(shared, target).await?;
 
-    if code.is_none() && !shared.loopback() && resolved.paired_on_node == 0 {
-        return Err(IpcError::new(
-            "not_paired",
-            format!(
-                "{name} is not paired with this device. On {name}, run `tsremote pair` (or use \
-                 \"Allow pairing\" in the app) and then connect with the code it shows: \
-                 `tsremote connect {name} --pair <code>`",
-                name = resolved.display
-            ),
-        ));
-    }
     // One interactive session per device: a second one would only compete
     // with the first. The device is recognised by its identity when that is
     // known, and by the address being connected to otherwise.
@@ -496,16 +589,6 @@ async fn connect(
 async fn ping(shared: &Shared, target: &str, count: u32) -> Result<Response, IpcError> {
     let count = u64::from(count.clamp(1, 20));
     let resolved = targets::resolve(shared, target).await?;
-    if !shared.loopback() && resolved.expected.is_none() {
-        return Err(IpcError::new(
-            "not_paired",
-            format!(
-                "{} is not paired with this device; `tsremote ping` measures the TS Remote \
-                 connection and needs a paired device (use `tailscale ping` for the network path)",
-                resolved.display
-            ),
-        ));
-    }
     let request = ConnectRequest {
         expected_device: resolved.expected,
         purpose: SessionPurpose::PROBE,
@@ -632,9 +715,67 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
             })
         }
         Request::SetIncomingAllowed { device, allowed } => {
+            // A node can be authorized before its first TS Remote connection.
+            // Existing device-id/name callers continue to work below.
+            let known = shared.trust.list().into_iter().find(|trusted| {
+                trusted.device_id.to_hex() == device
+                    || trusted.tailscale_node_id.as_deref() == Some(device.as_str())
+            });
+            let node_id = if let Some(trusted) = known {
+                trusted.tailscale_node_id
+            } else if !shared.loopback() {
+                let snapshot = shared
+                    .tailscale
+                    .status()
+                    .await
+                    .map_err(|e| IpcError::new("tailscale_unavailable", e.to_string()))?;
+                snapshot
+                    .peers
+                    .iter()
+                    .find(|peer| peer.stable_id == device)
+                    .map(|peer| peer.stable_id.clone())
+            } else {
+                None
+            };
+            if let Some(node_id) = node_id {
+                shared
+                    .trust
+                    .set_tailnet_allowed(&node_id, allowed)
+                    .map_err(storage_error)?;
+                for trusted in shared
+                    .trust
+                    .list()
+                    .into_iter()
+                    .filter(|trusted| trusted.tailscale_node_id.as_deref() == Some(&node_id))
+                {
+                    let permissions = if allowed {
+                        trusted.permissions.union(Permissions::granted_by_pairing())
+                    } else {
+                        trusted.permissions.without(Permissions::INCOMING_SESSION)
+                    };
+                    shared
+                        .trust
+                        .set_permissions(&trusted.device_id, permissions)
+                        .map_err(storage_error)?;
+                    if !allowed {
+                        shared
+                            .manager
+                            .disconnect_incoming(trusted.device_id, CloseReason::REVOKED)
+                            .await;
+                    }
+                }
+                shared.emit(Event::TrustChanged);
+                return Ok(Response::Ok);
+            }
             let trusted = find_trusted(shared, &device)?;
+            if let Some(node) = trusted.tailscale_node_id.as_deref() {
+                shared
+                    .trust
+                    .set_tailnet_allowed(node, allowed)
+                    .map_err(storage_error)?;
+            }
             let permissions = if allowed {
-                trusted.permissions.union(Permissions::INCOMING_SESSION)
+                trusted.permissions.union(Permissions::granted_by_pairing())
             } else {
                 trusted.permissions.without(Permissions::INCOMING_SESSION)
             };
@@ -667,18 +808,55 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
             shared.manager.send_input(local_id, events).await?;
             Ok(Response::Ok)
         }
+        Request::ConfigureDesktop { local_id, request } => {
+            shared.manager.configure_desktop(local_id, request).await?;
+            Ok(Response::Ok)
+        }
+        Request::ConfigureSecurity {
+            local_id,
+            lock_on_end,
+        } => {
+            shared
+                .manager
+                .configure_security(
+                    local_id,
+                    tsremote_protocol::message::SecurityConfigure { lock_on_end },
+                )
+                .await?;
+            Ok(Response::Ok)
+        }
+        Request::ConfigureHostDevices { local_id, request } => {
+            shared
+                .manager
+                .configure_host_devices(local_id, request)
+                .await?;
+            Ok(Response::Ok)
+        }
         Request::Clipboard { local_id, text } => {
             shared.manager.send_clipboard(local_id, text).await?;
             Ok(Response::Ok)
         }
-        Request::SetAudio { local_id, enabled } => {
-            shared.manager.request_audio(local_id, enabled).await?;
+        Request::ConfigureMicrophone { local_id, command } => {
+            shared
+                .manager
+                .configure_microphone(local_id, command)
+                .await?;
+            Ok(Response::Ok)
+        }
+        Request::MicrophoneFrame { local_id, data } => {
+            if data.is_empty() || data.len() > tsremote_protocol::limits::MAX_DATAGRAM_PAYLOAD {
+                return Err(IpcError::new("invalid_argument", "麦克风帧大小无效。"));
+            }
+            if let Some(sender) = shared.manager.microphone_sender(local_id) {
+                let _ = sender.try_send(data);
+            }
             Ok(Response::Ok)
         }
         // Handled by the connection loop.
         Request::Subscribe
         | Request::StartVideo { .. }
         | Request::StopVideo { .. }
+        | Request::SetAudio { .. }
         | Request::FileBegin { .. }
         | Request::FileData { .. }
         | Request::FileEnd => Ok(Response::Ok),

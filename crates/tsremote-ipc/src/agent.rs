@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use tsremote_protocol::input::InputEvent;
-use tsremote_protocol::message::{ScreenInfo, VideoRequest};
+use tsremote_protocol::message::{DesktopConfigure, DesktopState, ScreenInfo, VideoRequest};
 
 use crate::control::DesktopView;
 use crate::media::VideoFrameMsg;
@@ -29,12 +29,31 @@ pub enum AgentMessage {
     Video { frame: VideoFrameMsg },
     /// Screen capture could not start or stopped with an error.
     CaptureFailed { reason: String },
+    /// A throttled diagnostic when Windows rejects input, and a recovery
+    /// notice after the next accepted batch. Contains no input content.
+    InputStatus {
+        blocked: bool,
+        reason: Option<String>,
+    },
     /// Text was copied on the desktop while its screen is shared.
     Clipboard { text: String },
     /// The displays of the desktop, the one being shared and the shape of
     /// the mouse pointer; sent when sharing starts and when any of it
     /// changes.
     ScreenInfo { info: ScreenInfo },
+    /// Actual display mode and temporary power request, read back by the agent.
+    DesktopState { state: DesktopState },
+    SecurityState {
+        state: tsremote_protocol::message::SecurityState,
+    },
+    HostDevicesState {
+        state: tsremote_protocol::message::HostDevicesState,
+    },
+    MicrophoneState {
+        state: tsremote_protocol::message::MicrophoneState,
+    },
+    /// A settings request failed without interrupting screen sharing.
+    DesktopSettingsFailed { reason: String },
     /// One AAC frame of the sound of the desktop.
     Audio {
         #[serde(with = "crate::media::b64")]
@@ -68,12 +87,28 @@ pub enum ServiceMessage {
     StartCapture { request: VideoRequest },
     /// Stop sharing the desktop.
     StopCapture,
+    /// Change only the display currently shared with an authorized controller.
+    ConfigureDesktop { request: DesktopConfigure },
+    ConfigureSecurity {
+        request: tsremote_protocol::message::SecurityConfigure,
+    },
+    ConfigureHostDevices {
+        request: tsremote_protocol::message::HostDevicesConfigure,
+    },
     /// Perform keyboard and mouse events.
     Input { events: Vec<InputEvent> },
     /// Start sending the sound of the desktop.
     StartAudio,
     /// Stop sending the sound.
     StopAudio,
+    ConfigureMicrophone {
+        command: tsremote_protocol::message::MicrophoneCommand,
+    },
+    MicrophoneFrame {
+        sequence: u32,
+        #[serde(with = "crate::media::b64")]
+        data: Vec<u8>,
+    },
     /// Put this text on the clipboard of the desktop.
     SetClipboard { text: String },
     /// A device sends a file: prepare to save it.
@@ -101,6 +136,41 @@ pub enum ServiceMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_desktop_settings_round_trip_without_becoming_video_size() {
+        let request = DesktopConfigure {
+            display: 1,
+            mode: None,
+            restore_mode: false,
+            prevent_sleep: false,
+        };
+        let message = ServiceMessage::ConfigureDesktop { request };
+        let bytes = serde_json::to_vec(&message).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ServiceMessage>(&bytes).unwrap(),
+            message
+        );
+        let mode = tsremote_protocol::message::DesktopMode {
+            width: 2560,
+            height: 1440,
+            refresh_hz: 144,
+        };
+        let message = AgentMessage::DesktopState {
+            state: DesktopState {
+                display: 1,
+                current: mode,
+                supported: vec![mode],
+                changed: true,
+                prevent_sleep: false,
+            },
+        };
+        let bytes = serde_json::to_vec(&message).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<AgentMessage>(&bytes).unwrap(),
+            message
+        );
+    }
 
     #[test]
     fn messages_round_trip() {
@@ -142,5 +212,29 @@ mod tests {
                 message
             );
         }
+    }
+
+    #[test]
+    fn input_status_and_legacy_desktop_round_trip() {
+        let status = AgentMessage::InputStatus {
+            blocked: true,
+            reason: Some("Windows rejected remote input".into()),
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<AgentMessage>(&json).unwrap(), status);
+        let event = crate::control::Event::InputStatus {
+            blocked: false,
+            reason: None,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<crate::control::Event>(&json).unwrap(),
+            event
+        );
+        let desktop: DesktopView = serde_json::from_str(
+            r#"{"primary_width":1920,"primary_height":1080,"virtual_width":1920,"virtual_height":1080,"monitor_count":1,"remote_session":false}"#,
+        ).unwrap();
+        assert!(!desktop.elevated);
+        assert!(!desktop.secure_desktop);
     }
 }

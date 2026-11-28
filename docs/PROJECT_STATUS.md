@@ -12,17 +12,21 @@ column. It never means more than those tests cover.
 | Item | Value |
 |---|---|
 | Project | TS Remote |
-| Version | 0.2.0 (not released; 0.1.0 was the foundation without remote screen) |
+| Version | 0.2.8 (local package validated; no public release) |
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | **all planned features exist and work on one machine** (two instances over loopback): remote screen, keyboard and mouse, sound, clipboard text, sending files, choice of display, pointer shape. **Nothing has run between two computers.** Next: verification on real devices, then the items of section 6 |
+| Current work | 0.2.8 remote-workspace tabs, direct Tailscale authorization, per-device deny/allow persistence, custom quality in MB/s, remote speaker mute, startup/tray behavior, and keyboard capture fixes. **Virtual display creation and real two-machine / physical multi-display acceptance remain pending.** |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
-| Last update | 2026-11-28 |
+| Last update | 2026-11-29 (Asia/Shanghai) |
 
-## 2. Progress
+## 2. Progress (historical 0.2.0 baseline)
+
+Sections 2–8 below retain the original baseline record. Their feature counts,
+open-problem conclusions and package paths are historical, not the current
+0.2.7 acceptance result. Section 9 records the latest work and evidence.
 
 | Module | Status | Done | Tests |
 |---|---|---:|---|
@@ -49,7 +53,8 @@ column. It never means more than those tests cover.
 | Remote screen, end to end | PASS (loopback, one machine) | view + control | real-process test: one `tsremote.exe` views the real desktop of another and presses a key there; input is refused once viewing stops. **Two machines: PENDING_TEST. Latency and behaviour on a real network: not measured** |
 | Clipboard (text) | PENDING_TEST | both directions while a screen is controlled | reading, writing and change detection: PASS on a real Windows clipboard of a separate window station (the owner's clipboard is never used by tests that cannot restore it). Routing and permission between devices: PASS (session test). **The whole path agent - service - viewer on the interactive clipboard: test written, skipped on this machine** because the owner's clipboard held a picture; it runs when the clipboard holds text or nothing |
 | File transfer | PASS (loopback, one machine) | controller to controlled device | session test (7 cases: several chunks, empty file, unsafe names, wrong size, refusal, reverse direction, missing permission); agent test (saved complete or not at all, no overwrite); real-process test: `tsremote send-file` sends 3 MB, a name in another script and an empty file, the agent of the other instance saves them unchanged. **In the window: button, dialog, drag and drop and progress are implemented but were never tried by a person. Two machines, large files and a slow network: PENDING_TEST** |
-| Sound | PASS (loopback, one machine) | sound of the controlled device, heard at the controlling one | WASAPI: a tone played on the real output device is found in the loopback capture (3 tests). End to end with two real `tsremote.exe`: 40 frames arrive in order and decode; switching off ends the stream. **Never listened to by a person: quality, delay against the picture and behaviour on a real network are unknown. Two machines: PENDING_TEST** |
+| Sound | PASS (loopback, one machine) | sound of the controlled device, heard at the controlling one; optional temporary mute on the controlled speakers | WASAPI: a tone played on the real output device is found in the loopback capture (3 tests). End to end with two real `tsremote.exe`: 40 frames arrive in order and decode; switching off ends the stream. Speaker mute leases restore the original state on stop/disconnect. **Never listened to by a person: quality, delay against the picture and behaviour on a real network are unknown. Two machines: PENDING_TEST** |
+| Virtual display | PENDING | add a temporary display matching the controller's resolution | The protocol, UI state and cleanup path are present, but this build has no signed virtual-display driver. The controlled host reports the limitation and leaves existing third-party displays untouched. |
 | `tsremote-transfer` | - | - | unused placeholder crate: file transfer lives in the session layer |
 | GitHub | PASS | 100% | private repository created, both branches pushed, history scanned for secrets |
 | CI (GitHub Actions) | BLOCKED | workflows written | no run has started (account budget); see ISSUE-011 |
@@ -202,7 +207,7 @@ See `git log` for the per-module commits.
 | ISSUE-016 | Remote screen | a second display has never been shown or controlled: the development machine has one | list of displays, selection and the position arithmetic are tested | **unverified with real displays** (also: displays with different scaling) | test on a machine with two displays |
 | ISSUE-017 | Remote screen | UAC prompts, the lock screen and elevated windows cannot be seen or controlled by an agent in the user session | Windows rule (secure desktop, UIPI) | needs an agent that runs as SYSTEM on the secure desktop | after the installed service is verified (ISSUE-002) |
 | ISSUE-018 | Remote screen | no bit-rate adaptation; fixed presets; latency never measured | - | fine on loopback, unknown on a real network | measure between two machines (ISSUE-001), then adapt to RTT and stream back-pressure |
-| ISSUE-023 | Sound | the remote sound keeps playing on the controlled device as well (loopback capture cannot mute the speakers) | - | differs from products that silence the remote side | needs a virtual audio device (a driver) or muting the endpoint while connected; decide after feedback |
+| ISSUE-023 | Sound | the remote sound used to keep playing on the controlled device as well | 0.2.8 speaker-mute lease | **resolved for the current output endpoints**; the original mute state is restored when the session ends. |
 | ISSUE-024 | Sound | sound and picture are not synchronised with each other; each is played as soon as it arrives | - | fine while both delays are small; unknown on slow paths | measure between two machines; if needed delay the sound to the picture's timestamps |
 | ISSUE-025 | Sound | the default output device is chosen when sharing starts; a device change during a session (headphones plugged in) is not followed | - | sound stops until the screen is viewed again | watch for device changes |
 | ISSUE-021 | File transfer | nobody is logged on at the controlled device: there is no agent, so files are refused ("no place to save the file") | by design for now | acceptable | revisit with unattended access |
@@ -260,15 +265,16 @@ Development (no waiting):
 1. Clipboard: done for text; pictures and files later.
 2. File transfer: sending is done; fetching files from the remote device
    (file browser) and resume are open.
-3. Sound: done; open are muting the remote speakers, the microphone and
-   following device changes (ISSUE-023, -025).
+3. Sound: streaming and temporary remote-speaker mute are done; the
+   microphone and following device changes remain open (ISSUE-025).
 4. Several displays and the pointer shape: built; verification with two
    displays is open (ISSUE-016).
 5. Quality: bit-rate adaptation and measurements (ISSUE-018), hardware
    encoders, a real scaler.
 6. Permissions page (view / control / clipboard / files per paired device),
    connection history, icon and version resource (ISSUE-010).
-7. Keyboard hook for system keys in full screen (ISSUE-019).
+7. Keyboard hook for system keys in full screen: implemented; physical
+   two-machine verification remains open (ISSUE-019).
 
 Verification, as soon as the owner can provide it (does not block the above):
 
@@ -305,3 +311,60 @@ Until GitHub Actions is usable again, the checks of `ci.yml` are run locally
 by `installer\scripts\build.ps1` (format, clippy, tests, release build).
 Commits pushed in the meantime carry `[skip ci]` to avoid runs that cannot
 start.
+
+## 9. 2026-11-29 — 0.2.8 continuation
+
+Current evidence: [0.2.7 local verification](test-results/2026-11-29-v0.2.7-single-machine/README.md) and [0.2.8 local verification](test-results/2026-11-29-v0.2.8-local/README.md).
+
+Implemented and retained in this build:
+
+* A separate remote-control window now owns one tab per device, with top-bar
+  switching and cleanup when a tab or the window closes. Existing devices can
+  be opened again without starting a duplicate session.
+* Tailscale devices can authenticate directly without pairing codes. Each
+  device has a persisted allow/deny decision; removing a device first revokes
+  its local control permission and only then hides it from the list.
+* Display-mode lists, follow-controller display selection, nested custom
+  quality in MB/s, system-key forwarding, the fullscreen edge-docked button,
+  microphone routing and focused text clipboard sync.
+* Temporary remote-speaker mute uses a lease and restores the host's original
+  mute state when the session ends. Virtual-display requests remain explicit
+  and safe: the agent reports that a signed driver is unavailable rather than
+  changing or removing another display device.
+  Physical device acceptance is separate from the automated results below.
+* Overflow recovery revokes uncertain capture ownership, stops capture/audio,
+  discards the command tail and fences concurrent ownership changes. Agent
+  input overflow immediately invalidates queued input. GUI input/clipboard
+  carry view generations through both queues; a timed-out barrier cancels
+  and joins the old sender before another view can start.
+* Playback uses a bounded queue and synchronous stop gate. Microphone route
+  generations reject stale device-open completions and audio frames. Sound
+  subscriptions are aggregated per local window so muting or closing one
+  does not silence another; the last listener stops the remote audio stream.
+* Explicit User/Machine pairing-data selection survives upgrades. Both
+  stores remain separate and are preserved; no keys or trust files were
+  merged, overwritten or removed during this work session.
+* **Decision:** application version and minimum compatible background
+  version are separate. `MIN_BACKGROUND_VERSION` is currently `0.2.8`,
+  because this build needs the new backend behavior. Future UI-only builds
+  can retain that minimum and reuse a running compatible background. A
+  stopped compatible service is started without replacement. Unknown
+  versions do not cause replacement, and newer compatible versions are not
+  downgraded. Diagnostics still report incompatible IPC and mismatched
+  background/desktop-agent versions. No extra executable or service was added.
+
+| Verification | Result | Evidence / scope |
+|---|---|---|
+| Format and lint | PASS | `cargo fmt --all --check`; workspace/all-target clippy with `-D warnings` |
+| Workspace tests | PASS | `cargo test --workspace --locked` completed with no failures; Tailscale-dependent cases were ignored |
+| Release and package | PASS | x64 release and ZIP; 11 extracted files checked against the manifest; packaged executable matches release output and reports `tsremote 0.2.8` |
+| Desktop loopback | PASS (one machine) | Workspace real-process test views and controls the desktop of an isolated second instance; does not cover a real network or second PC |
+| GUI appearance and physical operation | PENDING_TEST | Automated UI logic tests pass; visual layout and physical multi-display acceptance still need a person and suitable hardware |
+| Uninstall safeguards | PASS (read-only) | `installer/tests/uninstall-safety.ps1`; no uninstall or system configuration changes performed |
+| Codec performance | PASS (benchmark only) | 3838×1858 → 1920×928, 60 fps request, 180/180 decoded after 6 warmup frames; software encoder/decoder; CPU 3.1094 s, wall 3.6016 s on 4 logical CPUs. This is not whole-application CPU usage or a real-network frame-rate result |
+
+No installed Windows service, firewall rule, Tailscale setting or driver was
+changed by this session. Actual SCM upgrade/reuse, UAC/secure desktop,
+physical multi-monitor following, hardware codecs, remote-app microphone
+recording, full uninstall and real two-machine direct/DERP acceptance remain
+PENDING_TEST. Sources are uncommitted; no public release or version tag was made.

@@ -9,15 +9,18 @@
 //! * the mouse pointer is not part of the image (Desktop Duplication reports
 //!   it separately; the viewer draws its own pointer);
 //! * rotated displays are delivered as the unrotated surface;
-//! * the secure desktop (UAC prompt, lock screen) cannot be captured from a
-//!   user session; capture pauses and resumes afterwards.
+//! * secure desktop capture requires the installed SYSTEM helper attached
+//!   to the active input desktop; ordinary user agents pause until it returns.
+//!
+//! Capture is passive: it never changes a Windows display mode, resolution,
+//! orientation or scaling setting. Dropping it only releases capture resources.
 
 #[cfg(not(windows))]
 compile_error!("TS Remote targets Windows 10/11 only");
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -26,13 +29,18 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
 
 /// Bytes per pixel of a captured frame (BGRA).
 pub const BYTES_PER_PIXEL: usize = 4;
+
+/// Avoid retrying D3D creation on every frame while UAC owns the desktop.
+const RECOVERY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Why capturing failed.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +59,27 @@ pub enum CaptureError {
         #[source]
         source: windows::core::Error,
     },
+}
+
+impl CaptureError {
+    /// A desktop switch, lock or graphics reset can make duplication
+    /// temporarily unavailable. Retrying these never changes display settings.
+    pub fn is_recoverable(&self) -> bool {
+        match self {
+            Self::Unavailable(_) => true,
+            Self::Graphics { source, .. } => matches!(
+                source.code(),
+                E_ACCESSDENIED
+                    | DXGI_ERROR_ACCESS_DENIED
+                    | DXGI_ERROR_ACCESS_LOST
+                    | DXGI_ERROR_DEVICE_REMOVED
+                    | DXGI_ERROR_DEVICE_RESET
+                    | DXGI_ERROR_SESSION_DISCONNECTED
+                    | DXGI_ERROR_UNSUPPORTED
+            ),
+            Self::NoSuchDisplay(_) => false,
+        }
+    }
 }
 
 fn graphics(context: &'static str) -> impl FnOnce(windows::core::Error) -> CaptureError {
@@ -168,12 +197,15 @@ pub fn displays() -> Result<Vec<DisplayInfo>, CaptureError> {
 /// Create and use a capturer on one thread.
 pub struct Capturer {
     device: Device,
-    duplication: IDXGIOutputDuplication,
+    duplication: Option<IDXGIOutputDuplication>,
     display: DisplayInfo,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    frame_buffer: Vec<u8>,
     /// A frame is acquired and must be released before the next one.
     holding: bool,
     delivered_any: bool,
+    next_retry: Instant,
+    generation: u64,
 }
 
 fn duplicate(
@@ -184,7 +216,7 @@ fn duplicate(
         describe(&device.adapter, index)?.ok_or(CaptureError::NoSuchDisplay(index))?;
     // SAFETY: plain COM call; `device.device` is a valid Direct3D device.
     let duplication = unsafe { output.DuplicateOutput(&device.device) }
-        .map_err(|e| CaptureError::Unavailable(format!("cannot duplicate {}: {e}", info.name)))?;
+        .map_err(graphics("IDXGIOutput1::DuplicateOutput"))?;
     // The desktop coordinates are scaled for processes that are not DPI
     // aware; the duplication reports the real pixel size of the surface.
     // SAFETY: plain COM call on a valid interface.
@@ -204,11 +236,14 @@ impl Capturer {
         let (duplication, display) = duplicate(&device, display_index)?;
         Ok(Self {
             device,
-            duplication,
+            duplication: Some(duplication),
             display,
             staging: None,
+            frame_buffer: Vec::new(),
             holding: false,
             delivered_any: false,
+            next_retry: Instant::now(),
+            generation: 0,
         })
     }
 
@@ -217,10 +252,31 @@ impl Capturer {
         &self.display
     }
 
+    /// Reuse a previously delivered BGRA allocation after its pixels have
+    /// been converted. The next frame overwrites every visible byte.
+    pub fn recycle_frame(&mut self, frame: Frame) {
+        if frame.data.capacity() > self.frame_buffer.capacity() {
+            self.frame_buffer = frame.data;
+        }
+    }
+
+    /// Changes when capture has recovered with a fresh D3D device. Encoders
+    /// must begin an independent picture rather than extend an old frame chain.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The ordinary desktop is temporarily unavailable (for example UAC).
+    pub fn is_recovering(&self) -> bool {
+        self.duplication.is_none()
+    }
+
     fn release(&mut self) {
         if self.holding {
             // SAFETY: a frame is held, as tracked by `holding`.
-            let _ = unsafe { self.duplication.ReleaseFrame() };
+            if let Some(duplication) = &self.duplication {
+                let _ = unsafe { duplication.ReleaseFrame() };
+            }
             self.holding = false;
         }
     }
@@ -228,13 +284,24 @@ impl Capturer {
     /// Re-creates the duplication after the desktop was switched or the
     /// display mode changed.
     fn recreate(&mut self) -> Result<(), CaptureError> {
-        self.holding = false;
-        self.staging = None;
-        let (duplication, display) = duplicate(&self.device, self.display.index)?;
-        self.duplication = duplication;
+        // A device removed/reset error also invalidates the D3D device.
+        // A fresh device is safe for desktop switches as well as GPU resets.
+        let device = create_device()?;
+        let (duplication, display) = duplicate(&device, self.display.index)?;
+        self.device = device;
+        self.duplication = Some(duplication);
         self.display = display;
         self.delivered_any = false;
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
+    }
+
+    fn invalidate(&mut self) {
+        self.release();
+        self.duplication = None;
+        self.staging = None;
+        self.delivered_any = false;
+        self.next_retry = Instant::now() + RECOVERY_INTERVAL;
     }
 
     fn staging_texture(
@@ -283,24 +350,46 @@ impl Capturer {
     /// is temporarily not capturable (mode change, secure desktop). The first
     /// call returns the current image.
     pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<Frame>, CaptureError> {
+        if self.is_recovering() {
+            if Instant::now() < self.next_retry {
+                return Ok(None);
+            }
+            self.next_retry = Instant::now() + RECOVERY_INTERVAL;
+            match self.recreate() {
+                Ok(()) => tracing::info!("desktop capture recovered"),
+                // This output existed when capture began. A disconnected
+                // session or monitor transition can temporarily hide it.
+                Err(CaptureError::NoSuchDisplay(_)) => return Ok(None),
+                Err(e) if e.is_recoverable() => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        match self.capture_frame(timeout_ms) {
+            Err(e) if e.is_recoverable() => {
+                // Log once on entering recovery; retries remain quiet. Keeping
+                // the request alive lets an ordinary desktop resume without
+                // requiring the user to stop and restart the remote session.
+                tracing::debug!(error = %e, "desktop capture paused; waiting for recovery");
+                self.invalidate();
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    fn capture_frame(&mut self, timeout_ms: u32) -> Result<Option<Frame>, CaptureError> {
         self.release();
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // SAFETY: the out pointers refer to live values.
         match unsafe {
             self.duplication
+                .as_ref()
+                .expect("capture is available")
                 .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
         } {
             Ok(()) => self.holding = true,
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                tracing::debug!("desktop duplication lost; re-creating it");
-                // The desktop may be unavailable for a moment (UAC prompt).
-                if let Err(e) = self.recreate() {
-                    tracing::debug!(error = %e, "desktop not capturable right now");
-                }
-                return Ok(None);
-            }
             Err(e) => return Err(graphics("IDXGIOutputDuplication::AcquireNextFrame")(e)),
         }
         // Only the pointer moved: the image is unchanged.
@@ -332,7 +421,16 @@ impl Capturer {
         .map_err(graphics("ID3D11DeviceContext::Map"))?;
         let row_bytes = width as usize * BYTES_PER_PIXEL;
         let pitch = mapped.RowPitch as usize;
-        let mut data = vec![0u8; row_bytes * height as usize];
+        if mapped.pData.is_null() || pitch < row_bytes {
+            // SAFETY: the successful Map above must be paired with Unmap,
+            // even if the driver returned invalid geometry.
+            unsafe { self.device.context.Unmap(&staging, 0) };
+            return Err(CaptureError::Unavailable(
+                "invalid desktop texture mapping".into(),
+            ));
+        }
+        let mut data = std::mem::take(&mut self.frame_buffer);
+        data.resize(row_bytes * height as usize, 0);
         if !mapped.pData.is_null() && pitch >= row_bytes {
             for row in 0..height as usize {
                 // SAFETY: the mapping covers `height` rows of `pitch` bytes;
@@ -368,6 +466,26 @@ impl Drop for Capturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_transition_errors_are_recoverable() {
+        for code in [
+            E_ACCESSDENIED,
+            DXGI_ERROR_ACCESS_DENIED,
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+            DXGI_ERROR_UNSUPPORTED,
+        ] {
+            assert!(
+                graphics("test transition")(windows::core::Error::from_hresult(code))
+                    .is_recoverable()
+            );
+        }
+        assert!(!CaptureError::NoSuchDisplay(15).is_recoverable());
+        assert!(CaptureError::Unavailable("locked desktop".into()).is_recoverable());
+    }
 
     /// Only a limited number of duplications of one display may exist, so
     /// the tests take turns.
@@ -446,5 +564,35 @@ mod tests {
             Capturer::new(15),
             Err(CaptureError::NoSuchDisplay(15))
         ));
+    }
+
+    #[test]
+    fn invalidated_capture_retries_and_delivers_a_fresh_first_frame() {
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(mut capturer) = capturer() else {
+            return;
+        };
+        let original = capturer.display().clone();
+        let generation = capturer.generation();
+        capturer.invalidate();
+        assert!(capturer.is_recovering());
+        assert!(capturer.capture(1).unwrap().is_none());
+        assert_eq!(capturer.generation(), generation, "retry was not throttled");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            if let Some(frame) = capturer.capture(50).unwrap() {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "capture did not recover");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!capturer.is_recovering());
+        assert_eq!(capturer.generation(), generation + 1);
+        assert_eq!(
+            (frame.width, frame.height),
+            (original.width, original.height)
+        );
+        assert_eq!(capturer.display(), &original);
     }
 }

@@ -182,6 +182,19 @@ flag_set! {
         CLIPBOARD = 1 << 11 => "clipboard",
         /// Files sent to the peer on streams of their own.
         FILE_TRANSFER = 1 << 12 => "file-transfer",
+        /// TSRP 1.1: temporary Windows display modes and sleep prevention.
+        DESKTOP_SETTINGS = 1 << 13 => "desktop-settings",
+        /// Per-view lock-on-end policy supported by the controlled agent.
+        REMOTE_SECURITY = 1 << 14 => "remote-security",
+        /// TSRP 1.2: microphone tunnel to an explicitly selected audio output.
+        MICROPHONE = 1 << 15 => "microphone",
+        /// TSRP 1.2: complete mode lists, beyond the legacy 256-mode limit.
+        EXTENDED_DISPLAY_MODES = 1 << 16 => "extended-display-modes",
+        /// TSRP 1.3: per-view speaker mute and virtual-display availability.
+        HOST_DEVICES = 1 << 18 => "host-devices",
+        /// Current Tailscale node identity and per-node authorization replace
+        /// manual pairing. Proofs remain bound to the mutually authenticated TLS channel.
+        TAILNET_AUTH = 1 << 17 => "tailnet-auth",
     }
 }
 
@@ -196,7 +209,13 @@ impl Capabilities {
                 | Self::INPUT.0
                 | Self::AUDIO.0
                 | Self::CLIPBOARD.0
-                | Self::FILE_TRANSFER.0,
+                | Self::FILE_TRANSFER.0
+                | Self::DESKTOP_SETTINGS.0
+                | Self::REMOTE_SECURITY.0
+                | Self::MICROPHONE.0
+                | Self::EXTENDED_DISPLAY_MODES.0
+                | Self::HOST_DEVICES.0
+                | Self::TAILNET_AUTH.0,
         )
     }
 }

@@ -17,7 +17,7 @@ use crate::secret::PairingSecret;
 use crate::storage;
 
 const PURPOSE: &str = "trusted-devices";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
 /// A paired device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,12 +46,41 @@ pub struct TrustedDevice {
 struct FileFormat {
     version: u32,
     devices: Vec<TrustedDevice>,
+    #[serde(default)]
+    tailnet_nodes: BTreeMap<String, TailnetPolicy>,
+}
+
+/// Persistent decisions follow the Tailscale node, including after a device
+/// record is deleted. A new application key cannot evade a denial.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TailnetPolicy {
+    allowed: bool,
+    #[serde(default)]
+    pinned_device: Option<DeviceId>,
+}
+
+#[derive(Clone, Default)]
+struct StoreState {
+    devices: BTreeMap<DeviceId, TrustedDevice>,
+    tailnet_nodes: BTreeMap<String, TailnetPolicy>,
+}
+
+impl std::ops::Deref for StoreState {
+    type Target = BTreeMap<DeviceId, TrustedDevice>;
+    fn deref(&self) -> &Self::Target {
+        &self.devices
+    }
+}
+impl std::ops::DerefMut for StoreState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.devices
+    }
 }
 
 /// Thread-safe trust store.
 pub struct TrustStore {
     path: Option<PathBuf>,
-    devices: RwLock<BTreeMap<DeviceId, TrustedDevice>>,
+    devices: RwLock<StoreState>,
 }
 
 impl TrustStore {
@@ -59,7 +88,7 @@ impl TrustStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
-            devices: RwLock::new(BTreeMap::new()),
+            devices: RwLock::new(StoreState::default()),
         }
     }
 
@@ -68,7 +97,7 @@ impl TrustStore {
     /// A file that cannot be decrypted or parsed is an error and is left
     /// untouched: trust decisions must never be reset behind the user's back.
     pub fn load(path: &Path) -> Result<Self> {
-        let mut devices = BTreeMap::new();
+        let mut devices = StoreState::default();
         if let Some(plaintext) = storage::open_from_file(path, PURPOSE)? {
             let corrupt = |reason: String| SecurityError::Corrupt {
                 path: path.display().to_string(),
@@ -76,8 +105,26 @@ impl TrustStore {
             };
             let file: FileFormat = serde_json::from_slice(&plaintext)
                 .map_err(|e| corrupt(format!("invalid content ({})", e.classify_label())))?;
-            if file.version != FORMAT_VERSION {
+            if !(1..=FORMAT_VERSION).contains(&file.version) {
                 return Err(corrupt(format!("unsupported version {}", file.version)));
+            }
+            devices.tailnet_nodes = file.tailnet_nodes;
+            if file.version == 1 {
+                // A previous installation may already have denied a known
+                // controller. Upgrading must preserve that local decision.
+                for device in &file.devices {
+                    if let Some(node) = &device.tailscale_node_id {
+                        let allowed = device.permissions.contains(Permissions::INCOMING_SESSION);
+                        devices
+                            .tailnet_nodes
+                            .entry(node.clone())
+                            .and_modify(|policy| policy.allowed |= allowed)
+                            .or_insert(TailnetPolicy {
+                                allowed,
+                                pinned_device: Some(device.device_id),
+                            });
+                    }
+                }
             }
             for device in file.devices {
                 devices.insert(device.device_id, device);
@@ -89,25 +136,26 @@ impl TrustStore {
         })
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<DeviceId, TrustedDevice>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, StoreState> {
         self.devices
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<DeviceId, TrustedDevice>> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, StoreState> {
         self.devices
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn persist(&self, devices: &BTreeMap<DeviceId, TrustedDevice>) -> Result<()> {
+    fn persist(&self, devices: &StoreState) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         let file = FileFormat {
             version: FORMAT_VERSION,
             devices: devices.values().cloned().collect(),
+            tailnet_nodes: devices.tailnet_nodes.clone(),
         };
         let json = zeroize::Zeroizing::new(
             serde_json::to_vec(&file).map_err(|e| SecurityError::Storage(e.to_string()))?,
@@ -117,10 +165,7 @@ impl TrustStore {
 
     /// Applies `change` and persists the result. When persisting fails the
     /// in-memory state is rolled back, so memory and disk never disagree.
-    fn mutate<T>(
-        &self,
-        change: impl FnOnce(&mut BTreeMap<DeviceId, TrustedDevice>) -> T,
-    ) -> Result<T> {
+    fn mutate<T>(&self, change: impl FnOnce(&mut StoreState) -> T) -> Result<T> {
         let mut guard = self.write();
         let before = guard.clone();
         let value = change(&mut guard);
@@ -139,7 +184,89 @@ impl TrustStore {
 
     /// Removes a device. Returns the removed entry, if there was one.
     pub fn revoke(&self, device_id: &DeviceId) -> Result<Option<TrustedDevice>> {
-        self.mutate(|devices| devices.remove(device_id))
+        self.mutate(|devices| {
+            let removed = devices.remove(device_id);
+            if let Some(node) = removed.as_ref().and_then(|d| d.tailscale_node_id.as_ref()) {
+                devices
+                    .tailnet_nodes
+                    .entry(node.clone())
+                    .or_default()
+                    .allowed = false;
+            }
+            removed
+        })
+    }
+
+    /// New tailnet nodes are allowed by default. Explicit denials survive
+    /// deleting records, rediscovery and restarts.
+    pub fn tailnet_allowed(&self, node_id: &str) -> bool {
+        self.read()
+            .tailnet_nodes
+            .get(node_id)
+            .is_none_or(|p| p.allowed)
+    }
+
+    pub fn set_tailnet_allowed(&self, node_id: &str, allowed: bool) -> Result<()> {
+        self.mutate(|state| {
+            let policy = state
+                .tailnet_nodes
+                .entry(node_id.to_owned())
+                .or_insert(TailnetPolicy {
+                    allowed,
+                    pinned_device: None,
+                });
+            policy.allowed = allowed;
+        })
+    }
+
+    /// Verify a TLS key against its stable node and remember the first key.
+    /// Node identity has already been independently checked with Tailscale.
+    /// This never changes an explicit allow/deny decision.
+    pub fn remember_tailnet(&self, device: TrustedDevice) -> Result<()> {
+        let node = device.tailscale_node_id.as_deref().ok_or_else(|| {
+            SecurityError::Storage("verified Tailscale node is required".to_owned())
+        })?;
+        let mut state = self.write();
+        if let Some(policy) = state.tailnet_nodes.get(node)
+            && policy
+                .pinned_device
+                .is_some_and(|id| id != device.device_id)
+        {
+            return Err(SecurityError::Storage(
+                "the Tailscale device's application key changed".to_owned(),
+            ));
+        }
+        if state.values().any(|known| {
+            known.tailscale_node_id.as_deref() == Some(node) && known.device_id != device.device_id
+        }) {
+            return Err(SecurityError::Storage(
+                "the Tailscale device's application key changed".to_owned(),
+            ));
+        }
+        if state
+            .get(&device.device_id)
+            .and_then(|d| d.tailscale_node_id.as_deref())
+            .is_some_and(|known_node| known_node != node)
+        {
+            return Err(SecurityError::Storage(
+                "the application key belongs to a different Tailscale node".to_owned(),
+            ));
+        }
+        let before = state.clone();
+        let allowed = state.tailnet_nodes.get(node).is_none_or(|p| p.allowed);
+        state.tailnet_nodes.insert(
+            node.to_owned(),
+            TailnetPolicy {
+                allowed,
+                pinned_device: Some(device.device_id),
+            },
+        );
+        state.insert(device.device_id, device);
+        if let Err(error) = self.persist(&state) {
+            *state = before;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn get(&self, device_id: &DeviceId) -> Option<TrustedDevice> {
@@ -389,13 +516,79 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         let store = TrustStore {
             path: Some(path),
-            devices: RwLock::new(BTreeMap::new()),
+            devices: RwLock::new(StoreState::default()),
         };
         assert!(store.add(device(1, "laptop")).is_err());
         assert!(
             store.is_empty(),
             "a change that could not be saved must not take effect"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tailnet_denial_survives_key_deletion_rediscovery_and_restart() {
+        let dir = storage::test_dir("tailnet-tombstone");
+        let path = dir.join("trust.dpapi");
+        let known = device(1, "controller");
+        let node = known.tailscale_node_id.clone().unwrap();
+        {
+            let store = TrustStore::load(&path).unwrap();
+            assert!(store.tailnet_allowed(&node));
+            store.remember_tailnet(known.clone()).unwrap();
+            store.revoke(&known.device_id).unwrap();
+            assert!(!store.tailnet_allowed(&node));
+            // An outbound connection may remember a key without re-enabling
+            // that device's permission to control this computer.
+            store.remember_tailnet(known.clone()).unwrap();
+            assert!(!store.tailnet_allowed(&node));
+        }
+        let store = TrustStore::load(&path).unwrap();
+        assert!(!store.tailnet_allowed(&node));
+        store.set_tailnet_allowed(&node, true).unwrap();
+        assert!(store.tailnet_allowed(&node));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tailnet_pins_both_directions_and_rejects_changed_keys() {
+        let store = TrustStore::in_memory();
+        let known = device(1, "controller");
+        store.remember_tailnet(known.clone()).unwrap();
+        let mut changed_key = device(2, "controller");
+        changed_key.tailscale_node_id = known.tailscale_node_id.clone();
+        assert!(store.remember_tailnet(changed_key).is_err());
+        let mut changed_node = known.clone();
+        changed_node.tailscale_node_id = Some("nOTHER".into());
+        assert!(store.remember_tailnet(changed_node).is_err());
+        assert_eq!(store.get(&known.device_id), Some(known));
+    }
+
+    #[test]
+    fn an_unseen_node_can_be_denied_before_first_contact() {
+        let store = TrustStore::in_memory();
+        store.set_tailnet_allowed("n1CNTRL", false).unwrap();
+        assert!(!store.tailnet_allowed("n1CNTRL"));
+        assert!(store.tailnet_allowed("n2CNTRL"));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn upgrading_a_legacy_trust_file_preserves_incoming_denials() {
+        let dir = storage::test_dir("tailnet-migration");
+        let path = dir.join("trust.dpapi");
+        let mut denied = device(1, "denied");
+        denied.permissions = Permissions::NONE;
+        let file = FileFormat {
+            version: 1,
+            devices: vec![denied.clone(), device(2, "allowed")],
+            tailnet_nodes: BTreeMap::new(),
+        };
+        storage::seal_to_file(&path, PURPOSE, &serde_json::to_vec(&file).unwrap()).unwrap();
+        let store = TrustStore::load(&path).unwrap();
+        assert!(!store.tailnet_allowed(denied.tailscale_node_id.as_deref().unwrap()));
+        assert!(store.tailnet_allowed("n2CNTRL"));
+        assert!(store.tailnet_allowed("nNEW"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
