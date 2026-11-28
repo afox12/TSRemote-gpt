@@ -11,7 +11,7 @@ use tsremote_protocol::message::{
     SecurityConfigure, SecurityState,
 };
 
-const VIRTUAL_DISPLAY_UNAVAILABLE: &str = "当前主机尚未安装 TS Remote 虚拟显示驱动。可在安装包中以管理员运行 installer\scripts\install-virtual-display.ps1；安装并重新连接后，现有虚拟显示器可从屏幕列表选择。不会修改或删除其他软件的显示设备。";
+const VIRTUAL_DISPLAY_UNAVAILABLE: &str = "当前主机尚未安装 TS Remote 虚拟显示驱动。可在安装包中以管理员运行 installer\\scripts\\install-virtual-display.ps1；安装并重新连接后，现有虚拟显示器可从屏幕列表选择。不会修改或删除其他软件的显示设备。";
 
 fn wire(mode: DisplayMode) -> DesktopMode {
     DesktopMode {

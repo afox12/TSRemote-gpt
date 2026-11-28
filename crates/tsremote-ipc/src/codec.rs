@@ -186,8 +186,8 @@ mod tests {
         // A line that never ends is cut off instead of filling memory.
         let (mut a, b) = tokio::io::duplex(64 * 1024);
         let writer = tokio::spawn(async move {
-            let chunk = vec![b'x'; 64 * 1024];
-            for _ in 0..40 {
+            let chunk = vec![b'x'; 256 * 1024];
+            for _ in 0..70 {
                 if a.write_all(&chunk).await.is_err() {
                     break;
                 }

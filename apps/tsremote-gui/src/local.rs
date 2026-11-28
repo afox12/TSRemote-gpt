@@ -201,10 +201,9 @@ pub(crate) fn install_virtual_display_driver() -> Result<String, String> {
     match run_elevated(&powershell, &args, ELEVATED_TIMEOUT)
         .map_err(|error| format!("无法启动虚拟显示驱动安装：{error}"))?
     {
-        ElevatedOutcome::Exited(0) => Ok(
-            "虚拟显示驱动已安装。请重新连接远控并在“显示屏”中选择新的显示器。"
-                .to_owned(),
-        ),
+        ElevatedOutcome::Exited(0) => {
+            Ok("虚拟显示驱动已安装。请重新连接远控并在“显示屏”中选择新的显示器。".to_owned())
+        }
         ElevatedOutcome::Exited(code) => Err(format!(
             "虚拟显示驱动安装失败（退出码 {code}），请查看管理员 PowerShell 输出。"
         )),

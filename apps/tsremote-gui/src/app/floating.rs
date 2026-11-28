@@ -63,9 +63,7 @@ impl App {
                     ui.allocate_exact_size(egui::vec2(BALL, BALL), egui::Sense::click_and_drag());
                 ui.set_opacity(opacity);
                 let [r, g, b, a] = self.preferences.overlay_color;
-                let alpha = ((a as f32 / 255.0)
-                    * (opacity.clamp(0.0, 1.0) * 255.0))
-                    .round() as u8;
+                let alpha = ((a as f32 / 255.0) * (opacity.clamp(0.0, 1.0) * 255.0)).round() as u8;
                 let ball_color = Color32::from_rgba_unmultiplied(r, g, b, alpha);
                 ui.painter().circle_filled(rect.center(), 22.0, ball_color);
                 ui.painter().text(
@@ -73,9 +71,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     "☰",
                     egui::FontId::proportional(24.0),
-                    if (u16::from(r) * 299 + u16::from(g) * 587 + u16::from(b) * 114) / 1000
-                        < 500
-                    {
+                    if (u16::from(r) * 299 + u16::from(g) * 587 + u16::from(b) * 114) / 1000 < 500 {
                         Color32::WHITE
                     } else {
                         Color32::from_rgb(24, 34, 48)
@@ -157,7 +153,9 @@ impl App {
                                         .clicked()
                                     {
                                         self.control_center_open = !self.control_center_open;
-                                        if self.control_center_open && self.screen_menu == ScreenMenu::None {
+                                        if self.control_center_open
+                                            && self.screen_menu == ScreenMenu::None
+                                        {
                                             self.screen_menu = ScreenMenu::Display;
                                         }
                                     }
