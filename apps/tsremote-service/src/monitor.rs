@@ -18,6 +18,75 @@ use crate::state::{Shared, lock};
 /// How often the path of active sessions is compared with Tailscale's view.
 const PATH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
+async fn install_remote_virtual_display(shared: Arc<Shared>, local_id: u64) {
+    use tsremote_protocol::message::{HostDevicesConfigure, VirtualDisplayInstallResult};
+    let authorized = shared.manager.session(local_id).is_some_and(|session| {
+        session.direction == tsremote_session::Direction::Incoming
+            && session.state.is_active()
+            && session.permissions.contains(
+                tsremote_protocol::Permissions::VIEW_SCREEN
+                    | tsremote_protocol::Permissions::CONTROL_INPUT,
+            )
+    }) && shared.manager.is_video_active(local_id)
+        && shared
+            .capture_fence
+            .with_owner(&shared.capture_target, local_id, || ())
+            .is_some();
+    let result = if !authorized {
+        Err("远控已停止或控制权限已撤销，未安装驱动。".to_owned())
+    } else if shared
+        .virtual_display_installing
+        .swap(true, Ordering::SeqCst)
+    {
+        Err("被控端已有一个虚拟显示驱动安装任务，请稍后刷新。".to_owned())
+    } else {
+        let result =
+            tokio::task::spawn_blocking(|| tsremote_platform::virtual_display::install(false))
+                .await
+                .unwrap_or_else(|error| Err(format!("被控端安装任务异常：{error}")));
+        shared
+            .virtual_display_installing
+            .store(false, Ordering::SeqCst);
+        if result.is_ok() {
+            let _ = shared.agent_cmd.send(ServiceMessage::ConfigureHostDevices {
+                request: HostDevicesConfigure {
+                    mute_speakers: None,
+                    virtual_display: None,
+                    disable_virtual_display: false,
+                },
+            });
+            // Driver arrival is asynchronous. Refresh again after Windows has
+            // enumerated the new adapter, without interrupting the session.
+            let commands = shared.agent_cmd.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = commands.send(ServiceMessage::ConfigureHostDevices {
+                    request: HostDevicesConfigure {
+                        mute_speakers: None,
+                        virtual_display: None,
+                        disable_virtual_display: false,
+                    },
+                });
+            });
+        }
+        result
+    };
+    let result = match result {
+        Ok(reason) => VirtualDisplayInstallResult {
+            ok: true,
+            reason: tsremote_protocol::message::truncate_reason(reason),
+        },
+        Err(reason) => VirtualDisplayInstallResult {
+            ok: false,
+            reason: tsremote_protocol::message::truncate_reason(reason),
+        },
+    };
+    let _ = shared
+        .manager
+        .send_virtual_display_install_result(local_id, result)
+        .await;
+}
+
 /// A skipped stop/ownership event must never leave host input, clipboard,
 /// display or power settings attached to an uncertain viewer. StopCapture
 /// releases all of those on the agent, including microphone rendering.
@@ -185,6 +254,11 @@ pub(crate) async fn forward_session_events(
                                     .await;
                             });
                         }
+                        continue;
+                    }
+                    SessionEvent::VirtualDisplayInstall { local_id } => {
+                        let shared = shared.clone();
+                        tokio::spawn(install_remote_virtual_display(shared, local_id));
                         continue;
                     }
                     SessionEvent::AudioRequested { local_id, enabled } => {

@@ -53,14 +53,21 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
         loop {
             if let Some(offset) = self.buffer[self.scanned..].iter().position(|b| *b == b'\n') {
                 let end = self.scanned + offset;
-                let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                if end > MAX_MESSAGE_BYTES {
+                    return Err(CodecError::TooLarge);
+                }
                 self.scanned = 0;
-                let line = &line[..line.len() - 1];
+                let line = &self.buffer[..end];
                 if line.iter().all(u8::is_ascii_whitespace) {
+                    self.buffer.drain(..=end);
                     continue;
                 }
-                return serde_json::from_slice(line)
-                    .map_err(|e| CodecError::Malformed(e.to_string()));
+                // Deserialize before removing the consumed bytes. Copying a
+                // multi-megabyte JSON line first doubled local video traffic.
+                let message =
+                    serde_json::from_slice(line).map_err(|e| CodecError::Malformed(e.to_string()));
+                self.buffer.drain(..=end);
+                return message;
             }
             self.scanned = self.buffer.len();
             if self.buffer.len() > MAX_MESSAGE_BYTES {
@@ -83,23 +90,28 @@ impl<R: AsyncRead + Unpin> MessageReader<R> {
 /// Writes newline-delimited JSON messages.
 pub struct MessageWriter<W> {
     inner: W,
+    buffer: Vec<u8>,
 }
 
 impl<W: AsyncWrite + Unpin> MessageWriter<W> {
     pub fn new(inner: W) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            buffer: Vec::new(),
+        }
     }
 
     /// Writes one message and flushes it.
     pub async fn write<T: Serialize>(&mut self, message: &T) -> Result<(), CodecError> {
         // serde_json never emits a raw newline: inside strings it is escaped.
-        let mut bytes =
-            serde_json::to_vec(message).map_err(|e| CodecError::Malformed(e.to_string()))?;
-        if bytes.len() > MAX_MESSAGE_BYTES {
+        self.buffer.clear();
+        serde_json::to_writer(&mut self.buffer, message)
+            .map_err(|e| CodecError::Malformed(e.to_string()))?;
+        if self.buffer.len() > MAX_MESSAGE_BYTES {
             return Err(CodecError::TooLarge);
         }
-        bytes.push(b'\n');
-        self.inner.write_all(&bytes).await?;
+        self.buffer.push(b'\n');
+        self.inner.write_all(&self.buffer).await?;
         self.inner.flush().await?;
         Ok(())
     }

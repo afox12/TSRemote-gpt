@@ -61,6 +61,11 @@ impl FrameWriter {
         self.stream.write_all(bytes).await.map_err(write_error)
     }
 
+    /// Lower-priority bulk streams yield to keyboard/control traffic.
+    pub fn set_priority(&self, priority: i32) {
+        let _ = self.stream.set_priority(priority);
+    }
+
     /// Finishes the stream and waits (up to `flush_timeout`) until the peer
     /// has received everything written so far.
     pub async fn finish(&mut self, flush_timeout: Duration) {

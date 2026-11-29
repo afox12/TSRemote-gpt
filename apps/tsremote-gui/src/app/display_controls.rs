@@ -24,6 +24,48 @@ fn matching_mode(modes: &[DesktopMode], target: (u32, u32), hz: u32) -> Option<D
     })
 }
 
+fn desktop_mode_picker(
+    ui: &mut egui::Ui,
+    supported: &[DesktopMode],
+    current: DesktopMode,
+) -> Option<DesktopMode> {
+    let mut resolutions: Vec<_> = supported
+        .iter()
+        .map(|mode| (mode.width, mode.height))
+        .collect();
+    resolutions.sort_unstable_by(|a, b| b.cmp(a));
+    resolutions.dedup();
+    let mut resolution = (current.width, current.height);
+    ui.label("被控端分辨率");
+    egui::ComboBox::from_id_salt("remote-desktop-resolution")
+        .width(220.0)
+        .selected_text(format!("{} × {}", resolution.0, resolution.1))
+        .show_ui(ui, |ui| {
+            for size in resolutions {
+                ui.selectable_value(&mut resolution, size, format!("{} × {}", size.0, size.1));
+            }
+        });
+    let mut selected =
+        mode_for_resolution(supported, resolution.0, resolution.1, current.refresh_hz)?;
+    let mut rates: Vec<_> = supported
+        .iter()
+        .filter(|mode| (mode.width, mode.height) == resolution)
+        .map(|mode| mode.refresh_hz)
+        .collect();
+    rates.sort_unstable_by(|a, b| b.cmp(a));
+    rates.dedup();
+    ui.label("被控端刷新率");
+    egui::ComboBox::from_id_salt("remote-desktop-refresh")
+        .width(220.0)
+        .selected_text(format!("{} Hz", selected.refresh_hz))
+        .show_ui(ui, |ui| {
+            for hz in rates {
+                ui.selectable_value(&mut selected.refresh_hz, hz, format!("{hz} Hz"));
+            }
+        });
+    (selected != current).then_some(selected)
+}
+
 impl App {
     pub(super) fn sync_local_display(&mut self, ctx: &egui::Context, viewing: &Viewing) {
         if !self.follow_local_display {
@@ -110,25 +152,52 @@ impl App {
         });
         let Some(state) = state else {
             ui.small("等待被控端报告显示模式；请确认两端均为新版。");
+            ui.separator();
+            self.virtual_display_controls(ui, viewing);
             return;
         };
+        ui.small(format!(
+            "当前：{} × {} · {} Hz",
+            state.current.width, state.current.height, state.current.refresh_hz
+        ));
+        let mode = desktop_mode_picker(ui, &state.supported, state.current);
+        if mode.is_some() {
+            self.follow_local_display = false;
+            self.follow_attempt = None;
+            self.follow_candidate = None;
+        }
+        if ui
+            .checkbox(
+                &mut self.follow_local_display,
+                "跟随本机（控制端）屏幕分辨率",
+            )
+            .changed()
+        {
+            self.follow_attempt = None;
+            self.follow_candidate = None;
+        }
+        ui.small("这里修改被控端实际屏幕；只列出该屏幕支持的模式。");
+        ui.separator();
         let mut prevent_sleep = state.prevent_sleep;
         let sleep_changed = ui
             .checkbox(&mut prevent_sleep, "远控期间防止被控电脑休眠")
             .changed();
         let restore = ui
-            .add_enabled(state.changed, egui::Button::new("恢复被控端原显示设置"))
+            .add_enabled(
+                state.changed,
+                egui::Button::new("跟随被控端 · 恢复原显示设置"),
+            )
             .clicked();
         if restore {
             self.follow_local_display = false;
             self.follow_attempt = None;
         }
-        if sleep_changed || restore {
+        if sleep_changed || restore || mode.is_some() {
             self.release_remote_input(viewing.local_id);
             self.backend.send(Command::ConfigureDesktop {
                 local_id: viewing.local_id,
                 display: state.display,
-                mode: None,
+                mode: if restore { None } else { mode },
                 restore_mode: restore,
                 prevent_sleep,
             });
@@ -139,64 +208,340 @@ impl App {
     }
 
     fn virtual_display_controls(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
-        let state = self.backend.read(|m| {
-            m.host_devices_state
-                .as_ref()
-                .filter(|(id, _)| *id == viewing.local_id)
-                .map(|(_, s)| s.clone())
-        });
-        ui.strong("虚拟显示屏");
-        if ui
-            .add_enabled(
-                self.local_work.is_none(),
-                egui::Button::new("安装虚拟显示驱动…"),
+        let (state, installing) = self.backend.read(|m| {
+            (
+                m.host_devices_state
+                    .as_ref()
+                    .filter(|(id, _)| *id == viewing.local_id)
+                    .map(|(_, s)| s.clone()),
+                m.virtual_display_installing == Some(viewing.local_id),
             )
-            .on_hover_text("需要管理员授权；安装包会校验固定版本驱动的 SHA-256 和目录签名。")
+        });
+        ui.strong("被控端虚拟显示屏");
+        ui.small("下面的安装发送到当前被控电脑，由其管理员后台执行。");
+        if ui
+            .add_enabled(!installing, egui::Button::new("在被控端安装 / 修复虚拟屏…"))
             .clicked()
         {
-            self.local_action(ui.ctx(), crate::local::install_virtual_display_driver);
+            self.backend.send(Command::InstallVirtualDisplay {
+                local_id: viewing.local_id,
+            });
+        }
+        if installing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("被控端正在安装并创建设备，请稍候…");
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        if ui.button("刷新被控端显示屏列表").clicked() {
+            self.backend.send(Command::RefreshVideo {
+                local_id: viewing.local_id,
+            });
+            self.backend.send(Command::ConfigureHostDevices {
+                local_id: viewing.local_id,
+                request: tsremote_protocol::message::HostDevicesConfigure {
+                    mute_speakers: None,
+                    virtual_display: None,
+                    disable_virtual_display: false,
+                },
+            });
         }
         let Some(state) = state else {
-            ui.small("等待被控端报告虚拟屏能力…");
+            ui.small("等待被控端报告虚拟屏状态；安装结果会显示在通知中。");
             return;
         };
-        let mut enabled = state.virtual_display.is_some();
-        if ui
-            .add_enabled(
-                state.virtual_display_available,
-                egui::Checkbox::new(&mut enabled, "启用虚拟屏 · 匹配控制端屏幕"),
-            )
-            .changed()
-        {
-            let mode = local_pixels(ui.ctx()).map(|(width, height)| DesktopMode {
-                width,
-                height,
-                refresh_hz: 60,
-            });
-            if !enabled || mode.is_some() {
-                self.backend.send(Command::ConfigureHostDevices {
-                    local_id: viewing.local_id,
-                    request: tsremote_protocol::message::HostDevicesConfigure {
-                        mute_speakers: None,
-                        virtual_display: enabled.then_some(mode).flatten(),
-                        disable_virtual_display: !enabled,
-                    },
-                });
-            }
+        if let Some(mode) = state.virtual_display {
+            ui.small(format!(
+                "已检测到活动虚拟屏：{} × {} · {} Hz。可从上方显示屏列表选择。",
+                mode.width, mode.height, mode.refresh_hz
+            ));
         }
         if let Some(reason) = &state.virtual_display_reason {
             ui.small(reason);
         }
-        if let Some((width, height)) = local_pixels(ui.ctx()) {
-            ui.small(format!("控制端屏幕：{width} × {height}"));
-        }
-        ui.small("虚拟屏关闭、远控结束或断开时回收。");
+        ui.small("安装包已内置。若被控端后台未以管理员身份运行，请在被控端首页安装；驱动保留为 Windows 设备。");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render_picker(
+        ctx: &egui::Context,
+        modes: &[DesktopMode],
+        current: DesktopMode,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<DesktopMode>) {
+        let mut selected = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                selected = desktop_mode_picker(ui, modes, current);
+            },
+        );
+        output.textures_delta.clear();
+        (output, selected)
+    }
+
+    fn text_position(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, label))
+    }
+
+    fn text_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        text_position(output, label).unwrap_or_else(|| panic!("picker did not display {label}"))
+    }
+
+    fn click_picker(
+        ctx: &egui::Context,
+        modes: &[DesktopMode],
+        current: DesktopMode,
+        point: egui::Pos2,
+    ) -> (egui::FullOutput, Option<DesktopMode>) {
+        let _ = render_picker(ctx, modes, current, vec![egui::Event::PointerMoved(point)]);
+        let mut changed = None;
+        for pressed in [true, false] {
+            let (_, selected) = render_picker(
+                ctx,
+                modes,
+                current,
+                vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            changed = selected.or(changed);
+        }
+        let (output, selected) = render_picker(ctx, modes, current, Vec::new());
+        (output, selected.or(changed))
+    }
+
+    #[test]
+    fn resolution_and_refresh_controls_can_be_opened_and_selected() {
+        let modes = [
+            DesktopMode {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+            },
+            DesktopMode {
+                width: 1280,
+                height: 720,
+                refresh_hz: 60,
+            },
+            DesktopMode {
+                width: 1280,
+                height: 720,
+                refresh_hz: 120,
+            },
+        ];
+        let ctx = egui::Context::default();
+        let (output, selected) = render_picker(&ctx, &modes, modes[0], Vec::new());
+        assert_eq!(selected, None);
+        let (output, _) = click_picker(&ctx, &modes, modes[0], text_center(&output, "1920 × 1080"));
+        let (_, selected) =
+            click_picker(&ctx, &modes, modes[0], text_center(&output, "1280 × 720"));
+        assert_eq!(selected, Some(modes[1]));
+        let (output, selected) = render_picker(&ctx, &modes, modes[1], Vec::new());
+        assert_eq!(selected, None);
+        let (output, _) = click_picker(&ctx, &modes, modes[1], text_center(&output, "60 Hz"));
+        let (_, selected) = click_picker(&ctx, &modes, modes[1], text_center(&output, "120 Hz"));
+        assert_eq!(selected, Some(modes[2]));
+    }
+
+    fn render_screen(
+        ctx: &egui::Context,
+        app: &mut App,
+        viewing: &Viewing,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ui| app.screen_tab(ui, viewing),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click_screen(
+        ctx: &egui::Context,
+        app: &mut App,
+        viewing: &Viewing,
+        point: egui::Pos2,
+    ) -> egui::FullOutput {
+        let _ = render_screen(ctx, app, viewing, vec![egui::Event::PointerMoved(point)]);
+        for pressed in [true, false] {
+            let _ = render_screen(
+                ctx,
+                app,
+                viewing,
+                vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        render_screen(ctx, app, viewing, Vec::new())
+    }
+
+    fn remote_view() -> Viewing {
+        Viewing {
+            local_id: 73,
+            peer: "controlled-computer".into(),
+            quality: Quality::PRESETS[Quality::DEFAULT_PRESET].1,
+            wanted_display: 1,
+            display: 1,
+            cursor: 0,
+            restored_audio: None,
+            displays: vec![
+                tsremote_protocol::message::DisplayDesc {
+                    width: 2560,
+                    height: 1440,
+                    primary: true,
+                },
+                tsremote_protocol::message::DisplayDesc {
+                    width: 1920,
+                    height: 1080,
+                    primary: false,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn screen_control_center_routes_resolution_to_the_selected_remote_display() {
+        let current = DesktopMode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        };
+        let wanted = DesktopMode {
+            width: 1280,
+            height: 720,
+            refresh_hz: 60,
+        };
+        let viewing = remote_view();
+        let mut model = crate::backend::Model::default();
+        model.connected = true;
+        model.viewing = Some(viewing.clone());
+        model.desktop_state = Some((
+            viewing.local_id,
+            tsremote_protocol::message::DesktopState {
+                display: viewing.wanted_display,
+                current,
+                supported: vec![current, wanted],
+                changed: false,
+                prevent_sleep: true,
+            },
+        ));
+        let (backend, mut receive_command) = Backend::for_ui_test(model);
+        let mut app = App::new(backend, None, None, Preferences::default());
+        let ctx = egui::Context::default();
+        let _ = render_screen(&ctx, &mut app, &viewing, Vec::new());
+        let output = render_screen(&ctx, &mut app, &viewing, Vec::new());
+        let output = click_screen(&ctx, &mut app, &viewing, text_center(&output, "控制中心 ▾"));
+        assert!(app.control_center_open);
+        assert_eq!(app.screen_menu, ScreenMenu::Display);
+        assert!(text_position(&output, "被控端分辨率").is_some());
+        assert!(text_position(&output, "被控端刷新率").is_some());
+        let output = click_screen(
+            &ctx,
+            &mut app,
+            &viewing,
+            text_center(&output, "1920 × 1080"),
+        );
+        let _ = click_screen(&ctx, &mut app, &viewing, text_center(&output, "1280 × 720"));
+        assert_eq!(
+            receive_command(),
+            Some(Command::ConfigureDesktop {
+                local_id: 73,
+                display: 1,
+                mode: Some(wanted),
+                restore_mode: false,
+                prevent_sleep: true,
+            })
+        );
+        assert_eq!(receive_command(), None);
+        assert!(
+            app.control_center_open,
+            "selecting a mode must leave the center open"
+        );
+    }
+
+    #[test]
+    fn screen_control_center_never_uses_another_devices_or_displays_modes() {
+        let current = DesktopMode {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+        };
+        let viewing = remote_view();
+        for (reported_id, reported_display) in [(74, 1), (73, 0)] {
+            let mut model = crate::backend::Model::default();
+            model.connected = true;
+            model.viewing = Some(viewing.clone());
+            model.desktop_state = Some((
+                reported_id,
+                tsremote_protocol::message::DesktopState {
+                    display: reported_display,
+                    current,
+                    supported: vec![current],
+                    changed: false,
+                    prevent_sleep: true,
+                },
+            ));
+            let (backend, mut receive_command) = Backend::for_ui_test(model);
+            let mut app = App::new(backend, None, None, Preferences::default());
+            app.control_center_open = true;
+            app.screen_menu = ScreenMenu::Display;
+            let ctx = egui::Context::default();
+            let _ = render_screen(&ctx, &mut app, &viewing, Vec::new());
+            let output = render_screen(&ctx, &mut app, &viewing, Vec::new());
+            assert!(text_position(&output, "被控端分辨率").is_none());
+            assert!(text_position(&output, "被控端刷新率").is_none());
+            assert_eq!(receive_command(), None);
+        }
+    }
+
     #[test]
     fn follows_new_monitor_exact_pixels_and_preserves_nearest_refresh() {
         let modes = [

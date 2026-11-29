@@ -35,6 +35,66 @@ const MAX_PEER_STREAMS: usize = 8;
 /// Payload size of the datagram probes.
 const PROBE_SIZE: usize = 64;
 
+fn virtual_display_install_authorized(
+    incoming: bool,
+    permissions: Permissions,
+    video_active: bool,
+    capabilities: tsremote_protocol::Capabilities,
+) -> bool {
+    incoming
+        && video_active
+        && permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT)
+        && capabilities.contains(tsremote_protocol::Capabilities::VIRTUAL_DISPLAY_INSTALL)
+}
+
+#[cfg(test)]
+mod virtual_display_authorization_tests {
+    use super::*;
+
+    #[test]
+    fn install_needs_an_incoming_controlled_view_and_negotiated_capability() {
+        use tsremote_protocol::Capabilities;
+        let permissions = Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT;
+        let capabilities = Capabilities::VIRTUAL_DISPLAY_INSTALL;
+        assert!(virtual_display_install_authorized(
+            true,
+            permissions,
+            true,
+            capabilities
+        ));
+        assert!(!virtual_display_install_authorized(
+            false,
+            permissions,
+            true,
+            capabilities
+        ));
+        assert!(!virtual_display_install_authorized(
+            true,
+            permissions,
+            false,
+            capabilities
+        ));
+        assert!(!virtual_display_install_authorized(
+            true,
+            Permissions::VIEW_SCREEN,
+            true,
+            capabilities
+        ));
+        assert!(!virtual_display_install_authorized(
+            true,
+            Permissions::CONTROL_INPUT,
+            true,
+            capabilities
+        ));
+        assert!(!virtual_display_install_authorized(
+            true,
+            permissions,
+            true,
+            Capabilities::HOST_DEVICES
+        ));
+    }
+}
+
 /// Microseconds on a process-wide monotonic clock.
 fn monotonic_micros() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -206,6 +266,7 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
         let Ok((mut stream, _)) = video_connection.open_control().await else {
             return;
         };
+        stream.set_priority(-1);
         let mut next = Some(first);
         while let Some(packet) = next {
             if stream
@@ -546,6 +607,27 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     Message::HostDevicesState(state) => {
                         if !incoming && entry.with(|s| s.peer_capabilities.contains(tsremote_protocol::Capabilities::HOST_DEVICES)) {
                             let _ = events.send(SessionEvent::HostDevicesState { local_id: entry.local_id, state });
+                        }
+                    }
+                    Message::VirtualDisplayInstall => {
+                        let authorized = virtual_display_install_authorized(
+                            incoming, permissions, entry.with(|state| state.video_active),
+                            entry.with(|state| state.peer_capabilities),
+                        );
+                        if authorized {
+                            let _ = events.send(SessionEvent::VirtualDisplayInstall { local_id: entry.local_id });
+                        } else if entry.with(|state| state.peer_capabilities.contains(tsremote_protocol::Capabilities::VIRTUAL_DISPLAY_INSTALL)) {
+                            let result = tsremote_protocol::message::VirtualDisplayInstallResult {
+                                ok: false, reason: "请先打开远控画面，并确认已授予画面和键鼠控制权限。".into(),
+                            };
+                            if let Err(error) = writer.send(session_id, &Message::VirtualDisplayInstallResult(result)).await {
+                                break LoopExit::Failed(error.into());
+                            }
+                        }
+                    }
+                    Message::VirtualDisplayInstallResult(result) => {
+                        if !incoming && entry.with(|state| state.peer_capabilities.contains(tsremote_protocol::Capabilities::VIRTUAL_DISPLAY_INSTALL)) {
+                            let _ = events.send(SessionEvent::VirtualDisplayInstallResult { local_id: entry.local_id, result });
                         }
                     }
                     Message::AudioRequest(AudioRequest { enabled }) => {

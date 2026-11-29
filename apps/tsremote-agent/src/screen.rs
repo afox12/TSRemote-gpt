@@ -384,6 +384,11 @@ fn share(
                 }
                 Ok(Order::HostDevices(request)) => {
                     desktop.configure_host_devices(request, notices);
+                    // Driver installation can add an adapter without changing
+                    // the geometry of the screen currently being captured.
+                    info = screen_info(params.display);
+                    let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
+                    desktop.report(params.display, notices);
                 }
                 Ok(Order::Stop) => return Ok(Ended::Stopped),
                 Ok(Order::Exit) => return Ok(Ended::Exiting),
@@ -521,16 +526,15 @@ fn share(
             .map_err(|e| e.to_string())?;
         for picture in encoded {
             if picture.data.len() > MAX_VIDEO_DATA {
-                // Cannot be sent. Start again from a smaller key frame.
-                let bitrate = (encoder.config().bitrate / 2).max(MIN_BITRATE);
-                tracing::warn!(
-                    bytes = picture.data.len(),
-                    bitrate,
-                    "a picture was too large; lowering the bit rate"
-                );
-                encoder.set_bitrate(bitrate);
-                force_keyframe = true;
-                break;
+                // Never silently halve the viewer's bitrate over and over:
+                // that reports a high-quality setting while permanently
+                // transmitting a blurry stream. An extreme unsupported mode
+                // is a visible failure rather than an unreported quality cap.
+                return Err(format!(
+                    "编码单帧为 {:.1} MiB，超过传输上限 {} MiB；请降低视频宽度或码率上限后重试。",
+                    picture.data.len() as f64 / (1024.0 * 1024.0),
+                    MAX_VIDEO_DATA / (1024 * 1024),
+                ));
             }
             if force_keyframe && !picture.keyframe {
                 // An encoder can still have output from before the IDR

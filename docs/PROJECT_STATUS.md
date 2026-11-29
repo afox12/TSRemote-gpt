@@ -12,11 +12,11 @@ column. It never means more than those tests cover.
 | Item | Value |
 |---|---|
 | Project | TS Remote |
-| Version | 0.2.8 (local package validated; no public release) |
+| Version | 0.2.9 (local regression and ZIP verified; no public release) |
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | 0.2.8 remote-workspace tabs, direct Tailscale authorization, per-device deny/allow persistence, custom quality in MB/s, remote speaker mute, startup/tray behavior, and keyboard capture fixes. **Virtual display creation and real two-machine / physical multi-display acceptance remain pending.** |
+| Current work | 0.2.9 host-side embedded virtual-display installation, real resolution/refresh selectors, low-latency CBR and bounded video recovery, concurrent daemon reuse and hidden-window activation. **Real driver installation and two-machine / physical multi-display acceptance remain pending.** |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
@@ -26,7 +26,7 @@ column. It never means more than those tests cover.
 
 Sections 2–8 below retain the original baseline record. Their feature counts,
 open-problem conclusions and package paths are historical, not the current
-0.2.7 acceptance result. Section 9 records the latest work and evidence.
+0.2.9 acceptance result. Sections 9 and 10 record subsequent work and evidence.
 
 | Module | Status | Done | Tests |
 |---|---|---:|---|
@@ -368,3 +368,38 @@ changed by this session. Actual SCM upgrade/reuse, UAC/secure desktop,
 physical multi-monitor following, hardware codecs, remote-app microphone
 recording, full uninstall and real two-machine direct/DERP acceptance remain
 PENDING_TEST. Sources are uncommitted; no public release or version tag was made.
+
+## 10. 2026-11-29 — 0.2.9 regression and local package
+
+Evidence: [0.2.9 local verification](test-results/2026-11-29-v0.2.9-local/README.md).
+
+Implemented local/controlled-host virtual-display installation with embedded
+signed driver, device registration and result reporting; real resolution and
+refresh-rate selectors; supported CBR and bounded video queues with IDR
+recovery; DXGI first-pointer-notification handling and GDI fallback; concurrent
+background reuse, tray activation and hidden-window input/microphone cleanup.
+The application and minimum compatible background are both 0.2.9.
+
+The resumed regression found an intermittent GUI test assumption: a first
+IDR can be accepted by Media Foundation before any image is returned. Two
+recovery tests now mirror the existing capture path's IDR plus two warmup
+frames. Old dependent pictures are still excluded by exact count and the
+recovered image still has to meet its original white-pixel threshold.
+Repeated targeted verification passed 200/200 cases, followed by all 93 GUI
+library tests and the complete workspace regression.
+
+| Verification | Result | Evidence / scope |
+|---|---|---|
+| Format and lint | PASS | Format check and workspace/all-target clippy with warnings denied |
+| Workspace tests | PASS | 555 passed, 0 failed, 6 ignored; codec and display availability required |
+| Installer safeguards | PASS | Virtual-display package/signature and uninstall safety checks; no installation performed |
+| Release and ZIP | PASS | x64 release; 13 ZIP files checked against manifest and folder; extracted EXE matches release |
+| Extracted-package startup | PASS | Program, isolated console service and desktop agent report 0.2.9; loopback listener and agent connected; clean shutdown |
+| GitHub delivery | Target: `origin/develop` | Source and sanitized validation records; no version tag or GitHub Release |
+
+The ZIP is `dist/TSRemote-0.2.9-x64.zip` (9,529,080 bytes); the executable is
+`dist/TSRemote-0.2.9-x64/tsremote.exe` (23,836,160 bytes). Hashes and sanitized
+test output are retained with the evidence. Real driver installation/UAC,
+physical multi-display switching, hardware codecs and actual two-machine
+LAN/Tailscale/DERP frame rate and latency remain PENDING_TEST. No installed
+service, firewall rule, Tailscale setting or display topology was changed.

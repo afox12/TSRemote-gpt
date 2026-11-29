@@ -1293,6 +1293,62 @@ impl SessionManager {
             .await
     }
 
+    /// Install only the host's own pinned driver; the peer cannot supply a path.
+    pub async fn install_virtual_display(&self, local_id: u64) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        let (capabilities, viewing, permissions, active) = entry.with(|state| {
+            (
+                state.peer_capabilities,
+                state.video_active,
+                state.info.permissions,
+                state.info.state.is_active(),
+            )
+        });
+        if entry.direction != Direction::Outgoing || !active || !viewing {
+            return Err(SessionError::new(
+                FailureKind::InvalidRequest,
+                "请先打开该设备的远控画面，再安装被控端虚拟显示驱动。",
+            ));
+        }
+        if !permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT) {
+            return Err(SessionError::new(
+                FailureKind::PermissionDenied,
+                "安装被控端虚拟显示驱动需要画面和键鼠权限。",
+            ));
+        }
+        if !capabilities.contains(tsremote_protocol::Capabilities::VIRTUAL_DISPLAY_INSTALL) {
+            return Err(SessionError::new(
+                FailureKind::UnsupportedVersion,
+                "被控端尚不支持远程安装虚拟显示驱动，请更新被控端程序和后台。",
+            ));
+        }
+        self.send_control(local_id, Message::VirtualDisplayInstall)
+            .await
+    }
+
+    pub async fn send_virtual_display_install_result(
+        &self,
+        local_id: u64,
+        result: tsremote_protocol::message::VirtualDisplayInstallResult,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        if entry.direction != Direction::Incoming {
+            return Err(SessionError::new(
+                FailureKind::InvalidRequest,
+                "only the controlled device can report installation results",
+            ));
+        }
+        if !entry.with(|state| {
+            state
+                .peer_capabilities
+                .contains(tsremote_protocol::Capabilities::VIRTUAL_DISPLAY_INSTALL)
+        }) {
+            return Ok(());
+        }
+        self.send_control(local_id, Message::VirtualDisplayInstallResult(result))
+            .await
+    }
+
     /// Sends keyboard and mouse events to the peer.
     pub async fn send_input(
         &self,

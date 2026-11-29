@@ -21,7 +21,7 @@ compile_error!("TS Remote targets Windows 10/11 only");
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
@@ -29,12 +29,15 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
-    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIResource,
 };
 use windows::core::Interface;
+
+mod gdi;
 
 /// Bytes per pixel of a captured frame (BGRA).
 pub const BYTES_PER_PIXEL: usize = 4;
@@ -116,18 +119,17 @@ pub struct Frame {
 struct Device {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    adapter: IDXGIAdapter,
 }
 
-fn create_device() -> Result<Device, CaptureError> {
+fn create_device(adapter: &IDXGIAdapter) -> Result<Device, CaptureError> {
     let mut device = None;
     let mut context = None;
-    // SAFETY: the out pointers refer to live `Option`s; no adapter and no
-    // software rasteriser module are passed.
+    // SAFETY: the out pointers refer to live Options and adapter is the exact
+    // adapter owning the selected output. An explicit adapter requires UNKNOWN.
     unsafe {
         D3D11CreateDevice(
-            None::<&IDXGIAdapter>,
-            D3D_DRIVER_TYPE_HARDWARE,
+            Some(adapter),
+            D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&[D3D_FEATURE_LEVEL_11_0]),
@@ -137,83 +139,108 @@ fn create_device() -> Result<Device, CaptureError> {
             Some(&mut context),
         )
     }
-    .map_err(|e| CaptureError::Unavailable(format!("no Direct3D 11 device: {e}")))?;
+    .map_err(graphics("D3D11CreateDevice(selected adapter)"))?;
     let device = device.ok_or_else(|| CaptureError::Unavailable("no Direct3D device".into()))?;
     let context = context.ok_or_else(|| CaptureError::Unavailable("no device context".into()))?;
-    let dxgi: IDXGIDevice = device.cast().map_err(graphics("IDXGIDevice"))?;
-    // SAFETY: plain COM call on a valid interface.
-    let adapter = unsafe { dxgi.GetAdapter() }.map_err(graphics("IDXGIDevice::GetAdapter"))?;
-    Ok(Device {
-        device,
-        context,
-        adapter,
-    })
+    Ok(Device { device, context })
 }
 
-fn describe(
-    adapter: &IDXGIAdapter,
-    index: u32,
-) -> Result<Option<(IDXGIOutput1, DisplayInfo)>, CaptureError> {
-    // SAFETY: plain COM calls on valid interfaces.
-    let output = match unsafe { adapter.EnumOutputs(index) } {
-        Ok(output) => output,
-        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(None),
-        Err(e) => return Err(graphics("IDXGIAdapter::EnumOutputs")(e)),
-    };
-    let desc = unsafe { output.GetDesc() }.map_err(graphics("IDXGIOutput::GetDesc"))?;
-    let name_len = desc
-        .DeviceName
-        .iter()
-        .position(|c| *c == 0)
-        .unwrap_or(desc.DeviceName.len());
-    let rect = desc.DesktopCoordinates;
-    let info = DisplayInfo {
-        index,
-        name: String::from_utf16_lossy(&desc.DeviceName[..name_len]),
-        left: rect.left,
-        top: rect.top,
-        width: (rect.right - rect.left).max(0) as u32,
-        height: (rect.bottom - rect.top).max(0) as u32,
-    };
-    let output1: IDXGIOutput1 = output.cast().map_err(graphics("IDXGIOutput1"))?;
-    Ok(Some((output1, info)))
-}
-
-/// Lists the displays of the adapter that drives the desktop.
-pub fn displays() -> Result<Vec<DisplayInfo>, CaptureError> {
-    let device = create_device()?;
-    let mut out = Vec::new();
-    for index in 0..16 {
-        match describe(&device.adapter, index)? {
-            Some((_, info)) => out.push(info),
-            None => break,
+fn dxgi_output(name: &str) -> Result<Option<(IDXGIAdapter, IDXGIOutput1)>, CaptureError> {
+    // SAFETY: the factory call returns an owned COM interface.
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(graphics("CreateDXGIFactory1"))?;
+    for adapter_index in 0..128 {
+        // SAFETY: enumeration on a valid DXGI factory.
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(graphics("IDXGIFactory1::EnumAdapters1")(error)),
+        };
+        for output_index in 0..256 {
+            // SAFETY: enumeration on a valid adapter.
+            let output = match unsafe { adapter.EnumOutputs(output_index) } {
+                Ok(output) => output,
+                Err(error)
+                    if matches!(error.code(), DXGI_ERROR_NOT_FOUND | DXGI_ERROR_UNSUPPORTED) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(graphics("IDXGIAdapter::EnumOutputs")(error)),
+            };
+            let desc = unsafe { output.GetDesc() }.map_err(graphics("IDXGIOutput::GetDesc"))?;
+            let length = desc.DeviceName.iter().position(|c| *c == 0).unwrap_or(32);
+            if desc.AttachedToDesktop.as_bool()
+                && String::from_utf16_lossy(&desc.DeviceName[..length]).eq_ignore_ascii_case(name)
+            {
+                return Ok(Some((
+                    adapter.cast().map_err(graphics("IDXGIAdapter"))?,
+                    output.cast().map_err(graphics("IDXGIOutput1"))?,
+                )));
+            }
         }
     }
-    Ok(out)
+    Ok(None)
+}
+
+fn ordered_displays(mut monitors: Vec<(bool, DisplayInfo)>) -> Vec<DisplayInfo> {
+    fn number(display: &DisplayInfo) -> u32 {
+        display
+            .name
+            .to_ascii_uppercase()
+            .strip_prefix(r"\\.\DISPLAY")
+            .and_then(|number| number.parse().ok())
+            .unwrap_or(u32::MAX)
+    }
+    monitors.sort_by(|(a_primary, a), (b_primary, b)| {
+        b_primary
+            .cmp(a_primary)
+            .then_with(|| number(a).cmp(&number(b)))
+            .then_with(|| {
+                a.name
+                    .to_ascii_uppercase()
+                    .cmp(&b.name.to_ascii_uppercase())
+            })
+    });
+    monitors.dedup_by(|(_, a), (_, b)| a.name.eq_ignore_ascii_case(&b.name));
+    monitors
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, mut display))| {
+            display.index = index as u32;
+            display
+        })
+        .collect()
+}
+
+/// Lists every active Windows monitor, including secondary GPUs and indirect
+/// display drivers. Primary is index zero; remaining names have stable order.
+pub fn displays() -> Result<Vec<DisplayInfo>, CaptureError> {
+    Ok(ordered_displays(gdi::monitors()?))
 }
 
 /// Captures one display.
 ///
 /// Create and use a capturer on one thread.
 pub struct Capturer {
-    device: Device,
+    device: Option<Device>,
+    gdi: Option<gdi::Capture>,
     duplication: Option<IDXGIOutputDuplication>,
     display: DisplayInfo,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
     frame_buffer: Vec<u8>,
     /// A frame is acquired and must be released before the next one.
     holding: bool,
-    delivered_any: bool,
     next_retry: Instant,
     generation: u64,
 }
 
 fn duplicate(
-    device: &Device,
-    index: u32,
-) -> Result<(IDXGIOutputDuplication, DisplayInfo), CaptureError> {
-    let (output, info) =
-        describe(&device.adapter, index)?.ok_or(CaptureError::NoSuchDisplay(index))?;
+    info: &DisplayInfo,
+) -> Result<Option<(Device, IDXGIOutputDuplication, DisplayInfo)>, CaptureError> {
+    let Some((adapter, output)) = dxgi_output(&info.name)? else {
+        return Ok(None);
+    };
+    let device = create_device(&adapter)?;
     // SAFETY: plain COM call; `device.device` is a valid Direct3D device.
     let duplication = unsafe { output.DuplicateOutput(&device.device) }
         .map_err(graphics("IDXGIOutput1::DuplicateOutput"))?;
@@ -224,24 +251,41 @@ fn duplicate(
     let info = DisplayInfo {
         width: mode.Width,
         height: mode.Height,
-        ..info
+        ..info.clone()
     };
-    Ok((duplication, info))
+    Ok(Some((device, duplication, info)))
 }
 
 impl Capturer {
     /// Starts capturing the display with the given index (0 = first).
     pub fn new(display_index: u32) -> Result<Self, CaptureError> {
-        let device = create_device()?;
-        let (duplication, display) = duplicate(&device, display_index)?;
+        let display = displays()?
+            .into_iter()
+            .find(|display| display.index == display_index)
+            .ok_or(CaptureError::NoSuchDisplay(display_index))?;
+        let (device, duplication, gdi, display) = match duplicate(&display) {
+            Ok(Some((device, duplication, display))) => {
+                (Some(device), Some(duplication), None, display)
+            }
+            Ok(None) => (None, None, Some(gdi::Capture::new(&display)?), display),
+            Err(error)
+                if matches!(&error, CaptureError::Unavailable(_))
+                    || matches!(&error, CaptureError::Graphics { source, .. } if source.code() == DXGI_ERROR_UNSUPPORTED) =>
+            {
+                let monitor_name = &display.name;
+                tracing::info!(monitor = %monitor_name, %error, "using GDI capture for indirect display");
+                (None, None, Some(gdi::Capture::new(&display)?), display)
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             device,
-            duplication: Some(duplication),
+            gdi,
+            duplication,
             display,
             staging: None,
             frame_buffer: Vec::new(),
             holding: false,
-            delivered_any: false,
             next_retry: Instant::now(),
             generation: 0,
         })
@@ -268,7 +312,7 @@ impl Capturer {
 
     /// The ordinary desktop is temporarily unavailable (for example UAC).
     pub fn is_recovering(&self) -> bool {
-        self.duplication.is_none()
+        self.duplication.is_none() && self.gdi.is_none()
     }
 
     fn release(&mut self) {
@@ -286,21 +330,23 @@ impl Capturer {
     fn recreate(&mut self) -> Result<(), CaptureError> {
         // A device removed/reset error also invalidates the D3D device.
         // A fresh device is safe for desktop switches as well as GPU resets.
-        let device = create_device()?;
-        let (duplication, display) = duplicate(&device, self.display.index)?;
-        self.device = device;
-        self.duplication = Some(duplication);
-        self.display = display;
-        self.delivered_any = false;
-        self.generation = self.generation.wrapping_add(1);
+        let display = displays()?
+            .into_iter()
+            .find(|display| display.name.eq_ignore_ascii_case(&self.display.name))
+            .ok_or(CaptureError::NoSuchDisplay(self.display.index))?;
+        let mut recovered = Self::new(display.index)?;
+        recovered.generation = self.generation.wrapping_add(1);
+        recovered.frame_buffer = std::mem::take(&mut self.frame_buffer);
+        *self = recovered;
         Ok(())
     }
 
     fn invalidate(&mut self) {
         self.release();
         self.duplication = None;
+        self.device = None;
+        self.gdi = None;
         self.staging = None;
-        self.delivered_any = false;
         self.next_retry = Instant::now() + RECOVERY_INTERVAL;
     }
 
@@ -334,6 +380,8 @@ impl Capturer {
         // SAFETY: `desc` is fully initialised and the out pointer is valid.
         unsafe {
             self.device
+                .as_ref()
+                .expect("DXGI capture device")
                 .device
                 .CreateTexture2D(&desc, None, Some(&mut texture))
         }
@@ -378,6 +426,9 @@ impl Capturer {
     }
 
     fn capture_frame(&mut self, timeout_ms: u32) -> Result<Option<Frame>, CaptureError> {
+        if let Some(gdi) = self.gdi.as_mut() {
+            return gdi.frame(std::mem::take(&mut self.frame_buffer)).map(Some);
+        }
         self.release();
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -392,8 +443,10 @@ impl Capturer {
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
             Err(e) => return Err(graphics("IDXGIOutputDuplication::AcquireNextFrame")(e)),
         }
-        // Only the pointer moved: the image is unchanged.
-        if info.LastPresentTime == 0 && self.delivered_any {
+        // A pointer-only notification may be the very first acquisition.
+        // Its LastPresentTime is zero and its desktop surface need not
+        // contain an image yet, so wait for a real present even at startup.
+        if !has_desktop_present(&info) {
             self.release();
             return Ok(None);
         }
@@ -407,7 +460,13 @@ impl Capturer {
         let staging = self.staging_texture(width, height)?;
         // SAFETY: both textures belong to this device and have the same
         // size and format.
-        unsafe { self.device.context.CopyResource(&staging, &texture) };
+        unsafe {
+            self.device
+                .as_ref()
+                .expect("DXGI capture device")
+                .context
+                .CopyResource(&staging, &texture)
+        };
         drop(texture);
         self.release();
 
@@ -415,6 +474,8 @@ impl Capturer {
         // SAFETY: `staging` is a CPU-readable staging texture.
         unsafe {
             self.device
+                .as_ref()
+                .expect("DXGI capture device")
                 .context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }
@@ -424,7 +485,13 @@ impl Capturer {
         if mapped.pData.is_null() || pitch < row_bytes {
             // SAFETY: the successful Map above must be paired with Unmap,
             // even if the driver returned invalid geometry.
-            unsafe { self.device.context.Unmap(&staging, 0) };
+            unsafe {
+                self.device
+                    .as_ref()
+                    .expect("DXGI capture device")
+                    .context
+                    .Unmap(&staging, 0)
+            };
             return Err(CaptureError::Unavailable(
                 "invalid desktop texture mapping".into(),
             ));
@@ -446,8 +513,13 @@ impl Capturer {
             }
         }
         // SAFETY: the texture was mapped above.
-        unsafe { self.device.context.Unmap(&staging, 0) };
-        self.delivered_any = true;
+        unsafe {
+            self.device
+                .as_ref()
+                .expect("DXGI capture device")
+                .context
+                .Unmap(&staging, 0)
+        };
         Ok(Some(Frame {
             width,
             height,
@@ -463,9 +535,142 @@ impl Drop for Capturer {
     }
 }
 
+fn has_desktop_present(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    info.LastPresentTime != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_only_notifications_never_supply_the_initial_desktop_image() {
+        let pointer_only = DXGI_OUTDUPL_FRAME_INFO {
+            LastMouseUpdateTime: 42,
+            PointerShapeBufferSize: 16384,
+            ..Default::default()
+        };
+        assert!(!has_desktop_present(&pointer_only));
+        assert!(has_desktop_present(&DXGI_OUTDUPL_FRAME_INFO {
+            LastPresentTime: 43,
+            ..pointer_only
+        }));
+    }
+
+    fn monitor(number: u32, primary: bool) -> (bool, DisplayInfo) {
+        (
+            primary,
+            DisplayInfo {
+                index: 999,
+                name: format!(r"\\.\DISPLAY{number}"),
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+        )
+    }
+
+    #[test]
+    fn monitor_order_is_primary_first_and_stable_across_adapter_order() {
+        let first = ordered_displays(vec![
+            monitor(10, false),
+            monitor(3, true),
+            monitor(2, false),
+        ]);
+        let second = ordered_displays(vec![
+            monitor(2, false),
+            monitor(10, false),
+            monitor(3, true),
+        ]);
+        assert_eq!(first, second);
+        assert_eq!(
+            first
+                .iter()
+                .map(|display| display.name.clone())
+                .collect::<Vec<_>>(),
+            vec![r"\\.\DISPLAY3", r"\\.\DISPLAY2", r"\\.\DISPLAY10"]
+        );
+        assert_eq!(
+            first
+                .iter()
+                .map(|display| display.index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn enumerates_and_captures_each_active_monitor_by_the_same_index() {
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let monitors = displays().unwrap();
+        if monitors.is_empty() && std::env::var_os("TSREMOTE_REQUIRE_DISPLAY").is_some() {
+            panic!("no active monitors were enumerated");
+        }
+        for monitor in monitors {
+            let mut capture = match Capturer::new(monitor.index) {
+                Ok(capture) => capture,
+                Err(error) if std::env::var_os("TSREMOTE_REQUIRE_DISPLAY").is_none() => {
+                    println!("skipped capture of {}: {error}", monitor.name);
+                    continue;
+                }
+                Err(error) => panic!("cannot capture {}: {error}", monitor.name),
+            };
+            assert_eq!(capture.display().name, monitor.name);
+            let frame = (0..20)
+                .find_map(|_| capture.capture(100).unwrap())
+                .unwrap_or_else(|| panic!("no frame from {}", monitor.name));
+            assert_eq!(
+                frame.data.len(),
+                frame.width as usize * frame.height as usize * 4
+            );
+            println!(
+                "monitor {}: {} {}x{}, backend={}",
+                monitor.index,
+                monitor.name,
+                frame.width,
+                frame.height,
+                if capture.gdi.is_some() { "GDI" } else { "DXGI" }
+            );
+        }
+    }
+
+    #[test]
+    fn gdi_fallback_reads_an_actual_monitor_without_a_mode_change() {
+        let _turn = TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(monitor) = displays().unwrap().into_iter().next() else {
+            return;
+        };
+        let mut capture = match gdi::Capture::new(&monitor) {
+            Ok(capture) => capture,
+            Err(error) if std::env::var_os("TSREMOTE_REQUIRE_DISPLAY").is_none() => {
+                println!("skipped GDI capture: {error}");
+                return;
+            }
+            Err(error) => panic!("cannot open GDI fallback: {error}"),
+        };
+        let frame = capture.frame(Vec::new()).unwrap();
+        assert_eq!((frame.width, frame.height), (monitor.width, monitor.height));
+        assert_eq!(
+            frame.data.len(),
+            monitor.width as usize * monitor.height as usize * 4
+        );
+        assert!(
+            frame
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[..3] != frame.data[..3])
+        );
+        assert_eq!(
+            displays()
+                .unwrap()
+                .into_iter()
+                .find(|display| display.name == monitor.name),
+            Some(monitor)
+        );
+    }
 
     #[test]
     fn desktop_transition_errors_are_recoverable() {
@@ -489,7 +694,7 @@ mod tests {
 
     /// Only a limited number of duplications of one display may exist, so
     /// the tests take turns.
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Set `TSREMOTE_REQUIRE_DISPLAY=1` to make the absence of a capturable
     /// desktop a failure instead of a skip (hosted CI runners have none).

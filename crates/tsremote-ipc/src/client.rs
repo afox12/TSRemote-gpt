@@ -12,7 +12,7 @@ use tsremote_platform::pipe::{self, ConnectError};
 
 use crate::codec::{CodecError, MessageReader, MessageWriter};
 use crate::control::{ClientMessage, Event, IpcError, Request, Response, ServerMessage};
-use crate::media::VideoFrameMsg;
+use crate::media::{VideoReceiver, VideoSender, video_channel};
 
 /// Why a request could not be completed.
 /// A frame of sound from the service: session, frame number, AAC frame.
@@ -99,7 +99,7 @@ pub struct ControlClient {
     closed: Arc<AtomicBool>,
     next_id: AtomicU64,
     events: Mutex<Option<mpsc::UnboundedReceiver<Event>>>,
-    video: Mutex<Option<mpsc::UnboundedReceiver<(u64, VideoFrameMsg)>>>,
+    video: Mutex<Option<VideoReceiver>>,
     clipboard: Mutex<Option<mpsc::UnboundedReceiver<(u64, String)>>>,
     audio: Mutex<Option<mpsc::UnboundedReceiver<SoundFrame>>>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -117,7 +117,7 @@ impl ControlClient {
         let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let (video_tx, video_rx) = mpsc::unbounded_channel();
+        let (video_tx, video_rx) = video_channel();
         let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
         let (audio_tx, audio_rx) = mpsc::unbounded_channel();
         let reader_task = tokio::spawn(read_loop(
@@ -234,7 +234,7 @@ impl ControlClient {
     /// The pictures the service sends on this connection after
     /// [`Request::StartVideo`], with the session they belong to. Can be
     /// taken once.
-    pub async fn take_video(&self) -> Option<mpsc::UnboundedReceiver<(u64, VideoFrameMsg)>> {
+    pub async fn take_video(&self) -> Option<VideoReceiver> {
         self.video.lock().await.take()
     }
 }
@@ -264,7 +264,7 @@ async fn read_loop(
     pending: Pending,
     closed: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<Event>,
-    video: mpsc::UnboundedSender<(u64, VideoFrameMsg)>,
+    video: VideoSender,
     clipboard: mpsc::UnboundedSender<(u64, String)>,
     audio: mpsc::UnboundedSender<SoundFrame>,
 ) {
@@ -288,7 +288,7 @@ async fn read_loop(
                 let _ = events.send(*event);
             }
             Ok(ServerMessage::Video { local_id, frame }) => {
-                let _ = video.send((local_id, frame));
+                video.send(local_id, frame);
             }
             Ok(ServerMessage::Clipboard { local_id, text }) => {
                 let _ = clipboard.send((local_id, text));
@@ -349,6 +349,46 @@ mod tests {
 
     fn no_pending(client: &ControlClient) {
         assert!(client.pending.lock().unwrap().is_empty(), "a waiter leaked");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_video_consumer_never_blocks_control_replies() {
+        let (client, server) = connected_pair().await;
+        let mut video = client.take_video().await.unwrap();
+        let (read, write) = tokio::io::split(server);
+        let mut reader = MessageReader::new(read);
+        let mut writer = MessageWriter::new(write);
+        let serve = async {
+            let request = reader.read::<ClientMessage>().await.unwrap();
+            for timestamp_us in 0..100 {
+                writer
+                    .write(&ServerMessage::Video {
+                        local_id: 7,
+                        frame: crate::VideoFrameMsg {
+                            width: 128,
+                            height: 96,
+                            timestamp_us,
+                            keyframe: timestamp_us == 0,
+                            data: vec![1; 1024],
+                        },
+                    })
+                    .await
+                    .unwrap();
+            }
+            writer
+                .write(&ServerMessage::reply(request.id, Ok(Response::Ok)))
+                .await
+                .unwrap();
+        };
+        let (reply, ()) = tokio::join!(
+            client.call(Request::GetStatus, Duration::from_secs(2)),
+            serve
+        );
+        assert!(matches!(reply, Ok(Response::Ok)));
+        assert!(matches!(
+            video.recv().await,
+            Some(crate::media::VideoDelivery::Recover(7))
+        ));
     }
 
     #[tokio::test]

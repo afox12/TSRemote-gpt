@@ -19,6 +19,21 @@ use tsremote_security::{DeviceIdentity, TrustStore, storage};
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(35);
 
+pub(super) enum Prepared {
+    Absent,
+    Reuse,
+    Restart(Box<(AppPaths, Config)>),
+}
+
+fn reuse_existing(elevated: bool, version: &str) -> bool {
+    elevated
+        && tsremote_core::version::background_compatible(
+            version,
+            tsremote_core::version::MIN_BACKGROUND_VERSION,
+        )
+        .unwrap_or(false)
+}
+
 fn validate_target(
     mode: &str,
     actual_instance: Option<&str>,
@@ -93,8 +108,8 @@ where
 }
 
 /// Called only after `ConsoleArgs` has confirmed that this process is
-/// elevated. `None` means no daemon was running and normal startup may proceed.
-pub(super) async fn request(instance: Option<&str>) -> anyhow::Result<Option<(AppPaths, Config)>> {
+/// elevated. A compatible elevated daemon is reused without a shutdown.
+pub(super) async fn request(instance: Option<&str>) -> anyhow::Result<Prepared> {
     let current = current_token_info().context("cannot inspect administrator restart rights")?;
     ensure!(
         current.elevated,
@@ -103,7 +118,7 @@ pub(super) async fn request(instance: Option<&str>) -> anyhow::Result<Option<(Ap
     let pipe_name = control_pipe_name(instance);
     let pipe = match pipe::connect(&pipe_name, RPC_TIMEOUT).await {
         Ok(pipe) => pipe,
-        Err(ConnectError::NotFound(_)) => return Ok(None),
+        Err(ConnectError::NotFound(_)) => return Ok(Prepared::Absent),
         Err(error) => {
             return Err(error)
                 .context("cannot inspect the existing TS Remote instance; it was not stopped");
@@ -152,6 +167,11 @@ pub(super) async fn request(instance: Option<&str>) -> anyhow::Result<Option<(Ap
         status.process_id == pid,
         "the status does not describe the connected server"
     );
+    if reuse_existing(peer.elevated, &status.app_version) {
+        // Repeated administrator-control requests from separate windows must
+        // not tear down the compatible daemon the first request just started.
+        return Ok(Prepared::Reuse);
+    }
     let dir = std::path::PathBuf::from(&status.data_dir);
     ensure!(
         dir.is_absolute(),
@@ -199,12 +219,22 @@ pub(super) async fn request(instance: Option<&str>) -> anyhow::Result<Option<(Ap
     );
     // Natural process exit releases both named pipes/single-instance locks.
     verify_existing_data(&paths, &status)?;
-    Ok(Some((paths, config)))
+    Ok(Prepared::Restart(Box::new((paths, config))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_administrator_control_reuses_a_compatible_elevated_daemon() {
+        let minimum = tsremote_core::version::MIN_BACKGROUND_VERSION;
+        assert!(reuse_existing(true, minimum));
+        assert!(reuse_existing(true, "9.0.0"));
+        assert!(!reuse_existing(false, minimum));
+        assert!(!reuse_existing(true, "0.0.1"));
+        assert!(!reuse_existing(true, "unknown"));
+    }
 
     #[test]
     fn administrator_handoff_never_switches_account_instance_or_service_mode() {

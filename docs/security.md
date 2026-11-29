@@ -1,6 +1,6 @@
 # Security
 
-This document describes what TS Remote 0.2.8 protects, how, and what it does
+This document describes what TS Remote 0.2.9 protects, how, and what it does
 **not** protect. It has not been reviewed by an independent party.
 
 ## Two independent identities

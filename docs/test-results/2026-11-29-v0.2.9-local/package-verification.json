@@ -1,0 +1,43 @@
+{
+  "result": "passed",
+  "expected_version": "0.2.9",
+  "clean_shutdown": true,
+  "files": [
+    "common.ps1",
+    "default.toml",
+    "install-virtual-display.ps1",
+    "install.ps1",
+    "README.md",
+    "SHA256SUMS.txt",
+    "start-service.ps1",
+    "stop-service.ps1",
+    "TESTING_0.2.9.zh-CN.md",
+    "THIRD_PARTY_LICENSES.md",
+    "tsremote.exe",
+    "uninstall.ps1",
+    "VirtualDisplayDriver-LICENSE.txt"
+  ],
+  "verified_checksums": {
+    "common.ps1": "748059ce4b9eefa1ba576017a4372a53a8f6331801d8456adc251ce8d0650892",
+    "default.toml": "882d6c5449bb3a539b18d68d786857ceff7f9a8d9a976c2d5c918c11276ca01e",
+    "install-virtual-display.ps1": "1246cec30917cffc59c85f037114ffc8595456e76b1b701ecbb53148780e0347",
+    "install.ps1": "2b3f18820dd7c7fd915d939f08fff7c04dd45ec0d0e801df4730258dfea53b8e",
+    "README.md": "1779e9bcb500ad72d8d07806daf65da503145c469fe57577ca955a0f2a58d251",
+    "start-service.ps1": "f100e9f2429b26fde537d8200bfffb9797f7d1e3930fc5c9bfe256e2b420c623",
+    "stop-service.ps1": "5ad7bb1c7c7e0262802f153ac2630d9884242aabc70b24dfe095c577b3e32a16",
+    "TESTING_0.2.9.zh-CN.md": "ef76dcebc082ddef949ed3177c8543d5b8ad72067bdacdfa4ea62e1fcc15b811",
+    "THIRD_PARTY_LICENSES.md": "ab48de690c4e0a139e7d4e88c5c25e10e91ad7f2d9e5965751501ac84285ba0a",
+    "tsremote.exe": "e2aa17b20d652a54026a309ab71dd8e1237cdd14d2679ae0ba7dad9c184f250a",
+    "uninstall.ps1": "227bffba64bba474078d3a41b4626944aae400f4025786d5c7e7250c19067398",
+    "VirtualDisplayDriver-LICENSE.txt": "c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03"
+  },
+  "exe_sha256": "e2aa17b20d652a54026a309ab71dd8e1237cdd14d2679ae0ba7dad9c184f250a",
+  "release_exe_sha256": "e2aa17b20d652a54026a309ab71dd8e1237cdd14d2679ae0ba7dad9c184f250a",
+  "archive_sha256": "f9493d041cd9728c38da9df7ba88a3de9227e5d7465ae9d062d5cfc72786934c",
+  "version": "tsremote 0.2.9",
+  "service_version": "0.2.9",
+  "agent_version": "0.2.9",
+  "service_mode": "console",
+  "listener": "listening",
+  "agent": "connected"
+}

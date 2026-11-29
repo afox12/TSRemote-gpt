@@ -187,6 +187,12 @@ pub enum SessionEvent {
         local_id: u64,
         state: tsremote_protocol::message::HostDevicesState,
     },
+    /// Authorized request to run the controlled PC's bundled installer.
+    VirtualDisplayInstall { local_id: u64 },
+    VirtualDisplayInstallResult {
+        local_id: u64,
+        result: tsremote_protocol::message::VirtualDisplayInstallResult,
+    },
     /// Keyboard and mouse events from the peer (already authorized).
     Input {
         local_id: u64,

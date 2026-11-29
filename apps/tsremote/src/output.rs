@@ -517,11 +517,17 @@ pub fn session_event(
             "session {local_id}: remote speakers muted={}, temporary mute={}, virtual display available={}",
             state.speakers_muted, state.mute_active, state.virtual_display_available,
         )),
+        SessionEvent::VirtualDisplayInstallResult { local_id, result } => Some(format!(
+            "session {local_id}: virtual display installation {}: {}",
+            if result.ok { "succeeded" } else { "failed" },
+            result.reason,
+        )),
         // Handled inside the service; never sent to its clients.
         SessionEvent::VideoRequested { .. }
         | SessionEvent::DesktopConfigure { .. }
         | SessionEvent::SecurityConfigure { .. }
         | SessionEvent::HostDevicesConfigure { .. }
+        | SessionEvent::VirtualDisplayInstall { .. }
         | SessionEvent::SecurityState { .. }
         | SessionEvent::Input { .. }
         | SessionEvent::AudioRequested { .. }

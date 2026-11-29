@@ -49,6 +49,61 @@ const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 /// congested.
 const PICTURE_SEND_LIMIT: Duration = Duration::from_millis(50);
 
+#[cfg(test)]
+mod picture_forwarding_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_network_drop_cannot_send_dependants_before_the_recovery_idr() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let frame = |keyframe| tsremote_ipc::VideoFrameMsg {
+            width: 128,
+            height: 96,
+            timestamp_us: 1,
+            keyframe,
+            data: vec![1],
+        };
+        let mut forwarder = PictureForwarder::default();
+        sender.send(frame(true).into()).await.unwrap();
+        assert!(forwarder.forward(7, frame(false), &sender).await);
+        receiver.recv().await.unwrap();
+        assert!(!forwarder.forward(7, frame(false), &sender).await);
+        assert!(receiver.try_recv().is_err());
+        assert!(!forwarder.forward(7, frame(true), &sender).await);
+        assert!(receiver.recv().await.unwrap().keyframe);
+        assert!(!forwarder.forward(7, frame(false), &sender).await);
+        assert!(!receiver.recv().await.unwrap().keyframe);
+    }
+}
+
+#[derive(Default)]
+struct PictureForwarder {
+    recovering: Option<u64>,
+}
+
+impl PictureForwarder {
+    /// Return whether capture must produce another IDR. Once a dependent
+    /// picture is lost, none of its dependants may reach the decoder.
+    async fn forward(
+        &mut self,
+        local_id: u64,
+        frame: tsremote_ipc::VideoFrameMsg,
+        sender: &tokio::sync::mpsc::Sender<tsremote_protocol::message::VideoPacket>,
+    ) -> bool {
+        if self.recovering == Some(local_id) && !frame.keyframe {
+            return false;
+        }
+        let sent = tokio::time::timeout(PICTURE_SEND_LIMIT, sender.send(frame.into())).await;
+        if matches!(sent, Ok(Ok(()))) {
+            self.recovering = None;
+            false
+        } else {
+            self.recovering = Some(local_id);
+            true
+        }
+    }
+}
+
 fn release_changed_desktop(
     capture_target: &std::sync::Mutex<Option<(u64, VideoRequest)>>,
     audio_on: &std::sync::atomic::AtomicBool,
@@ -226,6 +281,7 @@ async fn serve_agent(
     let mut ticker = tokio::time::interval(PING_INTERVAL);
     let mut last_pong = Instant::now();
     let mut nonce = 0u64;
+    let mut pictures = PictureForwarder::default();
 
     loop {
         tokio::select! {
@@ -236,11 +292,10 @@ async fn serve_agent(
                     let target = *lock(&shared.capture_target);
                     let sender = target.and_then(|(id, _)| shared.manager.video_sender(id));
                     match (target, sender) {
-                        (Some((_, request)), Some(sender)) => {
+                        (Some((local_id, request)), Some(sender)) => {
                             // Waiting here slows the agent down when the
                             // viewer's network cannot keep up.
-                            let sent = tokio::time::timeout(PICTURE_SEND_LIMIT, sender.send(frame.into())).await;
-                            if !matches!(sent, Ok(Ok(()))) {
+                            if pictures.forward(local_id, frame, &sender).await {
                                 tracing::debug!("a picture was dropped; asking the agent for a key frame");
                                 let retry = ServiceMessage::StartCapture {
                                     request: VideoRequest { keyframe: true, ..request },

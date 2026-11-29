@@ -192,6 +192,8 @@ flag_set! {
         EXTENDED_DISPLAY_MODES = 1 << 16 => "extended-display-modes",
         /// TSRP 1.3: per-view speaker mute and virtual-display availability.
         HOST_DEVICES = 1 << 18 => "host-devices",
+        /// TSRP 1.4: install the pinned virtual display driver on the host.
+        VIRTUAL_DISPLAY_INSTALL = 1 << 19 => "virtual-display-install",
         /// Current Tailscale node identity and per-node authorization replace
         /// manual pairing. Proofs remain bound to the mutually authenticated TLS channel.
         TAILNET_AUTH = 1 << 17 => "tailnet-auth",
@@ -215,6 +217,7 @@ impl Capabilities {
                 | Self::MICROPHONE.0
                 | Self::EXTENDED_DISPLAY_MODES.0
                 | Self::HOST_DEVICES.0
+                | Self::VIRTUAL_DISPLAY_INSTALL.0
                 | Self::TAILNET_AUTH.0,
         )
     }

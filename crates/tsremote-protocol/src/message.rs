@@ -51,6 +51,8 @@ pub enum MessageType {
     SecurityState = 0x0107,
     HostDevicesConfigure = 0x0108,
     HostDevicesState = 0x0109,
+    VirtualDisplayInstall = 0x010A,
+    VirtualDisplayInstallResult = 0x010B,
     InputEvents = 0x0110,
     AudioRequest = 0x0120,
     MicrophoneConfigure = 0x0121,
@@ -79,7 +81,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 34] = [
+    pub const ALL: [MessageType; 36] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -114,6 +116,8 @@ impl MessageType {
         MessageType::FileEnd,
         MessageType::FileResult,
         MessageType::Error,
+        MessageType::VirtualDisplayInstall,
+        MessageType::VirtualDisplayInstallResult,
     ];
 
     pub const fn code(self) -> u16 {
@@ -146,6 +150,8 @@ impl MessageType {
             MessageType::SecurityState => "SecurityState",
             MessageType::HostDevicesConfigure => "HostDevicesConfigure",
             MessageType::HostDevicesState => "HostDevicesState",
+            MessageType::VirtualDisplayInstall => "VirtualDisplayInstall",
+            MessageType::VirtualDisplayInstallResult => "VirtualDisplayInstallResult",
             MessageType::InputEvents => "InputEvents",
             MessageType::AudioRequest => "AudioRequest",
             MessageType::MicrophoneConfigure => "MicrophoneConfigure",
@@ -426,6 +432,14 @@ pub struct HostDevicesState {
     pub virtual_display_reason: Option<String>,
 }
 
+/// Completion of the pinned virtual display installer on the controlled PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDisplayInstallResult {
+    pub ok: bool,
+    /// User-visible completion or failure detail, bounded by MAX_REASON_BYTES.
+    pub reason: String,
+}
+
 impl VideoRequest {
     pub const MAX_FPS: u8 = 144;
     /// Bounds of the encoder's UINT32 bit/s representation. No product-level
@@ -648,6 +662,9 @@ pub enum Message {
     FileEnd(FileEnd),
     FileResult(FileResult),
     Error(ErrorMessage),
+    /// TSRP 1.4; capability-gated request, carrying no paths or executables.
+    VirtualDisplayInstall,
+    VirtualDisplayInstallResult(VirtualDisplayInstallResult),
 }
 
 fn check_len(field: &'static str, len: usize, max: usize) -> Result<(), ProtocolError> {
@@ -777,6 +794,8 @@ impl Message {
             Message::SecurityState(_) => MessageType::SecurityState,
             Message::HostDevicesConfigure(_) => MessageType::HostDevicesConfigure,
             Message::HostDevicesState(_) => MessageType::HostDevicesState,
+            Message::VirtualDisplayInstall => MessageType::VirtualDisplayInstall,
+            Message::VirtualDisplayInstallResult(_) => MessageType::VirtualDisplayInstallResult,
             Message::InputEvents(_) => MessageType::InputEvents,
             Message::AudioRequest(_) => MessageType::AudioRequest,
             Message::MicrophoneConfigure(_) => MessageType::MicrophoneConfigure,
@@ -985,7 +1004,11 @@ impl Message {
                 }
                 Ok(())
             }
-            Message::AuthRequest(_)
+            Message::VirtualDisplayInstallResult(result) => {
+                check_reason("virtual display install result", &result.reason)
+            }
+            Message::VirtualDisplayInstall
+            | Message::AuthRequest(_)
             | Message::AuthResponse(_)
             | Message::PairConfirm(_)
             | Message::PairComplete(_)
@@ -1027,6 +1050,8 @@ impl Message {
             Message::SecurityState(m) => encode_body(m),
             Message::HostDevicesConfigure(m) => encode_body(m),
             Message::HostDevicesState(m) => encode_body(m),
+            Message::VirtualDisplayInstall => encode_body(&()),
+            Message::VirtualDisplayInstallResult(m) => encode_body(m),
             Message::InputEvents(m) => encode_body(m),
             Message::AudioRequest(m) => encode_body(m),
             Message::MicrophoneConfigure(m) => encode_body(m),
@@ -1082,6 +1107,13 @@ impl Message {
             MessageType::SecurityState => Message::SecurityState(decode_body(body)?),
             MessageType::HostDevicesConfigure => Message::HostDevicesConfigure(decode_body(body)?),
             MessageType::HostDevicesState => Message::HostDevicesState(decode_body(body)?),
+            MessageType::VirtualDisplayInstall => {
+                let () = decode_body(body)?;
+                Message::VirtualDisplayInstall
+            }
+            MessageType::VirtualDisplayInstallResult => {
+                Message::VirtualDisplayInstallResult(decode_body(body)?)
+            }
             MessageType::InputEvents => Message::InputEvents(decode_body(body)?),
             MessageType::AudioRequest => Message::AudioRequest(decode_body(body)?),
             MessageType::MicrophoneConfigure => Message::MicrophoneConfigure(decode_body(body)?),
@@ -1101,6 +1133,43 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_driver_install_messages_have_bounded_stable_new_types() {
+        assert_eq!(MessageType::VirtualDisplayInstall.code(), 0x010A);
+        assert_eq!(MessageType::VirtualDisplayInstallResult.code(), 0x010B);
+        assert_eq!(MessageType::HostDevicesState.code(), 0x0109);
+        for message in [
+            Message::VirtualDisplayInstall,
+            Message::VirtualDisplayInstallResult(VirtualDisplayInstallResult {
+                ok: true,
+                reason: "被控端驱动安装完成".into(),
+            }),
+            Message::VirtualDisplayInstallResult(VirtualDisplayInstallResult {
+                ok: false,
+                reason: "需要被控端管理员批准".into(),
+            }),
+        ] {
+            let bytes = message.encode_body().unwrap();
+            assert_eq!(
+                Message::decode_body(message.message_type(), &bytes).unwrap(),
+                message
+            );
+        }
+        assert_eq!(Message::VirtualDisplayInstall.encode_body().unwrap(), []);
+        assert!(Message::decode_body(MessageType::VirtualDisplayInstall, &[1]).is_err());
+        let oversized = VirtualDisplayInstallResult {
+            ok: false,
+            reason: "x".repeat(MAX_REASON_BYTES + 1),
+        };
+        assert!(
+            Message::VirtualDisplayInstallResult(oversized.clone())
+                .encode_body()
+                .is_err()
+        );
+        let bytes = encode_body(&oversized).unwrap();
+        assert!(Message::decode_body(MessageType::VirtualDisplayInstallResult, &bytes).is_err());
+    }
 
     fn video_request(max_width: u16) -> VideoRequest {
         VideoRequest {

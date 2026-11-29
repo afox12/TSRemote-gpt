@@ -155,6 +155,7 @@ pub(crate) struct Shared {
     /// the parameters it asked for. One viewer at a time.
     pub capture_target: Mutex<Option<(u64, VideoRequest)>>,
     pub capture_fence: CaptureFence,
+    pub virtual_display_installing: AtomicBool,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

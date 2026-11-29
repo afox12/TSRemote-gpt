@@ -2,6 +2,32 @@
 use super::*;
 
 impl App {
+    pub(super) fn local_virtual_display_controls(&mut self, ui: &mut egui::Ui) {
+        ui.strong("本机虚拟显示屏");
+        ui.small("将虚拟屏安装到当前电脑，供其他设备远控本机时选择。内置离线驱动包，需要 Windows 管理员授权。");
+        if ui
+            .add_enabled(
+                self.local_work.is_none(),
+                egui::Button::new("在本机安装 / 修复虚拟屏…"),
+            )
+            .clicked()
+        {
+            self.local_action(ui.ctx(), crate::local::install_virtual_display_driver);
+        }
+        if self.local_work.is_some() {
+            ui.spinner();
+        }
+        if let Some(result) = &self.local_work_result {
+            ui.label(result);
+        }
+        let names = tsremote_platform::virtual_display::active_display_names();
+        if names.is_empty() {
+            ui.small("本机尚未检测到活动虚拟屏。");
+        } else {
+            ui.small(format!("已检测到：{}", names.join("、")));
+        }
+        ui.small("驱动作为 Windows 设备保留；断开远控只恢复临时分辨率，不删除虚拟显示设备。");
+    }
     pub(crate) fn close_to_tray(&self) -> bool {
         self.preferences.close_to_tray
     }
@@ -51,6 +77,8 @@ impl App {
         }
     }
     pub(super) fn data_settings(&mut self, ui: &mut egui::Ui) {
+        ui.group(|ui| self.local_virtual_display_controls(ui));
+        ui.add_space(8.0);
         ui.group(|ui| {
             ui.strong("启动与后台运行");
             if self.instance.is_none() {
@@ -93,6 +121,7 @@ impl App {
                 .add_enabled(self.tray_available, egui::Button::new("收起到后台"))
                 .clicked()
             {
+                self.suspend_hidden_activity();
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }

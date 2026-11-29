@@ -20,7 +20,7 @@ impl Version {
     pub const V1_0: Version = Version { major: 1, minor: 0 };
 
     /// Newest version implemented by this build.
-    pub const CURRENT: Version = Version { major: 1, minor: 3 };
+    pub const CURRENT: Version = Version { major: 1, minor: 4 };
 
     /// Oldest version this build still accepts.
     pub const MIN_SUPPORTED: Version = Self::V1_0;

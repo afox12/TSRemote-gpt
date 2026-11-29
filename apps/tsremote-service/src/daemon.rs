@@ -15,6 +15,7 @@ use tsremote_ipc::server::PipeServer;
 use tsremote_platform::fs_security::{
     SDDL_ADMIN_ONLY_TREE, apply_protected_dacl, owner_sid, sddl_user_only_tree,
 };
+use tsremote_platform::instance::InstanceClaim;
 use tsremote_platform::pipe::PipeAccess;
 use tsremote_platform::security::{current_user_sid, is_admin_controlled_sid};
 use tsremote_security::{DeviceIdentity, PairingManager, TrustStore};
@@ -161,6 +162,7 @@ pub fn prepare_machine_data_dir(paths: &AppPaths) -> Result<(), DaemonError> {
 pub struct Daemon {
     shared: Arc<Shared>,
     tasks: Vec<JoinHandle<()>>,
+    _instance: InstanceClaim,
 }
 
 #[cfg(test)]
@@ -179,17 +181,6 @@ impl Daemon {
         config.validate()?;
 
         let user_sid = current_user_sid()?;
-        match (mode, paths.scope) {
-            (RunMode::Service, DataScope::Machine) => prepare_machine_data_dir(&paths)?,
-            _ => {
-                paths.ensure_dirs()?;
-                // Per-user data: nobody but the user and the system.
-                apply_protected_dacl(&paths.secure_dir(), &sddl_user_only_tree(&user_sid)?)?;
-            }
-        }
-
-        // The control pipe doubles as the single-instance lock, so it is
-        // created before anything else touches the data directory.
         let (control_access, agent_access) = match mode {
             RunMode::Console => (
                 PipeAccess::User(user_sid.clone()),
@@ -202,6 +193,30 @@ impl Daemon {
                 PipeAccess::User(tsremote_platform::security::SID_LOCAL_SYSTEM.to_owned()),
             ),
         };
+        // A lifetime claim survives control-client churn and also serializes
+        // processes before either can mutate identity or pairing files. Pipe
+        // names are case-insensitive, so the kernel claim uses the same key.
+        let instance_name = format!(
+            r"Global\tsremote-daemon-{}",
+            paths.instance.as_deref().unwrap_or("").to_ascii_lowercase()
+        );
+        let claim_access = match mode {
+            RunMode::Console => format!("D:P(A;;GA;;;SY)(A;;0x00100000;;;{user_sid})"),
+            RunMode::Service => {
+                "D:P(A;;GA;;;SY)(A;;0x00100000;;;BA)(A;;0x00100000;;;IU)".to_owned()
+            }
+        };
+        let instance = InstanceClaim::try_acquire(&instance_name, &claim_access)
+            .map_err(|error| {
+                if error.is_access_denied() {
+                    DaemonError::AlreadyRunning(paths.control_pipe_name())
+                } else {
+                    error.into()
+                }
+            })?
+            .ok_or_else(|| DaemonError::AlreadyRunning(paths.control_pipe_name()))?;
+        // Keep the first-pipe check as compatibility protection against older
+        // running builds which do not hold a kernel instance claim.
         let control_pipe = PipeServer::bind(&paths.control_pipe_name(), &control_access, 16)
             .map_err(|e| match e {
                 tsremote_platform::PlatformError::Io { .. } => {
@@ -210,6 +225,14 @@ impl Daemon {
                 other => other.into(),
             })?;
         let agent_pipe = PipeServer::bind(&paths.agent_pipe_name(), &agent_access, 4)?;
+        match (mode, paths.scope) {
+            (RunMode::Service, DataScope::Machine) => prepare_machine_data_dir(&paths)?,
+            _ => {
+                paths.ensure_dirs()?;
+                // Per-user data: nobody but the user and the system.
+                apply_protected_dacl(&paths.secure_dir(), &sddl_user_only_tree(&user_sid)?)?;
+            }
+        }
 
         if !paths.identity_file().is_file() && paths.trust_store_file().is_file() {
             return Err(DaemonError::Untrusted {
@@ -289,6 +312,7 @@ impl Daemon {
             agent_cmd: broadcast::channel(256).0,
             capture_target: Mutex::new(None),
             capture_fence: crate::state::CaptureFence::default(),
+            virtual_display_installing: AtomicBool::new(false),
         });
         tracing::info!(
             version = tsremote_core::version::VERSION,
@@ -348,7 +372,11 @@ impl Daemon {
             shared.shutdown.subscribe(),
         )));
 
-        Ok(Self { shared, tasks })
+        Ok(Self {
+            shared,
+            tasks,
+            _instance: instance,
+        })
     }
 
     pub fn device_id(&self) -> DeviceId {

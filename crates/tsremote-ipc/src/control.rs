@@ -86,6 +86,10 @@ pub enum Request {
         local_id: u64,
         request: tsremote_protocol::message::HostDevicesConfigure,
     },
+    /// Install the bundled signed driver on the controlled computer.
+    InstallVirtualDisplay {
+        local_id: u64,
+    },
     /// Sends keyboard and mouse events to the remote device.
     Input {
         local_id: u64,
@@ -167,6 +171,7 @@ impl Request {
             Request::ConfigureDesktop { .. } => "configure_desktop",
             Request::ConfigureSecurity { .. } => "configure_security",
             Request::ConfigureHostDevices { .. } => "configure_host_devices",
+            Request::InstallVirtualDisplay { .. } => "install_virtual_display",
             Request::Input { .. } => "input",
             Request::Clipboard { .. } => "clipboard",
             Request::SetAudio { .. } => "set_audio",
@@ -564,6 +569,7 @@ mod tests {
                 bitrate_kbps: 4000,
             },
             Request::StopVideo { local_id: 1 },
+            Request::InstallVirtualDisplay { local_id: 1 },
             Request::Input {
                 local_id: 1,
                 events: vec![InputEvent::MouseMove { x: 1, y: 2 }],
@@ -586,6 +592,7 @@ mod tests {
             Request::StartPairing,
             Request::CancelPairing,
             Request::Shutdown,
+            Request::InstallVirtualDisplay { local_id: 1 },
             Request::Revoke { device: "a".into() },
             Request::Connect {
                 target: "a".into(),

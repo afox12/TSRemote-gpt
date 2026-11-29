@@ -34,6 +34,7 @@ struct StartingWindow {
     tray: Option<TrayIcon>,
     tray_error: Option<String>,
     quitting: bool,
+    activation: Option<tsremote_platform::instance::WindowActivation>,
 }
 
 impl StartingWindow {
@@ -42,6 +43,7 @@ impl StartingWindow {
         instance: Option<String>,
         view: Option<String>,
         background: bool,
+        activation: Option<tsremote_platform::instance::WindowActivation>,
     ) -> Self {
         let repaint = ctx.clone();
         let (tray, tray_error) = match TrayIcon::new(move || repaint.request_repaint()) {
@@ -79,6 +81,7 @@ impl StartingWindow {
             tray,
             tray_error,
             quitting: false,
+            activation,
         }
     }
 
@@ -112,44 +115,63 @@ impl StartingWindow {
 }
 
 impl eframe::App for StartingWindow {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self
+            .activation
+            .as_ref()
+            .is_some_and(|activation| activation.take_show_request())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.activation.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         while let Some(event) = self.tray.as_ref().and_then(|tray| tray.try_event()) {
             match event {
                 TrayEvent::Show => {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::Quit => {
                     self.quitting = true;
                     self.app = None;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
         if self.quitting {
             return;
         }
-        if ui.ctx().input(|i| i.viewport().close_requested())
+        if ctx.input(|i| i.viewport().close_requested())
             && self.tray.is_some()
             && self.app.as_ref().is_none_or(|app| app.close_to_tray())
         {
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         if self.app.is_none() {
             match self.startup.try_recv() {
-                Ok(result) => self.open_app(ui.ctx(), result),
+                Ok(result) => self.open_app(ctx, result),
                 Err(TryRecvError::Disconnected) => self.open_app(
-                    ui.ctx(),
+                    ctx,
                     Err("无法启动 Windows 服务准备流程，请重新打开 TS Remote。".to_owned()),
                 ),
                 Err(TryRecvError::Empty) => {}
             }
+        }
+        if let Some(app) = &mut self.app {
+            eframe::App::logic(app, ctx, frame);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.quitting {
+            return;
         }
         if let Some(app) = &mut self.app {
             eframe::App::ui(app, ui, frame);
@@ -184,6 +206,23 @@ pub fn run_with_background(
     view: Option<String>,
     background: bool,
 ) -> eframe::Result {
+    let activation = if view.is_none() {
+        let sid = tsremote_platform::security::current_user_sid()
+            .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+        let name = format!(
+            r"Local\tsremote-main-window-{sid}-{}",
+            instance.as_deref().unwrap_or("").to_ascii_lowercase()
+        );
+        let descriptor = format!("D:P(A;;GA;;;SY)(A;;0x00100002;;;{sid})S:(ML;;NW;;;ME)");
+        match tsremote_platform::instance::WindowActivation::claim(&name, &descriptor, !background)
+            .map_err(|e| eframe::Error::AppCreation(Box::new(e)))?
+        {
+            Some(activation) => Some(activation),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
     let title = match &instance {
         Some(instance) => format!("TS Remote [{instance}]"),
         None => "TS Remote".to_owned(),
@@ -206,7 +245,60 @@ pub fn run_with_background(
                 instance,
                 view,
                 background,
+                activation,
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_main_window_handles_activation_and_finishes_startup_without_painting() {
+        let ctx = egui::Context::default();
+        let sid = tsremote_platform::security::current_user_sid().unwrap();
+        let name = format!(r"Local\tsremote-hidden-startup-test-{}", std::process::id());
+        let descriptor = format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})");
+        let activation =
+            tsremote_platform::instance::WindowActivation::claim(&name, &descriptor, false)
+                .unwrap();
+        let (ready, startup) = mpsc::channel();
+        let mut window = StartingWindow {
+            app: None,
+            startup,
+            instance: Some(format!("hidden-startup-test-{}", std::process::id())),
+            view: None,
+            tray: None,
+            tray_error: None,
+            quitting: false,
+            activation,
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        assert!(
+            tsremote_platform::instance::WindowActivation::claim(&name, &descriptor, true)
+                .unwrap()
+                .is_none()
+        );
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            eframe::App::logic(&mut window, ctx, &mut frame);
+        });
+        let commands = output
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .unwrap();
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(commands.contains(&egui::ViewportCommand::Minimized(false)));
+        assert!(commands.contains(&egui::ViewportCommand::Focus));
+        assert!(window.app.is_none());
+        ready.send(Ok(None)).unwrap();
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            eframe::App::logic(&mut window, ctx, &mut frame);
+        });
+        assert!(
+            window.app.is_some(),
+            "hidden startup must create its backend without a UI pass"
+        );
+    }
 }

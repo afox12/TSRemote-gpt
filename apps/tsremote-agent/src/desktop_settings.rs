@@ -11,7 +11,8 @@ use tsremote_protocol::message::{
     SecurityConfigure, SecurityState,
 };
 
-const VIRTUAL_DISPLAY_UNAVAILABLE: &str = "当前主机尚未安装 TS Remote 虚拟显示驱动。可在安装包中以管理员运行 installer\\scripts\\install-virtual-display.ps1；安装并重新连接后，现有虚拟显示器可从屏幕列表选择。不会修改或删除其他软件的显示设备。";
+const VIRTUAL_DISPLAY_UNAVAILABLE: &str = "被控端尚未检测到活动虚拟屏。可点击“在被控端安装 / 修复虚拟屏”；若 Windows 要求重启，请重启被控端后刷新。";
+const VIRTUAL_DISPLAY_MODE_REQUEST: &str = "虚拟屏作为 Windows 显示设备保留。请先从显示屏列表选择虚拟屏，再使用“被控端分辨率”调整；如需停用设备，请在被控端 Windows 显示设置或设备管理器中操作。";
 
 fn wire(mode: DisplayMode) -> DesktopMode {
     DesktopMode {
@@ -153,13 +154,22 @@ impl DesktopSettings {
         if let Err(reason) = result {
             Self::failure(notices, reason);
         }
-        if request.virtual_display.is_some() {
-            Self::failure(notices, VIRTUAL_DISPLAY_UNAVAILABLE);
+        if request.virtual_display.is_some() || request.disable_virtual_display {
+            // The installed adapter is a persistent Windows device. Its mode
+            // uses DesktopConfigure for the selected monitor and its normal
+            // restoration lease. The old host-device fields cannot create or
+            // remove a monitor, and must not restore an unrelated monitor.
+            Self::failure(notices, VIRTUAL_DISPLAY_MODE_REQUEST);
         }
         self.report_host_devices(notices);
     }
 
     fn report_host_devices(&self, notices: &UnboundedSender<AgentMessage>) {
+        let devices = tsremote_platform::virtual_display::active_display_names();
+        let virtual_display = devices
+            .iter()
+            .find_map(|device| display_mode::current_mode(device).ok())
+            .map(wire);
         let _ = notices.send(AgentMessage::HostDevicesState {
             state: HostDevicesState {
                 speakers_muted: tsremote_audio::speakers_muted().unwrap_or(false),
@@ -167,9 +177,11 @@ impl DesktopSettings {
                     .speaker_mute
                     .as_ref()
                     .is_some_and(tsremote_audio::SpeakerMuteLease::is_active),
-                virtual_display: None,
-                virtual_display_available: false,
-                virtual_display_reason: Some(VIRTUAL_DISPLAY_UNAVAILABLE.into()),
+                virtual_display,
+                virtual_display_available: virtual_display.is_some(),
+                virtual_display_reason: Some(if virtual_display.is_some() {
+                    "虚拟显示设备已活动，可在显示屏列表选择，并通过分辨率菜单调整。驱动保留安装，远控结束时恢复临时显示模式。".into()
+                } else { VIRTUAL_DISPLAY_UNAVAILABLE.into() }),
             },
         });
     }
@@ -344,6 +356,40 @@ mod tests {
             if let AgentMessage::DesktopSettingsFailed { reason } = notice {
                 assert!(!reason.contains("display recovery is unavailable"));
             }
+        }
+    }
+
+    #[test]
+    fn obsolete_virtual_display_requests_do_not_touch_the_desktop_mode_lease() {
+        for (virtual_display, disable_virtual_display) in [
+            (
+                Some(DesktopMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                }),
+                false,
+            ),
+            (None, true),
+        ] {
+            let mut settings = isolated_settings();
+            let (notices, mut received) = tokio::sync::mpsc::unbounded_channel();
+            settings.configure_host_devices(
+                HostDevicesConfigure {
+                    mute_speakers: None,
+                    virtual_display,
+                    disable_virtual_display,
+                },
+                &notices,
+            );
+            let failures: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+                .filter_map(|notice| match notice {
+                    AgentMessage::DesktopSettingsFailed { reason } => Some(reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(failures, [VIRTUAL_DISPLAY_MODE_REQUEST]);
+            assert!(settings.lease.is_err());
         }
     }
 }

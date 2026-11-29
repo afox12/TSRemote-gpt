@@ -93,7 +93,7 @@ impl Entry {
                 epoch: 0,
                 detached_until: None,
                 video_out: None,
-                video_in: broadcast::channel(48).0,
+                video_in: broadcast::channel(12).0,
                 audio_out: None,
                 microphone_out: None,
                 audio_in: broadcast::channel(64).0,

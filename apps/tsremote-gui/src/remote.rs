@@ -46,8 +46,9 @@ pub enum Job {
     Reset,
 }
 
-const MAX_PENDING_PICTURES: usize = 4;
-const BACKLOG_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_PENDING_PICTURES: usize = 12;
+const MAX_PENDING_SPAN_US: u64 = 120_000;
+const BACKLOG_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 
 fn should_present(backlog: bool, since_last: Option<Duration>) -> bool {
     !backlog || since_last.is_none_or(|elapsed| elapsed >= BACKLOG_REPAINT_INTERVAL)
@@ -71,7 +72,17 @@ impl DecodeQueue {
             self.jobs.clear();
             self.waiting_for_keyframe = None;
         }
-        if self.jobs.len() >= MAX_PENDING_PICTURES {
+        let stale = self
+            .jobs
+            .iter()
+            .find_map(|job| match job {
+                Job::Picture(id, old) if *id == local_id => {
+                    Some(frame.timestamp_us.saturating_sub(old.timestamp_us) > MAX_PENDING_SPAN_US)
+                }
+                _ => None,
+            })
+            .unwrap_or(false);
+        if self.jobs.len() >= MAX_PENDING_PICTURES || stale {
             // H.264 P-frames depend on earlier pictures. Dropping only an
             // old picture would corrupt the rest, so discard that chain and
             // explicitly ask the sender for an IDR.
@@ -206,7 +217,9 @@ fn decode_loop(
                 continue;
             }
             Job::Recover(local_id) => {
-                decoder = None;
+                // An IDR resets H.264 references itself. Recreating a Media
+                // Foundation transform on every scheduling hiccup is expensive
+                // and can cause another overflow before recovery completes.
                 waiting_for_keyframe = true;
                 requested_keyframe = true;
                 let _ = notes.send(DecodeNote::NeedKeyframe(local_id));
@@ -1151,11 +1164,149 @@ mod tests {
     }
 
     #[test]
+    fn decoder_catches_up_after_a_scheduling_pause_even_below_the_frame_limit() {
+        let (sender, receiver) = decoder_inbox();
+        sender.send(queued_picture(0, true)).unwrap();
+        sender.send(queued_picture(120_001, false)).unwrap();
+        assert!(matches!(receiver.recv(), Some(Job::Recover(7))));
+        sender.send(queued_picture(120_002, true)).unwrap();
+        assert!(matches!(
+            receiver.recv(),
+            Some(Job::Picture(7, VideoFrameMsg { keyframe: true, .. }))
+        ));
+    }
+
+    #[test]
     fn a_continuous_backlog_still_presents_pictures() {
         assert!(should_present(true, None));
-        assert!(!should_present(true, Some(Duration::from_millis(50))));
-        assert!(should_present(true, Some(Duration::from_millis(100))));
+        assert!(!should_present(true, Some(Duration::from_millis(16))));
+        assert!(should_present(true, Some(Duration::from_millis(33))));
         assert!(should_present(false, Some(Duration::ZERO)));
+    }
+
+    #[test]
+    fn decoding_recovers_in_place_after_a_dropped_prediction_chain() {
+        use tsremote_codec::{CodecError, EncoderConfig, H264Encoder};
+
+        let (width, height) = (128u32, 96u32);
+        let mut encoder = match H264Encoder::new(EncoderConfig {
+            width,
+            height,
+            fps: 30,
+            bitrate: 1_000_000,
+        }) {
+            Ok(encoder) => encoder,
+            Err(CodecError::Unavailable(reason))
+                if std::env::var_os("TSREMOTE_REQUIRE_CODEC").is_none() =>
+            {
+                eprintln!("skipped: {reason}");
+                return;
+            }
+            Err(error) => panic!("the H.264 codec is required: {error}"),
+        };
+        let screen = SharedScreen::default();
+        let (notes, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let sender = spawn_decoder(screen.clone(), Arc::new(|| {}), notes);
+        let mut nv12 = vec![128; (width * height * 3 / 2) as usize];
+        let send = |frames: Vec<tsremote_codec::EncodedFrame>| {
+            for frame in frames {
+                sender
+                    .send(Job::Picture(
+                        7,
+                        VideoFrameMsg {
+                            width: width as u16,
+                            height: height as u16,
+                            timestamp_us: frame.timestamp_us,
+                            keyframe: frame.keyframe,
+                            data: frame.data,
+                        },
+                    ))
+                    .unwrap();
+            }
+        };
+        let wait_for = |wanted| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = lock_screen(&screen);
+                if state
+                    .as_ref()
+                    .is_some_and(|state| state.pictures >= wanted && state.image.is_some())
+                {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "decoder did not reach {wanted} pictures with an image; state={:?}",
+                    state.as_ref().map(|state| (
+                        state.pictures,
+                        state.image.is_some(),
+                        state.error.as_deref()
+                    ))
+                );
+                drop(state);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        nv12[..(width * height) as usize].fill(60);
+        // The capture worker sends two warmup pictures after every IDR. MF
+        // may accept the IDR before publishing its first decoded picture, so
+        // waiting after only that packet does not model the real stream.
+        let mut initial = Vec::new();
+        for step in 0..3 {
+            initial.extend(encoder.encode(&nv12, step * 33_333, step == 0).unwrap());
+        }
+        assert!(initial.first().is_some_and(|frame| frame.keyframe));
+        let initial_pictures = initial.len() as u64;
+        send(initial);
+        wait_for(initial_pictures);
+        // Advance the encoder without delivering those dependent pictures.
+        for step in 3..8 {
+            let _ = encoder.encode(&nv12, step * 33_333, false).unwrap();
+        }
+        sender.send(Job::Recover(7)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "no recovery IDR request");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A P-frame from the old chain must be ignored. A same-size IDR then
+        // reuses the decoder and replaces the old dark picture with white.
+        let dependent = encoder.encode(&nv12, 8 * 33_333, false).unwrap();
+        assert!(!dependent.is_empty());
+        assert!(dependent.iter().all(|frame| !frame.keyframe));
+        send(dependent);
+        nv12[..(width * height) as usize].fill(235);
+        let mut recovery = Vec::new();
+        for step in 9..12 {
+            recovery.extend(encoder.encode(&nv12, step * 33_333, step == 9).unwrap());
+        }
+        assert!(
+            recovery.first().is_some_and(|frame| frame.keyframe),
+            "{} did not emit the requested recovery IDR: {:?}",
+            encoder.implementation(),
+            recovery
+                .iter()
+                .map(|frame| (frame.timestamp_us, frame.keyframe, frame.data.len()))
+                .collect::<Vec<_>>()
+        );
+        let recovered_pictures = recovery.len() as u64;
+        send(recovery);
+        wait_for(initial_pictures + recovered_pictures);
+        let state = lock_screen(&screen);
+        let state = state.as_ref().unwrap();
+        assert_eq!(
+            state.pictures,
+            initial_pictures + recovered_pictures,
+            "dependent frame crossed the recovery barrier"
+        );
+        let image = state.image.as_ref().unwrap();
+        assert!(
+            image
+                .pixels
+                .iter()
+                .all(|pixel| pixel.r() >= 245 && pixel.g() >= 245 && pixel.b() >= 245)
+        );
+        assert!(state.error.is_none());
     }
 
     #[test]
@@ -1203,9 +1354,16 @@ mod tests {
             }
             let mut nv12 = vec![128; (width * height * 3 / 2) as usize];
             nv12[..(width * height) as usize].fill(100);
-            let encoded = encoder
-                .encode(&nv12, (index as u64 + 1) * 33_333, true)
-                .unwrap();
+            // Mirror capture's IDR plus two warmup pictures here too: an MF
+            // transform can need another input before its first output.
+            let mut encoded = Vec::new();
+            for step in 0..3 {
+                encoded.extend(
+                    encoder
+                        .encode(&nv12, (index as u64 * 3 + step + 1) * 33_333, step == 0)
+                        .unwrap(),
+                );
+            }
             assert!(encoded.iter().any(|frame| frame.keyframe));
             for frame in encoded {
                 sender

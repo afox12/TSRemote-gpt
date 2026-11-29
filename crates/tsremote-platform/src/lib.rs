@@ -27,6 +27,7 @@ pub mod dpapi;
 pub mod elevate;
 pub mod error;
 pub mod fs_security;
+pub mod instance;
 pub mod keyboard;
 pub mod pipe;
 pub mod power;
@@ -37,5 +38,6 @@ pub mod session;
 pub mod shell;
 pub mod tray;
 mod util;
+pub mod virtual_display;
 
 pub use error::{PlatformError, Result};

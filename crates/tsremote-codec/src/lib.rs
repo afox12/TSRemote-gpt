@@ -26,17 +26,19 @@ use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonMeanBitRate,
-    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFMediaBuffer,
-    IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFStartup,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_LowDelayVBR, eAVEncH264VProfile_Base,
+    CLSID_MSH264DecoderMFT, CLSID_MSH264EncoderMFT, CODECAPI_AVEncCommonBufferSize,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -120,13 +122,16 @@ fn create_transform(clsid: &GUID, what: &str) -> Result<IMFTransform> {
 }
 
 /// Sets a codec property; codecs may reject optional properties.
-fn set_property(api: &Option<ICodecAPI>, property: &GUID, value: VARIANT, name: &str) {
+fn set_property(api: &Option<ICodecAPI>, property: &GUID, value: VARIANT, name: &str) -> bool {
     if let Some(api) = api {
         // SAFETY: both pointers refer to live values for the call.
         if let Err(e) = unsafe { api.SetValue(property, &value) } {
             tracing::debug!(property = name, error = %e, "codec property not accepted");
+            return false;
         }
+        return true;
     }
+    false
 }
 
 /// Wraps `data` in a media sample with the given time (100 ns units).
@@ -262,6 +267,13 @@ pub struct EncoderConfig {
     pub bitrate: u32,
 }
 
+fn encoder_buffer_bytes(config: EncoderConfig) -> u32 {
+    // At low frame rates, use at most 100 ms rather than two whole frames.
+    // Keep a small minimum for parameter sets and a useful initial IDR.
+    (u64::from(config.bitrate) / 8 * 2 / u64::from(config.fps.max(20)))
+        .clamp(64 * 1024, 4 * 1024 * 1024) as u32
+}
+
 /// One encoded picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedFrame {
@@ -351,17 +363,46 @@ impl H264Encoder {
             VARIANT::from(true),
             "low latency",
         );
-        set_property(
+        // The Microsoft encoder rejects LowDelayVBR, leaving its default
+        // unconstrained VBR active. That creates large bursts even with an
+        // otherwise idle network. CBR is supported by the software encoder
+        // and certified hardware; the output media type supplies the target.
+        if !set_property(
             &api,
             &CODECAPI_AVEncCommonRateControlMode,
-            VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
+            VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
             "rate control",
-        );
+        ) {
+            return Err(CodecError::Unavailable(
+                "the encoder does not accept low-latency CBR".into(),
+            ));
+        }
         set_property(
             &api,
             &CODECAPI_AVEncCommonMeanBitRate,
             VARIANT::from(config.bitrate),
             "bit rate",
+        );
+        // Keep the rate-control reservoir to about two frames. The default
+        // reservoir is intended for file/video playback and allows bursts
+        // which spend much longer waiting in a remote-desktop transport.
+        set_property(
+            &api,
+            &CODECAPI_AVEncCommonBufferSize,
+            VARIANT::from(encoder_buffer_bytes(config)),
+            "rate-control buffer",
+        );
+        set_property(
+            &api,
+            &CODECAPI_AVEncCommonQualityVsSpeed,
+            VARIANT::from(33u32),
+            "real-time encoding complexity",
+        );
+        set_property(
+            &api,
+            &CODECAPI_AVEncMPVDefaultBPictureCount,
+            VARIANT::from(0u32),
+            "B-frame count",
         );
         // Key frames are produced on request; a long interval is the fallback.
         set_property(
@@ -414,14 +455,28 @@ impl H264Encoder {
     }
 
     /// Changes the target bit rate while encoding.
-    pub fn set_bitrate(&mut self, bitrate: u32) {
-        self.config.bitrate = bitrate;
-        set_property(
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        if bitrate < 50_000 {
+            return Err(CodecError::Invalid("bit rate out of range".into()));
+        }
+        if !set_property(
             &self.api,
             &CODECAPI_AVEncCommonMeanBitRate,
             VARIANT::from(bitrate),
             "bit rate",
+        ) {
+            return Err(CodecError::Unavailable(
+                "the encoder rejected the new bit rate".into(),
+            ));
+        }
+        self.config.bitrate = bitrate;
+        set_property(
+            &self.api,
+            &CODECAPI_AVEncCommonBufferSize,
+            VARIANT::from(encoder_buffer_bytes(self.config)),
+            "rate-control buffer",
         );
+        Ok(())
     }
 
     /// Encodes one NV12 picture of the configured size.
@@ -768,5 +823,42 @@ impl H264Decoder {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod encoder_settings_tests {
+    use super::*;
+
+    #[test]
+    fn software_encoder_uses_cbr_with_a_small_rate_control_buffer() {
+        let config = EncoderConfig {
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate: 8_000_000,
+        };
+        let encoder = match startup().and_then(|_| H264Encoder::software(config)) {
+            Ok(encoder) => encoder,
+            Err(CodecError::Unavailable(reason))
+                if std::env::var_os("TSREMOTE_REQUIRE_CODEC").is_none() =>
+            {
+                println!("skipped: {reason}");
+                return;
+            }
+            Err(error) => panic!("the H.264 codec is required: {error}"),
+        };
+        let api = encoder.api.as_ref().unwrap();
+        // SAFETY: reads scalar properties from this thread's live encoder.
+        let rate = unsafe { api.GetValue(&CODECAPI_AVEncCommonRateControlMode) }.unwrap();
+        assert_eq!(
+            u32::try_from(&rate).unwrap(),
+            eAVEncCommonRateControlMode_CBR.0 as u32
+        );
+        let buffer = unsafe { api.GetValue(&CODECAPI_AVEncCommonBufferSize) }.unwrap();
+        assert_eq!(
+            u32::try_from(&buffer).unwrap(),
+            encoder_buffer_bytes(config)
+        );
     }
 }

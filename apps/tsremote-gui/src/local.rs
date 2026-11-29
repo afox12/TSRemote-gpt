@@ -154,61 +154,9 @@ pub fn uninstall_service() -> Result<String, String> {
     elevated(&["service", "uninstall"], "已移除 TS Remote 服务。")
 }
 
-/// Installs the optional signed virtual display driver shipped with a release.
-///
-/// The driver is machine-wide kernel code, so keep this as an explicit
-/// elevated action instead of trying to install it from the desktop agent.
+/// Installs the embedded, signed driver on this local computer after UAC approval.
 pub(crate) fn install_virtual_display_driver() -> Result<String, String> {
-    let exe = own_exe()?;
-    let mut candidates = Vec::new();
-    if let Some(parent) = exe.parent() {
-        candidates.push(parent.join("install-virtual-display.ps1"));
-        candidates.push(
-            parent
-                .join("installer")
-                .join("scripts")
-                .join("install-virtual-display.ps1"),
-        );
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(
-            cwd.join("installer")
-                .join("scripts")
-                .join("install-virtual-display.ps1"),
-        );
-    }
-    let script = candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| {
-            "未找到虚拟显示驱动安装脚本，请使用完整安装包中的 installer\\scripts\\install-virtual-display.ps1。"
-                .to_owned()
-        })?;
-    let args = vec![
-        "-NoProfile".to_owned(),
-        "-ExecutionPolicy".to_owned(),
-        "Bypass".to_owned(),
-        "-File".to_owned(),
-        script.display().to_string(),
-    ];
-    let powershell = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r#"C:\Windows"#))
-        .join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe");
-    match run_elevated(&powershell, &args, ELEVATED_TIMEOUT)
-        .map_err(|error| format!("无法启动虚拟显示驱动安装：{error}"))?
-    {
-        ElevatedOutcome::Exited(0) => {
-            Ok("虚拟显示驱动已安装。请重新连接远控并在“显示屏”中选择新的显示器。".to_owned())
-        }
-        ElevatedOutcome::Exited(code) => Err(format!(
-            "虚拟显示驱动安装失败（退出码 {code}），请查看管理员 PowerShell 输出。"
-        )),
-        ElevatedOutcome::Declined => Err("已取消管理员授权，未安装虚拟显示驱动。".to_owned()),
-    }
+    tsremote_platform::virtual_display::install(true)
 }
 
 /// Read-only diagnostics on a worker, exported outside the extracted package.

@@ -143,6 +143,167 @@ fn text(output: &Output) -> String {
 }
 
 #[test]
+fn duplicate_main_windows_exit_and_signal_the_existing_tray_owner() {
+    let instance = unique("main-window");
+    let sid = tsremote_platform::security::current_user_sid().unwrap();
+    let name = format!(r"Local\tsremote-main-window-{sid}-{instance}");
+    let descriptor = format!("D:P(A;;GA;;;SY)(A;;0x00100002;;;{sid})S:(ML;;NW;;;ME)");
+    let owner = tsremote_platform::instance::WindowActivation::claim(&name, &descriptor, false)
+        .unwrap()
+        .unwrap();
+    for background in [true, true, false, false] {
+        let mut command = Command::new(EXE);
+        command.args(["--instance", &instance]);
+        if background {
+            command.arg("--background");
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("a duplicate main window stayed alive");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success());
+        assert_eq!(owner.take_show_request(), !background);
+    }
+}
+
+#[test]
+fn concurrent_console_launches_keep_one_daemon_without_touching_losers_data() {
+    use std::sync::{Arc, Barrier};
+
+    let instance = unique("singleton");
+    let root = std::env::temp_dir().join(format!("tsremote-exe-{instance}"));
+    let port = free_port();
+    let barrier = Arc::new(Barrier::new(4));
+    let launches: Vec<_> = (0..4)
+        .map(|index| {
+            let instance = instance.clone();
+            let dir = root.join(index.to_string());
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let child = Command::new(EXE)
+                    .args([
+                        "--instance",
+                        &instance,
+                        "service",
+                        "console",
+                        "--loopback",
+                        "--no-agent",
+                    ])
+                    .args(["--port", &port.to_string()])
+                    .arg("--data-dir")
+                    .arg(&dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                Service {
+                    child,
+                    instance,
+                    dir,
+                    port,
+                }
+            })
+        })
+        .collect();
+    let mut candidates: Vec<_> = launches
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect();
+    candidates[0].wait_until("one concurrently started daemon to answer", |service| {
+        service.tool(&["status"]).status.success()
+    });
+    let status = candidates[0].json(&["status"]);
+    let owner = status["process_id"].as_u64().unwrap() as u32;
+    let winner = candidates
+        .iter()
+        .position(|service| service.child.id() == owner)
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (index, service) in candidates.iter_mut().enumerate() {
+        if index == winner {
+            continue;
+        }
+        loop {
+            if let Some(status) = service.child.try_wait().unwrap() {
+                assert_eq!(
+                    status.code(),
+                    Some(1),
+                    "a duplicate daemon should be refused"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "duplicate daemon remained alive");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !service.dir.join("secure").exists(),
+            "duplicate created secure data before claiming its instance"
+        );
+    }
+    assert!(candidates[winner].child.try_wait().unwrap().is_none());
+    assert_eq!(candidates[winner].json(&["status"])["process_id"], owner);
+    // Even after control-client connections open and close, a late duplicate
+    // cannot steal the instance or rewrite its pairing identity.
+    let duplicate_dir = root.join("late");
+    let duplicate_child = Command::new(EXE)
+        .args([
+            "--instance",
+            &instance,
+            "service",
+            "console",
+            "--loopback",
+            "--no-agent",
+        ])
+        .args(["--port", &port.to_string()])
+        .arg("--data-dir")
+        .arg(&duplicate_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut duplicate = Service {
+        child: duplicate_child,
+        instance: instance.clone(),
+        dir: duplicate_dir.clone(),
+        port,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = duplicate.child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(1));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "late duplicate daemon remained alive"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!duplicate_dir.join("secure").exists());
+    assert_eq!(candidates[winner].shutdown(), Some(0));
+    drop(duplicate);
+    drop(candidates);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn one_file_runs_as_service_agent_and_command_line_tool() {
     let mut service = Service::start("roles", true);
 
@@ -194,6 +355,48 @@ fn one_file_runs_as_service_agent_and_command_line_tool() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+#[test]
+fn a_control_connection_without_its_own_view_cannot_install_a_remote_display() {
+    use tsremote_ipc::client::ClientError;
+    use tsremote_ipc::control::{Request, Response};
+
+    let service = Service::start("install-view-owner", false);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let timeout = Duration::from_secs(5);
+        let pipe = tsremote_core::paths::control_pipe_name(Some(&service.instance));
+        let client = tsremote_ipc::ControlClient::connect(&pipe, timeout)
+            .await
+            .unwrap();
+        // No remote session exists, so even a broken connection gate cannot
+        // reach an installer. The exact denial proves the connection's own
+        // view is checked before global session state is consulted.
+        let error = client
+            .call(
+                Request::InstallVirtualDisplay { local_id: u64::MAX },
+                timeout,
+            )
+            .await
+            .unwrap_err();
+        let ClientError::Service(error) = error else {
+            panic!("the service did not report the refusal: {error}");
+        };
+        assert_eq!(error.kind, "access_denied");
+        assert!(
+            error
+                .message
+                .contains("this control client has no active remote view")
+        );
+        assert!(matches!(
+            client.call(Request::GetStatus, timeout).await.unwrap(),
+            Response::Status(_)
+        ));
+    });
 }
 
 #[test]
@@ -385,7 +588,13 @@ fn one_instance_views_and_controls_the_desktop_of_the_other() {
                 client.call(start.clone(), timeout).await.unwrap();
                 continue;
             };
-            let (of, frame) = next.expect("the picture channel stays open");
+            let (of, frame) = match next.expect("the picture channel stays open") {
+                tsremote_ipc::media::VideoDelivery::Picture(of, frame) => (of, frame),
+                tsremote_ipc::media::VideoDelivery::Recover(_) => {
+                    client.call(start.clone(), timeout).await.unwrap();
+                    continue;
+                }
+            };
             assert_eq!(of, local_id);
             if received == 0 {
                 assert!(frame.keyframe, "the first picture must decode on its own");

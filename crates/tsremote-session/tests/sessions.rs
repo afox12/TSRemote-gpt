@@ -1562,6 +1562,61 @@ async fn pictures_and_input_flow_between_paired_devices() {
 }
 
 #[tokio::test]
+async fn large_video_frames_exceeding_the_send_window_keep_control_responsive() {
+    let host = Node::start("host");
+    let viewer = Node::start("viewer");
+    let session = viewer.pair_with(&host).await;
+    wait_for("incoming video host", WAIT, || {
+        !host.manager.sessions().is_empty()
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+    let mut pictures = viewer.manager.subscribe_video(session.local_id).unwrap();
+    viewer
+        .manager
+        .request_video(session.local_id, video_request())
+        .await
+        .unwrap();
+    let sender = host.manager.video_sender(incoming).unwrap();
+    let expected = VideoPacket {
+        width: 3840,
+        height: 2160,
+        timestamp_us: 1,
+        keyframe: true,
+        data: vec![0x6d; 4 * 1024 * 1024],
+    };
+    sender.send(expected.clone()).await.unwrap();
+    viewer
+        .manager
+        .send_input(
+            session.local_id,
+            vec![InputEvent::MouseMove { x: 17, y: 23 }],
+        )
+        .await
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(10), pictures.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*received, expected);
+    wait_for("input alongside a large video frame", WAIT, || {
+        host.has_event(|event| {
+            matches!(event, SessionEvent::Input { local_id, events }
+            if *local_id == incoming && events == &[InputEvent::MouseMove { x: 17, y: 23 }])
+        })
+    })
+    .await;
+    assert!(
+        viewer
+            .manager
+            .session(session.local_id)
+            .unwrap()
+            .state
+            .is_active()
+    );
+}
+
+#[tokio::test]
 async fn screen_and_input_need_their_own_permissions() {
     let host = Node::start("host");
     let viewer = Node::start("viewer");
@@ -2213,6 +2268,15 @@ async fn desktop_settings_require_an_active_authorized_remote_view() {
     })
     .await;
     let incoming = host.manager.sessions()[0].local_id;
+    assert_eq!(
+        viewer
+            .manager
+            .install_virtual_display(session.local_id)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
     let security = tsremote_protocol::message::SecurityConfigure { lock_on_end: true };
     let host_devices = tsremote_protocol::message::HostDevicesConfigure {
         mute_speakers: Some(true),
@@ -2284,6 +2348,42 @@ async fn desktop_settings_require_an_active_authorized_remote_view() {
         host.has_event(|e| matches!(e, SessionEvent::SecurityConfigure { local_id, request } if *local_id == incoming && *request == security))
     }).await;
     let security_state = tsremote_protocol::message::SecurityState { lock_on_end: true };
+    viewer
+        .manager
+        .install_virtual_display(session.local_id)
+        .await
+        .unwrap();
+    wait_for("the authorized host driver installer request", WAIT, || {
+        host.has_event(|event| matches!(event, SessionEvent::VirtualDisplayInstall { local_id } if *local_id == incoming))
+    }).await;
+    let installed = tsremote_protocol::message::VirtualDisplayInstallResult {
+        ok: true,
+        reason: "host driver installed".into(),
+    };
+    host.manager
+        .send_virtual_display_install_result(incoming, installed.clone())
+        .await
+        .unwrap();
+    wait_for("the driver installer result", WAIT, || {
+        viewer.has_event(|event| matches!(event, SessionEvent::VirtualDisplayInstallResult { local_id, result } if *local_id == session.local_id && *result == installed))
+    }).await;
+    assert_eq!(
+        host.manager
+            .install_virtual_display(incoming)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    assert_eq!(
+        viewer
+            .manager
+            .send_virtual_display_install_result(session.local_id, installed)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
     host.manager
         .send_security_state(incoming, security_state)
         .await
@@ -2362,6 +2462,15 @@ async fn desktop_settings_require_an_active_authorized_remote_view() {
     assert_eq!(
         viewer
             .manager
+            .install_virtual_display(session.local_id)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    assert_eq!(
+        viewer
+            .manager
             .configure_host_devices(session.local_id, host_devices.clone())
             .await
             .unwrap_err()
@@ -2417,6 +2526,15 @@ async fn desktop_settings_require_an_active_authorized_remote_view() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        viewer
+            .manager
+            .install_virtual_display(limited.local_id)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::PermissionDenied
+    );
     assert_eq!(
         viewer
             .manager

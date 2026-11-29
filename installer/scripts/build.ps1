@@ -220,6 +220,7 @@ try {
         Copy-Item -Path (Join-Path $PSScriptRoot '*.ps1') -Destination $staging -Exclude 'build.ps1'
         Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination $staging
         Copy-Item -LiteralPath (Join-Path $repo 'docs\THIRD_PARTY_LICENSES.md') -Destination $staging
+        Copy-Item -LiteralPath (Join-Path $repo 'installer\vendor\VirtualDisplayDriver-LICENSE.txt') -Destination $staging
         $guide = Join-Path $repo "docs\TESTING_$version.zh-CN.md"
         if (Test-Path -LiteralPath $guide) { Copy-Item -LiteralPath $guide -Destination $staging }
 

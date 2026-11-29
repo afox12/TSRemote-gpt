@@ -42,6 +42,7 @@ fn main() {
         arg(4, 60),
         arg(5, 180),
     );
+    let bitrate = arg(6, 8_000_000);
     let mut bgra = vec![0u8; (width * height * 4) as usize];
     for y in 0..height {
         for x in 0..width {
@@ -60,7 +61,7 @@ fn main() {
         width: ow,
         height: oh,
         fps,
-        bitrate: 8_000_000,
+        bitrate,
     })
     .unwrap();
     let mut decoder = H264Decoder::new().unwrap();
@@ -144,7 +145,7 @@ fn main() {
     let cpu = cpu_seconds() - cpu;
     let logical = std::thread::available_parallelism().unwrap().get();
     println!(
-        "source={width}x{height} stream={ow}x{oh} fps={fps} frames={count} warmup={warmup} decoded={outputs} bytes={bytes} logical_cpus={logical}"
+        "source={width}x{height} stream={ow}x{oh} fps={fps} bitrate={bitrate} frames={count} warmup={warmup} decoded={outputs} bytes={bytes} logical_cpus={logical}"
     );
     println!(
         "wall_s={elapsed:.4} cpu_s={cpu:.4} throughput_fps={:.2} cpu_at_target_fps_percent={:.2}",

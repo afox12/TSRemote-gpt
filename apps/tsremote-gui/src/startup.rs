@@ -20,6 +20,20 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(35);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn serialize_startup() -> Result<tsremote_platform::instance::OperationGuard, String> {
+    let sid = tsremote_platform::security::current_user_sid().map_err(|error| error.to_string())?;
+    let name = format!(r"Global\tsremote-startup-{sid}");
+    // Both ordinary and UAC-approved windows of this account coordinate on
+    // one operation. A medium label keeps it accessible after elevation.
+    let descriptor = format!("D:P(A;;GA;;;SY)(A;;0x00100001;;;{sid})S:(ML;;NW;;;ME)");
+    tsremote_platform::instance::OperationGuard::acquire(
+        &name,
+        &descriptor,
+        Duration::from_secs(225),
+    )
+    .map_err(|error| error.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DataSource {
@@ -163,6 +177,7 @@ fn ensure_user_service(require_history: bool) -> Result<Option<String>, String> 
 /// Explicit local UI action; the caller runs this on a worker because UAC and
 /// backend replacement can take time. Neither data store is overwritten.
 pub(crate) fn select_data_source(source: DataSource) -> Result<String, String> {
+    let _operation = serialize_startup()?;
     let message = match source {
         DataSource::Machine => ensure_machine_service()?,
         DataSource::User => ensure_user_service(true)?,
@@ -297,6 +312,9 @@ pub(super) fn ensure_service(instance: Option<&str>) -> Result<Option<String>, S
     if instance.is_some() {
         return Ok(None);
     }
+    // Recheck status only after acquiring the cross-process operation lock.
+    // Otherwise two double-clicks can both decide to install/restart a daemon.
+    let _operation = serialize_startup()?;
     let selected = selected_data_source()?;
     let has_user_history = historical_user_data_exists();
     let registered = service::query(SERVICE_NAME).map_err(|error| error.to_string())?;
@@ -319,6 +337,7 @@ pub(super) fn ensure_service(instance: Option<&str>) -> Result<Option<String>, S
 
 /// Automatic sign-in never installs, upgrades or elevates a background.
 pub(super) fn ensure_background() -> Result<Option<String>, String> {
+    let _operation = serialize_startup()?;
     if let Some(status) = running_status()? {
         if background_needs_update(&status.app_version, VERSION, MIN_BACKGROUND_VERSION)? {
             return Err("后台版本需要更新，请从托盘打开窗口后更新后台。".to_owned());

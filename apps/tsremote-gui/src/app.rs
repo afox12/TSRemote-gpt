@@ -761,6 +761,8 @@ impl App {
                 .vscroll(true)
                 .show(ui.ctx(), |ui| {
                     self.header(ui, &status);
+                    ui.separator();
+                    self.local_virtual_display_controls(ui);
                 });
             self.home.show_backend = open;
         }
@@ -913,6 +915,39 @@ impl App {
         if self.mapper.holds_anything() {
             let events = self.mapper.release_all();
             self.send_input(local_id, events);
+        }
+    }
+
+    fn suspend_hidden_activity(&mut self) {
+        if let Some(local_id) = self.viewed {
+            self.release_remote_input(local_id);
+            self.stop_microphone(local_id);
+        } else {
+            let _ = self.keyboard.release();
+            self.microphone = None;
+            self.microphone_requested = false;
+        }
+        self.raw_keyboard = false;
+        self.clipboard = None;
+        self.pending_clipboard = None;
+        let _ = self.backend.take_remote_clipboard();
+    }
+
+    fn maintain_viewport_activity(&mut self, viewport: &egui::ViewportInfo) {
+        // Hidden windows receive logic ticks without a UI pass. Release the
+        // remote state here, before focus-loss events can wait for painting.
+        if viewport.visible() == Some(false) || viewport.close_requested() {
+            self.suspend_hidden_activity();
+        } else if viewport.focused == Some(false) {
+            if let Some(local_id) = self.viewed {
+                self.release_remote_input(local_id);
+            } else {
+                let _ = self.keyboard.release();
+            }
+            self.raw_keyboard = false;
+            self.clipboard = None;
+            self.pending_clipboard = None;
+            let _ = self.backend.take_remote_clipboard();
         }
     }
 
@@ -1835,6 +1870,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let viewport = ctx.input(|input| input.viewport().clone());
+        self.maintain_viewport_activity(&viewport);
+        self.maintain_remote_workspace_activity(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui(ui);
         self.show_remote_workspace(ui.ctx());
@@ -1994,6 +2035,72 @@ mod tests {
             events.as_slice(),
             [egui::Event::WindowFocused(false)]
         ));
+    }
+
+    #[test]
+    fn hidden_logic_releases_remote_keys_and_mouse_and_stops_microphone() {
+        use tsremote_protocol::input::{InputEvent, button};
+        use tsremote_protocol::message::MicrophoneCommand;
+
+        let (backend, mut receive) = Backend::for_ui_test(Default::default());
+        let mut app = App::new(backend, None, None, Preferences::default());
+        app.viewed = Some(7);
+        app.microphone_requested = true;
+        let _ = app.mapper.translate(
+            &[
+                key(egui::Key::A),
+                egui::Event::PointerButton {
+                    pos: visible().center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            visible(),
+        );
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&input, |ctx| {
+            eframe::App::logic(&mut app, ctx, &mut frame);
+        });
+        let Some(Command::Input {
+            local_id: 7,
+            events,
+        }) = receive()
+        else {
+            panic!("hidden window did not release remote input");
+        };
+        assert!(events.contains(&InputEvent::Key {
+            vk: 0x41,
+            down: false
+        }));
+        assert!(events.contains(&InputEvent::MouseButton {
+            button: button::LEFT,
+            down: false
+        }));
+        assert_eq!(
+            receive(),
+            Some(Command::ConfigureMicrophone {
+                local_id: 7,
+                command: MicrophoneCommand::Stop
+            })
+        );
+        assert!(!app.mapper.holds_anything());
+        assert!(!app.microphone_requested);
+        let _ = ctx.run_logic(&input, |ctx| {
+            eframe::App::logic(&mut app, ctx, &mut frame);
+        });
+        assert_eq!(
+            receive(),
+            None,
+            "hidden logic repeated an already finished stop"
+        );
     }
 
     #[test]

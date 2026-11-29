@@ -40,6 +40,7 @@ const VIEW_RESUME_WINDOW: Duration = Duration::from_secs(60);
 const VIEW_RESUME_INTERVAL: Duration = Duration::from_secs(3);
 const VIEW_RESUME_RPC: Duration = Duration::from_secs(8);
 const VIDEO_STOP_GRACE: Duration = Duration::from_secs(2);
+const KEYFRAME_RECOVERY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Something the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +109,9 @@ pub enum Command {
     ConfigureHostDevices {
         local_id: u64,
         request: HostDevicesConfigure,
+    },
+    InstallVirtualDisplay {
+        local_id: u64,
     },
     /// Hear (or no longer hear) the sound of the device being viewed.
     SetAudio {
@@ -335,6 +339,8 @@ pub struct Model {
     pub desktop_state: Option<(u64, DesktopState)>,
     pub security_state: Option<(u64, SecurityState)>,
     pub host_devices_state: Option<(u64, HostDevicesState)>,
+    pub virtual_display_installing: Option<u64>,
+    virtual_display_install_started: Option<Instant>,
     pub microphone_state: Option<(u64, MicrophoneState)>,
     desktop_target: Option<(u64, u8)>,
     /// Text copied on the remote device that the window has not put on
@@ -390,6 +396,8 @@ impl Model {
         self.desktop_state = None;
         self.security_state = None;
         self.host_devices_state = None;
+        self.virtual_display_installing = None;
+        self.virtual_display_install_started = None;
         self.microphone_state = None;
         self.desktop_target = None;
         self.view_connection = None;
@@ -402,6 +410,8 @@ impl Model {
     }
 
     fn cancel_view_resume(&mut self) {
+        self.virtual_display_installing = None;
+        self.virtual_display_install_started = None;
         self.host_devices_state = None;
         self.microphone_state = None;
         self.view_generation = self.view_generation.wrapping_add(1);
@@ -638,6 +648,65 @@ struct RecoveryWatch {
     requested: Option<Instant>,
 }
 
+/// Coalesce repeated loss notices without losing the last recovery request.
+/// The generation prevents a delayed timer from reviving a closed/reopened view.
+#[derive(Default)]
+struct KeyframeRecovery {
+    last_sent: Option<((u64, u64), Instant)>,
+    pending: Option<((u64, u64), Instant)>,
+}
+
+impl KeyframeRecovery {
+    fn current_view(model: &Model) -> Option<(u64, u64)> {
+        model.desktop_target.and_then(|(local_id, _)| {
+            model
+                .security_view_active(local_id)
+                .then_some((local_id, model.view_generation))
+        })
+    }
+
+    fn note(&mut self, local_id: u64, active: Option<(u64, u64)>, now: Instant) {
+        let Some(view) = active.filter(|(id, _)| *id == local_id) else {
+            return;
+        };
+        let due = self
+            .last_sent
+            .filter(|(last, _)| *last == view)
+            .map_or(now, |(_, sent)| {
+                (sent + KEYFRAME_RECOVERY_INTERVAL).max(now)
+            });
+        // Further notes must not push the deadline into the future forever.
+        if self.pending.is_none_or(|(pending, _)| pending != view) {
+            self.pending = Some((view, due));
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending.map(|(_, due)| due)
+    }
+
+    fn take_due(&mut self, active: Option<(u64, u64)>, now: Instant) -> Option<u64> {
+        let (view, due) = self.pending?;
+        if active != Some(view) {
+            self.pending = None;
+            return None;
+        }
+        if now < due {
+            return None;
+        }
+        self.pending = None;
+        self.last_sent = Some((view, now));
+        Some(view.0)
+    }
+}
+
+async fn wait_for_keyframe_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl RecoveryWatch {
     fn needs_refresh(
         &mut self,
@@ -695,6 +764,27 @@ impl Drop for Backend {
 }
 
 impl Backend {
+    #[cfg(test)]
+    pub(crate) fn for_ui_test(model: Model) -> (Self, impl FnMut() -> Option<Command>) {
+        let model = Arc::new(Mutex::new(model));
+        let (commands, mut receiver) = mpsc::unbounded_channel::<QueuedCommand>();
+        let screen = SharedScreen::default();
+        let (transfers, _) = Transfers::new(Arc::new(|| {}));
+        let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let playback = remote::spawn_sound(volume.clone());
+        (
+            Self {
+                model,
+                screen,
+                commands,
+                transfers,
+                volume,
+                playback,
+            },
+            move || receiver.try_recv().ok().map(|queued| queued.command),
+        )
+    }
+
     /// Starts the background thread. `repaint` is called whenever the model
     /// changed.
     pub fn spawn(instance: Option<String>, repaint: impl Fn() + Send + Sync + 'static) -> Self {
@@ -971,6 +1061,8 @@ fn describe_event(event: &Event, states: &mut HashMap<u64, String>) -> Option<St
             | SessionEvent::SecurityState { .. }
             | SessionEvent::HostDevicesConfigure { .. }
             | SessionEvent::HostDevicesState { .. }
+            | SessionEvent::VirtualDisplayInstall { .. }
+            | SessionEvent::VirtualDisplayInstallResult { .. }
             | SessionEvent::Clipboard { .. },
         ) => None,
         Event::PathChanged {
@@ -1187,7 +1279,11 @@ async fn view(
         lock(model).host_devices_state = None;
         lock(model).microphone_state = None;
     }
-    lock(model).desktop_target = Some((local_id, wanted_display));
+    {
+        let mut model = lock(model);
+        model.desktop_target = Some((local_id, wanted_display));
+        model.video_stopped_at = None;
+    }
     // A changed source size starts a new H.264 prediction chain.
     if shown.is_none_or(|v| v.quality != quality || v.wanted_display != wanted_display) {
         let _ = jobs.send(Job::Reset);
@@ -1239,7 +1335,15 @@ async fn view(
             model.cleanup_view = Some(local_id);
             Ok(format!("Showing the screen of {peer}."))
         }
-        Err(e) => Err(remote_permission_error(&e)),
+        Err(e) => {
+            let mut model = lock(model);
+            model.desktop_target = shown.map(|view| (view.local_id, view.wanted_display));
+            if shown.is_none() {
+                model.security_state = None;
+                model.host_devices_state = None;
+            }
+            Err(remote_permission_error(&e))
+        }
     };
     report(model, &label, result);
     repaint();
@@ -1836,10 +1940,12 @@ async fn execute(
             return;
         }
         Command::RequestKeyframe { local_id } => {
-            let wanted = lock(&model)
-                .viewing
-                .clone()
-                .filter(|v| v.local_id == local_id);
+            let wanted = {
+                let model = lock(&model);
+                model.viewing.clone().filter(|view| {
+                    view.local_id == local_id && model.security_view_active(local_id)
+                })
+            };
             if let Some(wanted) = wanted {
                 // The decoder already dropped its dependency chain. Keep
                 // its wait-for-IDR latch intact while the round trip runs.
@@ -1909,6 +2015,45 @@ async fn execute(
                 .map(|_| "设备设置已发送，等待被控端确认。".into())
                 .map_err(|error| format!("被控端未接受设备设置：{error}"));
             report(&model, label, result);
+            repaint();
+            return;
+        }
+        Command::InstallVirtualDisplay { local_id } => {
+            let label = "正在被控端安装虚拟显示驱动…";
+            {
+                let mut model = lock(&model);
+                if !model.security_view_active(local_id) {
+                    model.notice = Some(Notice {
+                        ok: false,
+                        text: "远控已停止，未向被控端发送安装请求。".into(),
+                    });
+                    drop(model);
+                    repaint();
+                    return;
+                }
+                if model.virtual_display_installing.is_some() {
+                    return;
+                }
+                model.virtual_display_installing = Some(local_id);
+                model.virtual_display_install_started = Some(Instant::now());
+                model.notice = Some(Notice {
+                    ok: true,
+                    text: label.into(),
+                });
+            }
+            repaint();
+            if let Err(error) = client
+                .call(Request::InstallVirtualDisplay { local_id }, REQUEST_TIMEOUT)
+                .await
+            {
+                let mut model = lock(&model);
+                model.virtual_display_installing = None;
+                model.virtual_display_install_started = None;
+                model.notice = Some(Notice {
+                    ok: false,
+                    text: format!("被控端未接受虚拟屏安装请求：{error}"),
+                });
+            }
             repaint();
             return;
         }
@@ -2051,6 +2196,7 @@ async fn execute(
         | Command::ConfigureDesktop { .. }
         | Command::ConfigureSecurity { .. }
         | Command::ConfigureHostDevices { .. }
+        | Command::InstallVirtualDisplay { .. }
         | Command::SetAudio { .. }
         | Command::ConfigureMicrophone { .. }
         | Command::MicrophoneFrame { .. }
@@ -2279,9 +2425,25 @@ async fn run(
         // Pictures of the remote screen go straight to the decoding thread.
         let video_task = client.take_video().await.map(|mut video| {
             let jobs = jobs.clone();
+            let model = model.clone();
             tokio::spawn(async move {
-                while let Some((local_id, frame)) = video.recv().await {
-                    if jobs.send(Job::Picture(local_id, frame)).is_err() {
+                while let Some(delivery) = video.recv().await {
+                    let (local_id, job) = match delivery {
+                        tsremote_ipc::media::VideoDelivery::Picture(local_id, frame) => {
+                            (local_id, Job::Picture(local_id, frame))
+                        }
+                        tsremote_ipc::media::VideoDelivery::Recover(local_id) => {
+                            (local_id, Job::Recover(local_id))
+                        }
+                    };
+                    // A control reply can overtake queued video. Hold the view
+                    // intent lock through enqueueing so Stop/Disconnect cannot
+                    // revive a decoder with pictures from the view just closed.
+                    let model = lock(&model);
+                    if !model.security_view_active(local_id) {
+                        continue;
+                    }
+                    if jobs.send(job).is_err() {
                         break;
                     }
                 }
@@ -2375,7 +2537,7 @@ async fn run(
         let refresh_busy = Arc::new(AtomicBool::new(false));
         let manual_refresh_busy = Arc::new(AtomicBool::new(false));
         let mut recovery = RecoveryWatch::default();
-        let mut last_keyframe = HashMap::<u64, Instant>::new();
+        let mut keyframes = KeyframeRecovery::default();
         let mut closing = false;
 
         // ---- serve ---------------------------------------------------------
@@ -2383,6 +2545,7 @@ async fn run(
         let mut tick = 0u32;
         let mut states = HashMap::new();
         let reason = loop {
+            let keyframe_deadline = keyframes.deadline();
             tokio::select! {
                 event = events.recv() => match event {
                     None => break "the TS Remote service closed the connection".to_owned(),
@@ -2443,6 +2606,14 @@ async fn run(
                                     model.host_devices_state = Some((*local_id, state.clone()));
                                 }
                             }
+                            Event::Session(SessionEvent::VirtualDisplayInstallResult { local_id, result }) => {
+                                let mut model = lock(&model);
+                                if model.virtual_display_installing == Some(*local_id) {
+                                    model.virtual_display_installing = None;
+                                    model.virtual_display_install_started = None;
+                                    model.notice = Some(Notice { ok: result.ok, text: format!("被控端虚拟屏：{}", result.reason) });
+                                }
+                            }
                             Event::Session(SessionEvent::MicrophoneState { local_id, state }) => {
                                 let mut model = lock(&model);
                                 if model.viewing.as_ref().is_some_and(|view| view.local_id == *local_id) {
@@ -2484,6 +2655,11 @@ async fn run(
                     // Polls are a fallback when an event was missed during a
                     // pipe reconnection. Only a known Closed state ends a view.
                     let mut state = lock(&model);
+                    if state.virtual_display_install_started.is_some_and(|at| at.elapsed() > Duration::from_secs(240)) {
+                        state.virtual_display_install_started = None;
+                        state.virtual_display_installing = None;
+                        state.notice = Some(Notice { ok: false, text: "被控端尚未报告虚拟屏安装结果，请在被控端核对安装日志后重试。".into() });
+                    }
                     let session = state.viewing.as_ref().and_then(|viewing| {
                         state.sessions.iter().find(|session| session.session.local_id == viewing.local_id)
                             .map(|session| session.session.clone())
@@ -2534,17 +2710,15 @@ async fn run(
                     }
                 },
                 Some(DecodeNote::NeedKeyframe(local_id)) = notes.recv() => {
-                    let wanted = lock(&model)
-                        .viewing
-                        .as_ref()
-                        .filter(|v| v.local_id == local_id)
-                        .map(|v| v.local_id);
-                    let now = Instant::now();
-                    if wanted.is_some() && last_keyframe.get(&local_id)
-                        .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(1)) {
-                        // Resolve quality in the serial worker, not here: a
-                        // queued newer selection must not be undone by an IDR note.
-                        last_keyframe.insert(local_id, now);
+                    let active = KeyframeRecovery::current_view(&lock(&model));
+                    keyframes.note(local_id, active, Instant::now());
+                    continue;
+                },
+                () = wait_for_keyframe_deadline(keyframe_deadline) => {
+                    let active = KeyframeRecovery::current_view(&lock(&model));
+                    if let Some(local_id) = keyframes.take_due(active, Instant::now()) {
+                        // The serial worker resolves the latest quality/display
+                        // when this runs, after earlier user changes have applied.
                         let _ = video_commands.send(Command::RequestKeyframe { local_id });
                     }
                     continue;
@@ -2568,7 +2742,7 @@ async fn run(
                     }
                     Some(QueuedCommand { command: command @ (Command::StartVideo { .. } | Command::StopVideo { .. }
                         | Command::RefreshVideo { .. } | Command::RequestKeyframe { .. } | Command::SelectDisplay { .. }
-                        | Command::Control { .. } | Command::SetAudio { .. } | Command::ConfigureMicrophone { .. } | Command::ConfigureDesktop { .. } | Command::ConfigureSecurity { .. } | Command::ConfigureHostDevices { .. }), .. }) => {
+                        | Command::Control { .. } | Command::SetAudio { .. } | Command::ConfigureMicrophone { .. } | Command::ConfigureDesktop { .. } | Command::ConfigureSecurity { .. } | Command::ConfigureHostDevices { .. } | Command::InstallVirtualDisplay { .. }), .. }) => {
                         let _ = video_commands.send(command);
                     }
                     Some(QueuedCommand { command: Command::Refresh, .. }) => {
@@ -2656,6 +2830,56 @@ mod tests {
     use tsremote_service::{Daemon, DaemonOptions, RunMode};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_second_keyframe_note_is_sent_after_the_throttle_without_another_note() {
+        let view = Some((7, 3));
+        let mut recovery = KeyframeRecovery::default();
+        let now = Instant::now();
+        recovery.note(7, view, now);
+        assert_eq!(recovery.take_due(view, now), Some(7));
+        recovery.note(7, view, now + Duration::from_millis(10));
+        let due = recovery
+            .deadline()
+            .expect("the throttled note must remain pending");
+        assert_eq!(due, now + KEYFRAME_RECOVERY_INTERVAL);
+        recovery.note(7, view, now + Duration::from_millis(20));
+        assert_eq!(
+            recovery.deadline(),
+            Some(due),
+            "more notes must not extend the wait"
+        );
+        assert_eq!(
+            recovery.take_due(view, now + Duration::from_millis(249)),
+            None
+        );
+        tokio::time::timeout(
+            Duration::from_millis(750),
+            wait_for_keyframe_deadline(recovery.deadline()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recovery.take_due(view, Instant::now()),
+            Some(7),
+            "the delayed request was lost"
+        );
+        assert!(recovery.deadline().is_none());
+    }
+
+    #[test]
+    fn a_pending_keyframe_cannot_cross_a_stop_or_view_generation() {
+        let mut recovery = KeyframeRecovery::default();
+        let now = Instant::now();
+        recovery.note(7, Some((7, 1)), now);
+        assert_eq!(recovery.take_due(None, now), None);
+        recovery.note(7, Some((7, 1)), now);
+        assert_eq!(recovery.take_due(Some((7, 2)), now), None);
+        recovery.note(7, Some((8, 2)), now);
+        assert!(recovery.deadline().is_none());
+        recovery.note(8, Some((8, 2)), now);
+        assert_eq!(recovery.take_due(Some((8, 2)), now), Some(8));
+    }
 
     #[test]
     fn desktop_reports_follow_only_the_pending_view_and_display() {
@@ -3011,6 +3235,66 @@ mod tests {
         );
         connected.unwrap();
         (client.unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn a_delayed_keyframe_uses_the_latest_view_quality_and_skips_a_stopped_view() {
+        use tsremote_ipc::codec::{MessageReader, MessageWriter};
+        use tsremote_ipc::control::{ClientMessage, ServerMessage};
+        let (client, server) = connected_control().await;
+        let client = Arc::new(client);
+        let (mut initial, _) = viewed_model();
+        initial.desktop_target = Some((7, 1));
+        let latest = Quality {
+            max_width: 2560,
+            fps: 60,
+            bitrate_kbps: 24_000,
+        };
+        initial.viewing.as_mut().unwrap().quality = latest;
+        initial.viewing.as_mut().unwrap().wanted_display = 2;
+        initial.desktop_target = Some((7, 2));
+        let model = Arc::new(Mutex::new(initial));
+        let repaint: Repaint = Arc::new(|| {});
+        let (notes, _) = mpsc::unbounded_channel();
+        let jobs = remote::spawn_decoder(SharedScreen::default(), repaint.clone(), notes);
+        let (read, write) = tokio::io::split(server);
+        let mut reader = MessageReader::new(read);
+        let mut writer = MessageWriter::new(write);
+        let serve = async {
+            let message: ClientMessage = reader.read().await.unwrap();
+            assert_eq!(message.request, latest.request(7, 2));
+            writer
+                .write(&ServerMessage::reply(message.id, Ok(Response::Ok)))
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                serve,
+                execute(
+                    client.clone(),
+                    model.clone(),
+                    repaint.clone(),
+                    jobs.clone(),
+                    Command::RequestKeyframe { local_id: 7 }
+                )
+            );
+        })
+        .await
+        .unwrap();
+        lock(&model).desktop_target = None;
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            execute(
+                client,
+                model,
+                repaint,
+                jobs,
+                Command::RequestKeyframe { local_id: 7 },
+            ),
+        )
+        .await
+        .expect("a stale recovery request reached the pipe");
     }
 
     #[tokio::test]

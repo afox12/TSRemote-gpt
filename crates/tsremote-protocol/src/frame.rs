@@ -333,6 +333,11 @@ mod tests {
                 ErrorCode::NOT_PAIRED,
                 "device is not paired",
             )),
+            Message::VirtualDisplayInstall,
+            Message::VirtualDisplayInstallResult(VirtualDisplayInstallResult {
+                ok: true,
+                reason: "controlled PC driver installed".into(),
+            }),
         ]
     }
 

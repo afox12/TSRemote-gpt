@@ -32,6 +32,9 @@ const MAX_CONCURRENT_REQUESTS: usize = 8;
 /// large, and the forwarding path deliberately drops when this queue is full,
 /// so keeping hundreds of packets here only increases memory use and latency.
 const OUTBOX: usize = 32;
+// Video has its own small queue, so a large picture cannot put RPC replies
+// behind thirty-two stale frames. Each client owns at most one active view.
+const VIDEO_OUTBOX: usize = 2;
 
 /// Heartbeat interval of `ping` probes.
 const PING_INTERVAL: Duration = Duration::from_millis(200);
@@ -65,10 +68,16 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
     let (read, write) = tokio::io::split(pipe);
     let mut reader = MessageReader::new(read);
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMessage>(OUTBOX);
+    let (video_tx, mut video_rx) = mpsc::channel::<ServerMessage>(VIDEO_OUTBOX);
 
     let writer_task = tokio::spawn(async move {
         let mut writer = MessageWriter::new(write);
-        while let Some(message) = out_rx.recv().await {
+        loop {
+            let message = tokio::select! {
+                biased;
+                message = out_rx.recv() => match message { Some(message) => message, None => break },
+                Some(message) = video_rx.recv() => message,
+            };
             if writer.write(&message).await.is_err() {
                 break;
             }
@@ -118,6 +127,19 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
             continue;
         }
 
+        if let Request::InstallVirtualDisplay { local_id } = &request
+            && !videos.contains_key(local_id)
+        {
+            // Session video_active is shared by all local windows. A stale
+            // or unrelated client must not borrow another window's view to
+            // install a driver on its controlled computer.
+            let denied = IpcError::access_denied(
+                "this control client has no active remote view; open the remote picture before installing its virtual display driver",
+            );
+            let _ = out_tx.send(ServerMessage::reply(id, Err(denied))).await;
+            continue;
+        }
+
         match &request {
             Request::StartVideo {
                 local_id,
@@ -150,6 +172,7 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
                                 video,
                                 pictures,
                                 out_tx.clone(),
+                                video_tx.clone(),
                             ));
                             if let Some(old) = videos.insert(local_id, task) {
                                 old.abort();
@@ -367,6 +390,7 @@ async fn forward_video(
     request: VideoRequest,
     mut pictures: tokio::sync::broadcast::Receiver<Arc<tsremote_protocol::message::VideoPacket>>,
     out: mpsc::Sender<ServerMessage>,
+    video: mpsc::Sender<ServerMessage>,
 ) {
     let mut clipboard = shared.clipboard_in.subscribe();
     let mut sound = shared.manager.subscribe_audio(local_id);
@@ -388,7 +412,7 @@ async fn forward_video(
                     // megabyte-sized frames accumulate and makes the
                     // control window appear frozen even though input still
                     // travels on its own channel.
-                    match out.try_send(message) {
+                    match video.try_send(message) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             need_keyframe = true;
@@ -830,6 +854,10 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
                 .manager
                 .configure_host_devices(local_id, request)
                 .await?;
+            Ok(Response::Ok)
+        }
+        Request::InstallVirtualDisplay { local_id } => {
+            shared.manager.install_virtual_display(local_id).await?;
             Ok(Response::Ok)
         }
         Request::Clipboard { local_id, text } => {

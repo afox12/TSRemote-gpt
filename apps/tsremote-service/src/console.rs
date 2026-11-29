@@ -74,13 +74,31 @@ pub fn run(args: ConsoleArgs, instance: Option<String>) -> anyhow::Result<()> {
     let token = tsremote_platform::security::current_token_info()?;
     validate_restart(&args, token.elevated)?;
     validate_account(&args, &token.user_sid)?;
+    let restart_guard = if args.restart_elevated {
+        let name = format!(
+            r"Global\tsremote-restart-{}",
+            instance.as_deref().unwrap_or("").to_ascii_lowercase()
+        );
+        let descriptor = format!("D:P(A;;GA;;;SY)(A;;0x00100001;;;{})", token.user_sid);
+        Some(tsremote_platform::instance::OperationGuard::acquire(
+            &name,
+            &descriptor,
+            std::time::Duration::from_secs(45),
+        )?)
+    } else {
+        None
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("tsremote-service")
         .build()
         .context("cannot start the async runtime")?;
     let preserved = if args.restart_elevated {
-        runtime.block_on(restart::request(instance.as_deref()))?
+        match runtime.block_on(restart::request(instance.as_deref()))? {
+            restart::Prepared::Reuse => return Ok(()),
+            restart::Prepared::Absent => None,
+            restart::Prepared::Restart(preserved) => Some(*preserved),
+        }
     } else {
         None
     };
@@ -116,6 +134,9 @@ pub fn run(args: ConsoleArgs, instance: Option<String>) -> anyhow::Result<()> {
 
     runtime.block_on(async {
         let daemon = Daemon::start(DaemonOptions::new(RunMode::Console, paths, config)).await?;
+        // The handoff is complete. Later callers can now observe and reuse
+        // this daemon while it continues serving its existing GUI windows.
+        drop(restart_guard);
         eprintln!(
             "TS Remote service running in console mode (device {}). Press Ctrl+C to stop.",
             daemon.device_id().short()

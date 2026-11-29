@@ -94,6 +94,131 @@ fn viewer_frame_rates_are_accepted_by_the_real_encoder_and_decoder() {
 }
 
 #[test]
+fn raising_the_bitrate_preserves_more_detail_in_a_changing_desktop() {
+    let (width, height, fps, count) = (640u32, 360u32, 30u32, 18u32);
+    // Deterministic fine detail, translated between frames. Unlike a smooth
+    // gradient, this catches a rejected bitrate/rate-control setting.
+    let luma = |x: u32, y: u32, step: u32| {
+        let value = (x + step * 7).wrapping_mul(0x45d9f3b) ^ y.wrapping_mul(0x119de1f3);
+        16 + ((value ^ (value >> 13)) % 220) as u8
+    };
+    let mut measurements = Vec::new();
+    for bitrate in [2_000_000, 800_000_000] {
+        let Some((mut encoder, mut decoder)) = codecs(EncoderConfig {
+            width,
+            height,
+            fps,
+            bitrate,
+        }) else {
+            return;
+        };
+        let (mut error, mut samples, mut bytes, mut frames) = (0f64, 0usize, 0usize, 0usize);
+        let mut nv12 = vec![128u8; (width * height * 3 / 2) as usize];
+        for step in 0..count {
+            for y in 0..height {
+                for x in 0..width {
+                    nv12[(y * width + x) as usize] = luma(x, y, step);
+                }
+            }
+            for encoded in encoder
+                .encode(
+                    &nv12,
+                    u64::from(step) * 1_000_000 / u64::from(fps),
+                    step == 0,
+                )
+                .unwrap()
+            {
+                bytes += encoded.data.len();
+                for decoded in decoder.decode(&encoded.data, encoded.timestamp_us).unwrap() {
+                    let source_step =
+                        ((decoded.timestamp_us * u64::from(fps) + 500_000) / 1_000_000) as u32;
+                    assert!(source_step < count);
+                    for y in 0..height {
+                        for x in 0..width {
+                            let delta =
+                                f64::from(decoded.data[y as usize * decoded.stride + x as usize])
+                                    - f64::from(luma(x, y, source_step));
+                            error += delta * delta;
+                            samples += 1;
+                        }
+                    }
+                    frames += 1;
+                }
+            }
+        }
+        assert!(
+            frames >= count as usize - 2,
+            "{bitrate} bit/s decoded only {frames} frames"
+        );
+        let psnr = 10.0 * (255.0 * 255.0 / (error / samples as f64).max(0.0001)).log10();
+        println!("bitrate={bitrate} decoded={frames} bytes={bytes} luma_psnr={psnr:.2}dB");
+        measurements.push(psnr);
+    }
+    assert!(
+        measurements[1] > measurements[0] + 3.0,
+        "raising the upper bitrate lost detail: {measurements:?}"
+    );
+}
+
+#[test]
+fn the_existing_decoder_recovers_from_a_dependency_gap_at_the_next_idr() {
+    let (width, height, fps) = (640u32, 360u32, 30u32);
+    let Some((mut encoder, mut decoder)) = codecs(EncoderConfig {
+        width,
+        height,
+        fps,
+        bitrate: 8_000_000,
+    }) else {
+        return;
+    };
+    let mut nv12 = Vec::new();
+    let (mut before, mut recovered) = (0, 0);
+    for step in 0..24 {
+        let source = synthetic(width, height, step);
+        bgra_to_nv12(&source, width, height, 1, &mut nv12);
+        for encoded in encoder
+            .encode(
+                &nv12,
+                u64::from(step) * 1_000_000 / u64::from(fps),
+                step == 0 || step == 16,
+            )
+            .unwrap()
+        {
+            let encoded_step =
+                ((encoded.timestamp_us * u64::from(fps) + 500_000) / 1_000_000) as u32;
+            if (8..16).contains(&encoded_step) {
+                continue;
+            }
+            if encoded_step == 16 {
+                assert!(encoded.keyframe, "gap recovery must begin with an IDR");
+            }
+            for picture in decoder.decode(&encoded.data, encoded.timestamp_us).unwrap() {
+                let decoded_step =
+                    ((picture.timestamp_us * u64::from(fps) + 500_000) / 1_000_000) as u32;
+                if decoded_step < 8 {
+                    before += 1;
+                }
+                if decoded_step >= 16 {
+                    let mut rgba = Vec::new();
+                    picture.to_rgba(width, height, &mut rgba);
+                    let reference = synthetic(width, height, decoded_step);
+                    assert!(
+                        psnr(&reference, &rgba) > 30.0,
+                        "old references corrupted recovery at frame {decoded_step}"
+                    );
+                    recovered += 1;
+                }
+            }
+        }
+    }
+    assert!(before >= 6);
+    assert!(
+        recovered >= 6,
+        "existing MF decoder failed to recover: {recovered} frames"
+    );
+}
+
+#[test]
 fn synthetic_pictures_survive_encoding_and_decoding() {
     let (width, height) = (640u32, 360u32);
     let config = EncoderConfig {
@@ -203,13 +328,19 @@ fn the_real_desktop_survives_encoding_and_decoding() {
         return;
     };
 
-    // The same picture several times: quality builds up over the first frames.
+    // Feed exactly the same captured pixels for two seconds. CBR can refine
+    // the initial reference image for more than eight frames; a single early
+    // P-frame's size therefore does not describe steady-state idle traffic.
+    // Allow one second to settle, then require a full second of small frames.
     let mut last = None;
     let mut bytes = Vec::new();
-    for step in 0..8u64 {
+    let mut decoded = 0;
+    let count = config.fps * 2;
+    for step in 0..u64::from(count) {
         for encoded in encoder.encode(&nv12, step * 33_333, false).unwrap() {
             bytes.push(encoded.data.len());
             for picture in decoder.decode(&encoded.data, encoded.timestamp_us).unwrap() {
+                decoded += 1;
                 last = Some(picture);
             }
         }
@@ -259,8 +390,15 @@ fn the_real_desktop_survives_encoding_and_decoding() {
         "the key frame is not compressed: {} bytes",
         bytes[0]
     );
-    // An unchanged desktop costs almost nothing after the first frames.
-    assert!(*bytes.last().unwrap() < bytes[0] / 4, "{bytes:?}");
+    assert!(
+        decoded >= count - 2,
+        "only {decoded}/{count} frames decoded"
+    );
+    let settled = &bytes[bytes.len() - config.fps as usize..];
+    assert!(
+        settled.iter().all(|size| *size < bytes[0] / 4),
+        "unchanged desktop did not stay compressed after settling: {bytes:?}"
+    );
 }
 
 #[test]

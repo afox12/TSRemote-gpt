@@ -1,88 +1,116 @@
-<#
-.SYNOPSIS
-    Installs the pinned, signed open-source virtual display driver used by TS Remote.
-
-.DESCRIPTION
-    TS Remote cannot create a Windows display from a user-mode process. This
-    helper downloads the x64 driver-only package from the Virtual Display Driver
-    project, verifies its SHA-256 digest, verifies the catalog signature, and
-    installs it with pnputil. Driver installation is deliberately a separate,
-    elevated action because Windows treats display drivers as machine-wide code.
-
-    The driver is left installed when TS Remote is removed. Use Windows Device
-    Manager or pnputil to remove it after confirming that no other application
-    uses the virtual display.
-
-.PARAMETER SourceZip
-    Use a previously downloaded driver-only ZIP instead of downloading it.
-
-.PARAMETER DriverRoot
-    Temporary extraction directory. It is removed after a successful install.
-#>
+<# Pinned signed VirtualDrivers 25.7.23; register the ROOT device as well as its INF. #>
 [CmdletBinding()]
-param(
-    [string]$SourceZip,
-    [string]$DriverRoot = (Join-Path $env:TEMP 'TSRemote-VirtualDisplayDriver-25.7.23')
-)
-
+param([string]$SourceZip, [string]$DriverRoot, [string]$ResultPath)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-
-if (-not [Environment]::Is64BitOperatingSystem) {
-    throw 'The bundled driver installer supports 64-bit Windows only.'
-}
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = [Security.Principal.WindowsPrincipal]::new($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    throw 'Installing a virtual display driver requires an elevated PowerShell.'
-}
-
-# Release 25.7.23, x64 driver-only package. Keep this pin and digest together;
-# changing either requires a reviewed update of this script and its license note.
-$download = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip'
-$expectedSha256 = 'E24210692B442B39AF763536330CE78B423F19342B7A7792C26DE3944E418B3A'
-$tempZip = Join-Path ([IO.Path]::GetTempPath()) 'tsremote-virtual-display-driver-25.7.23.zip'
-
+$ownedTemp = $null
+$installMutex = $null
+$ownsInstall = $false
 try {
-    $providedSource = -not [string]::IsNullOrWhiteSpace($SourceZip)
-    if (-not $providedSource) {
-        Write-Host 'Downloading the signed virtual display driver package...'
-        Invoke-WebRequest -Uri $download -OutFile $tempZip
-        $SourceZip = $tempZip
+    if (-not [Environment]::Is64BitProcess) { throw '64-bit Windows PowerShell is required.' }
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator permission is required on the computer receiving the driver.' }
+    # Keep ownership in the elevated installer, so a timed-out GUI cannot start
+    # a second driver update while the first installer is still running.
+    $security = [Security.AccessControl.MutexSecurity]::new()
+    foreach ($sid in @('S-1-5-18','S-1-5-32-544')) {
+        $identity = [Security.Principal.SecurityIdentifier]::new($sid)
+        $security.AddAccessRule([Security.AccessControl.MutexAccessRule]::new($identity,[Security.AccessControl.MutexRights]::FullControl,[Security.AccessControl.AccessControlType]::Allow))
     }
-    if (-not (Test-Path -LiteralPath $SourceZip -PathType Leaf)) {
-        throw "Driver package was not found: $SourceZip"
+    $created = $false
+    $installMutex = [Threading.Mutex]::new($false,'Global\TSRemote-VirtualDisplayInstall',[ref]$created,$security)
+    try { $ownsInstall = $installMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsInstall = $true }
+    if (-not $ownsInstall) { throw 'Another virtual display installation is still running on this computer. Wait for it to finish before retrying.' }
+    $ownedTemp = Join-Path ([IO.Path]::GetTempPath()) ('TSRemote-VDD-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $ownedTemp | Out-Null
+    if ([string]::IsNullOrWhiteSpace($SourceZip)) {
+        $SourceZip = Join-Path $ownedTemp 'driver.zip'
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip' -OutFile $SourceZip
     }
-    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourceZip).Hash.ToUpperInvariant()
-    if ($actual -ne $expectedSha256) {
-        throw "Driver package SHA-256 mismatch. Expected $expectedSha256, got $actual."
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $SourceZip).Hash -ne 'E24210692B442B39AF763536330CE78B423F19342B7A7792C26DE3944E418B3A') { throw 'Driver package SHA-256 verification failed.' }
+    # Never remove a caller-supplied directory; only extract inside our unique directory.
+    $extract = Join-Path $ownedTemp 'driver'
+    Expand-Archive -LiteralPath $SourceZip -DestinationPath $extract
+    $inf = Join-Path $extract 'VirtualDisplayDriver\MttVDD.inf'
+    $cat = Join-Path $extract 'VirtualDisplayDriver\mttvdd.cat'
+    if ((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid') { throw 'Windows cannot validate the driver catalog signature; no device was created.' }
+    # VDD reads VDDPATH, not the INF extraction directory. Preserve existing settings.
+    $key = 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver'
+    $existing = Get-ItemProperty -LiteralPath $key -Name VDDPATH -ErrorAction SilentlyContinue
+    $settingsDir = if ($existing -and $existing.VDDPATH) { [string]$existing.VDDPATH } else {
+        $legacy = Join-Path $env:SystemDrive 'VirtualDisplayDriver'
+        if (Test-Path -LiteralPath (Join-Path $legacy 'vdd_settings.xml')) { $legacy } else { Join-Path $env:ProgramData 'TSRemote\VirtualDisplayDriver' }
     }
-
-    if (Test-Path -LiteralPath $DriverRoot) {
-        Remove-Item -LiteralPath $DriverRoot -Recurse -Force
+    New-Item -ItemType Directory -Path $settingsDir -Force | Out-Null
+    $settings = Join-Path $settingsDir 'vdd_settings.xml'
+    if (-not (Test-Path -LiteralPath $settings)) {
+        $sizes = @(@(800,600),@(1280,720),@(1280,800),@(1366,768),@(1600,900),@(1920,1080),@(1920,1200),@(2560,1440),@(2560,1600),@(2880,1800),@(3200,1800),@(3840,2160),@(3840,2400))
+        $modes = ($sizes | ForEach-Object { '<resolution><width>'+$_[0]+'</width><height>'+$_[1]+'</height><refresh_rate>60</refresh_rate></resolution>' }) -join ''
+        $xml = '<?xml version="1.0" encoding="utf-8"?><vdd_settings><monitors><count>1</count></monitors><gpu><friendlyname>default</friendlyname></gpu><global><g_refresh_rate>30</g_refresh_rate><g_refresh_rate>60</g_refresh_rate><g_refresh_rate>90</g_refresh_rate><g_refresh_rate>120</g_refresh_rate><g_refresh_rate>144</g_refresh_rate></global><resolutions>'+$modes+'</resolutions><options><CustomEdid>false</CustomEdid><HardwareCursor>true</HardwareCursor><SDR10bit>false</SDR10bit><HDRPlus>false</HDRPlus><logging>false</logging><debuglogging>false</debuglogging></options></vdd_settings>'
+        [IO.File]::WriteAllText($settings, $xml, [Text.UTF8Encoding]::new($false))
     }
-    New-Item -ItemType Directory -Path $DriverRoot | Out-Null
-    Expand-Archive -LiteralPath $SourceZip -DestinationPath $DriverRoot -Force
-    $inf = Get-ChildItem -LiteralPath $DriverRoot -Filter '*.inf' -File -Recurse | Select-Object -First 1
-    $cat = Get-ChildItem -LiteralPath $DriverRoot -Filter '*.cat' -File -Recurse | Select-Object -First 1
-    if ($null -eq $inf -or $null -eq $cat) {
-        throw 'The package does not contain a driver INF and catalog.'
-    }
-    $signature = Get-AuthenticodeSignature -LiteralPath $cat.FullName
-    if ($signature.Status -ne 'Valid') {
-        throw "The driver catalog signature is not valid: $($signature.Status)."
-    }
-    & pnputil.exe /add-driver $inf.FullName /install
-    if ($LASTEXITCODE -ne 0) {
-        throw "pnputil failed with exit code $LASTEXITCODE."
-    }
-    Write-Host 'Virtual display driver installed. Start or reconnect TS Remote and select it in Display settings.' -ForegroundColor Green
+    New-Item -Path $key -Force | Out-Null
+    New-ItemProperty -LiteralPath $key -Name VDDPATH -Value $settingsDir -PropertyType String -Force | Out-Null
+    # pnputil /add-driver does not create a root-enumerated device. Use SetupAPI,
+    # equivalent to the upstream nefcon install command, without an extra installer.
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class TSRemoteVddSetup {
+ [StructLayout(LayoutKind.Sequential)] public struct Device { public uint cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }
+ [DllImport("setupapi.dll",SetLastError=true)] static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid g,IntPtr parent);
+ [DllImport("setupapi.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool SetupDiCreateDeviceInfoW(IntPtr list,string name,ref Guid g,string description,IntPtr parent,uint flags,ref Device data);
+ [DllImport("setupapi.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr list,ref Device data,uint property,byte[] value,uint size);
+ [DllImport("setupapi.dll",SetLastError=true)] static extern bool SetupDiCallClassInstaller(uint function,IntPtr list,ref Device data);
+ [DllImport("setupapi.dll",SetLastError=true)] static extern bool SetupDiDestroyDeviceInfoList(IntPtr list);
+ [DllImport("newdev.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr parent,string hardwareId,string inf,uint flags,out bool reboot);
+ static void Check(bool ok) { if(!ok) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+ public static bool Install(string inf,bool create) {
+  Guid g=new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
+  IntPtr list=SetupDiCreateDeviceInfoList(ref g,IntPtr.Zero);
+  if(list==new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+  Device d=new Device(); d.cbSize=(uint)Marshal.SizeOf(typeof(Device)); bool registered=false;
+  try {
+   if(create) {
+    Check(SetupDiCreateDeviceInfoW(list,"MttVDD",ref g,"TS Remote Virtual Display",IntPtr.Zero,1,ref d));
+    byte[] id=System.Text.Encoding.Unicode.GetBytes("Root\\MttVDD\0\0");
+    Check(SetupDiSetDeviceRegistryPropertyW(list,ref d,1,id,(uint)id.Length));
+    Check(SetupDiCallClassInstaller(0x19,list,ref d)); registered=true;
+   }
+   bool reboot; Check(UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero,"Root\\MttVDD",inf,1,out reboot));
+   return reboot;
+  } catch { if(registered) SetupDiCallClassInstaller(5,list,ref d); throw; }
+  finally { SetupDiDestroyDeviceInfoList(list); }
+ }
 }
-finally {
-    if (Test-Path -LiteralPath $DriverRoot) {
-        Remove-Item -LiteralPath $DriverRoot -Recurse -Force -ErrorAction SilentlyContinue
+'@
+    # Existing installs may have ROOT\DISPLAY instance names. Match their
+    # hardware ID, not the generated instance path, to avoid duplicate devices.
+    $present = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | Where-Object { $_.HardwareID -contains 'Root\MttVDD' })
+    $reboot = [TSRemoteVddSetup]::Install($inf, $present.Count -eq 0)
+    foreach ($oldDevice in $present) {
+        & "$env:WINDIR\System32\pnputil.exe" /enable-device $oldDevice.PNPDeviceID | Out-Null
     }
-    if (-not $providedSource -and (Test-Path -LiteralPath $tempZip)) {
-        Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
+    & "$env:WINDIR\System32\pnputil.exe" /scan-devices | Out-Null
+    $device = $null
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        $device = Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | Where-Object { $_.HardwareID -contains 'Root\MttVDD' -and $_.ConfigManagerErrorCode -eq 0 } | Select-Object -First 1
+        if ($device) { break }
+        Start-Sleep -Milliseconds 500
     }
+    if (-not $device -and -not $reboot) { throw 'Driver staged but the virtual display device did not start. Check Device Manager; a reboot may be required.' }
+    $message = if ($reboot) { 'Virtual display driver installed; Windows requires a reboot before it can be used.' } else { 'Virtual display device is installed and running. Refresh the remote screen list to select it.' }
+    if ($ResultPath) { [IO.File]::WriteAllText($ResultPath,$message,[Text.UTF8Encoding]::new($false)) }
+    Write-Output $message
+    exit 0
+} catch {
+    $message = $_.Exception.Message
+    if ($ResultPath) { [IO.File]::WriteAllText($ResultPath,$message,[Text.UTF8Encoding]::new($false)) }
+    Write-Error $message -ErrorAction Continue
+    exit 1
+} finally {
+    if ($ownedTemp -and (Test-Path -LiteralPath $ownedTemp)) { Remove-Item -LiteralPath $ownedTemp -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($ownsInstall) { $installMutex.ReleaseMutex() }
+    if ($installMutex) { $installMutex.Dispose() }
 }

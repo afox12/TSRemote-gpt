@@ -78,6 +78,14 @@ pub(super) unsafe fn bgra_to_nv12(
             for x in (0..ow as usize).step_by(8) {
                 let length = (ow as usize - x).min(8);
                 let sample = |row: usize| -> Rgb {
+                    if factor == Some(1) && length == 8 {
+                        // Original-size frames are contiguous BGRA. Gathering
+                        // eight separate indexed pixels here costs much more
+                        // than one unaligned vector load on a 4K desktop.
+                        return channels(_mm256_loadu_si256(
+                            source.as_ptr().add((row * width as usize + x) * 4).cast(),
+                        ));
+                    }
                     if let Some(factor) = factor {
                         let (mut r, mut g, mut b) = (zero, zero, zero);
                         for dy in 0..factor {

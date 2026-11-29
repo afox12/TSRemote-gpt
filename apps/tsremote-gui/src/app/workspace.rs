@@ -18,6 +18,19 @@ fn target_index<'a>(mut targets: impl Iterator<Item = &'a str>, target: &str) ->
 }
 
 impl App {
+    pub(super) fn maintain_remote_workspace_activity(&mut self, ctx: &egui::Context) {
+        let id = egui::ViewportId::from_hash_of("tsremote-remote-workspace");
+        let viewport = ctx.input(|input| input.raw.viewports.get(&id).cloned());
+        if let Some(viewport) = viewport
+            && let Some(workspace) = &mut self.remote_workspace
+            && let Some(tab) = workspace.tabs.get_mut(workspace.active)
+        {
+            // The root may be hidden while this native viewer is focused.
+            // Use this viewer's own state rather than the main window's.
+            tab.app.maintain_viewport_activity(&viewport);
+        }
+    }
+
     pub(super) fn open_remote_workspace(&mut self, ctx: &egui::Context, target: String) {
         if ctx.embed_viewports() {
             if let Err(error) = crate::local::open_remote_window(self.instance.as_deref(), &target)
@@ -203,6 +216,79 @@ impl RemoteWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_root_keeps_a_focused_remote_viewer_and_suspends_it_when_minimized() {
+        use tsremote_protocol::input::InputEvent;
+        use tsremote_protocol::message::MicrophoneCommand;
+
+        let (root_backend, _) = Backend::for_ui_test(Default::default());
+        let mut root = App::new(root_backend, None, None, Preferences::default());
+        let (backend, mut receive) = Backend::for_ui_test(Default::default());
+        let mut child = App::new(backend, None, None, Preferences::default());
+        child.viewed = Some(9);
+        child.microphone_requested = true;
+        let event = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = child.mapper.translate(&[event], egui::Rect::EVERYTHING);
+        root.remote_workspace = Some(RemoteWorkspace {
+            tabs: vec![RemoteTab {
+                target: "node-a".into(),
+                app: child,
+            }],
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let id = egui::ViewportId::from_hash_of("tsremote-remote-workspace");
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .minimized = Some(true);
+        input.viewports.insert(
+            id,
+            egui::ViewportInfo {
+                minimized: Some(false),
+                occluded: Some(false),
+                focused: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(&mut root, ctx, &mut frame));
+        assert_eq!(
+            receive(),
+            None,
+            "hidden main window interrupted its focused remote viewer"
+        );
+        input.viewports.get_mut(&id).unwrap().minimized = Some(true);
+        let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(&mut root, ctx, &mut frame));
+        assert_eq!(
+            receive(),
+            Some(Command::Input {
+                local_id: 9,
+                events: vec![InputEvent::Key {
+                    vk: 0x41,
+                    down: false
+                }]
+            })
+        );
+        assert_eq!(
+            receive(),
+            Some(Command::ConfigureMicrophone {
+                local_id: 9,
+                command: MicrophoneCommand::Stop
+            })
+        );
+        assert_eq!(receive(), None);
+    }
+
     #[test]
     fn opening_a_known_device_selects_its_existing_tab() {
         assert_eq!(

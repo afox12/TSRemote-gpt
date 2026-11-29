@@ -73,14 +73,15 @@ and QUIC, written in Rust. One program, `tsremote.exe`.
   awake by default and release that request
   when viewing ends. Display mode changes are temporary and restored when
   the session stops or disconnects. See the
-  [0.2.7 regression guide](docs/TESTING_0.2.7.zh-CN.md) for verification and
+  [0.2.9 regression guide](docs/TESTING_0.2.9.zh-CN.md) for verification and
   recovery scenarios.
-  To add an exact-size screen when the physical driver has no matching mode,
-  run installer/scripts/install-virtual-display.ps1 from an elevated
-  PowerShell. It installs the pinned, signed open-source virtual display
-  driver; reconnect TS Remote afterwards and select the new screen in the
-  display list. The driver is an optional Windows component and remains after
-  TS Remote is uninstalled.
+  The home page can install the embedded, signed virtual display driver on
+  this computer. The remote display menu sends installation to the computer
+  being controlled instead; that computer needs an administrator background
+  or a local administrator can install from its home page. Installation
+  registers the display device and refreshes the list. Select that screen
+  and adjust one of its supported modes. The driver remains installed after
+  viewing ends or TS Remote is uninstalled.
 * **More than one control window**: **新窗口控制** opens another viewer so
   different devices can be controlled at the same time. Windows for the same
   remote session share its video stream and remote display/quality settings;
@@ -137,9 +138,9 @@ background is installed, it requests local Windows administrator approval,
 installs the service and starts it. A compatible running background is reused:
 updating only the interface does not require replacing or restarting it. The
 minimum background version is maintained separately from the application
-version; it is 0.2.7 for this release because its protocol and cleanup changes
-require the updated background. Future interface-only builds can keep that
-minimum. An older background is updated after approval; a newer compatible
+version; it is 0.2.9 for this release because virtual-display installation and
+video recovery require the updated background. Future interface-only builds
+can keep that minimum. An older background is updated after approval; a newer compatible
 one is never downgraded. Starting a stopped service or explicitly changing
 background/data source may still require administrator approval and interrupt
 connections. The home sidebar shows the window and background versions
@@ -181,7 +182,7 @@ Windows service available.
 
 ## Connect and authorize devices
 
-Run TS Remote 0.2.8 on both computers, keep both in the Tailscale network,
+Run TS Remote 0.2.9 on both computers, keep both in the Tailscale network,
 select the remote device and choose **进入桌面**. No pairing code is required.
 New current tailnet peers are allowed to control this computer by default.
 Use **设备授权** or the device-detail switch on the computer being controlled
@@ -266,7 +267,7 @@ removes only the service and its firewall rule, retaining program and data.
 | "TS Remote is not running on this computer" | choose **Start TS Remote** in the window |
 | Listener "NOT listening" | Tailscale is stopped or logged out; the listener returns by itself when Tailscale runs |
 | "no answer from ...:49321" | TS Remote is not running on the other device, or its firewall blocks inbound UDP (install with the firewall checkbox) |
-| "not paired" or direct authorization unsupported | update both background processes to 0.2.8; the normal interface requires no pairing code |
+| "not paired" or direct authorization unsupported | update both background processes to 0.2.9; the normal interface requires no pairing code |
 | "permission_denied" | on the controlled PC, enable this controller in **设备授权**; rediscovery does not restore a previously removed device's permission |
 | "tailscale_identity" | the current Tailscale node, address or remembered application key does not match; check both devices and their selected data sources |
 | Device shown offline | check `tailscale status` on that device |

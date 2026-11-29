@@ -1,8 +1,14 @@
-# TSRP - Tailscale Remote Protocol, version 1.3
+# TSRP - Tailscale Remote Protocol, version 1.4
 
 TSRP is the application protocol two TS Remote devices speak over QUIC. This
 document matches `crates/tsremote-protocol`; the golden vectors in
 `tests/protocol/wire_format.rs` pin the encoding.
+
+TSRP 1.4 adds `VirtualDisplayInstall` (0x010A) and its asynchronous result
+(0x010B), gated by the negotiated `virtual-display-install` capability
+(bit 19). Only a viewer with active screen and input permissions can ask
+the controlled host to install its embedded driver. The receiving host
+requires an administrator background; it never displays UAC in session 0.
 
 TSRP 1.3 adds direct Tailscale authorization (`tailnet-auth`, capability bit
 17). In normal tailnet mode both peers verify each other's current stable
@@ -115,6 +121,8 @@ over after the body are an error.
 | 0x0101 | VideoPacket | sharer → viewer, on the picture stream | 1 000 064 B (picture ≤ 1 000 000 B) |
 | 0x0102 | VideoStop | both | 4 KiB |
 | 0x0103 | ScreenInfo | sharer → viewer | 4 KiB (≤ 16 displays) |
+| 0x010A | VirtualDisplayInstall | viewer → sharer | 4 KiB (empty body) |
+| 0x010B | VirtualDisplayInstallResult | sharer → viewer | 4 KiB |
 | 0x0110 | InputEvents | viewer → sharer | 64 KiB (≤ 64 events) |
 | 0x0120 | AudioRequest | viewer → sharer | 4 KiB |
 | 0x0130 | Clipboard | both, between viewer and sharer | 256 KiB + 16 B |
