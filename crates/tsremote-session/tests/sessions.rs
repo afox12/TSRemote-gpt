@@ -592,22 +592,32 @@ async fn direct_tailnet_auth_needs_no_code_and_refuses_a_replaced_remote_key() {
         a.manager.sessions().is_empty()
     })
     .await;
-    // Same stable Tailscale node, different application key: the first TLS
-    // identity remains pinned even when no expected key was provided by the caller.
+    // Same stable Tailscale node, different application key. Owner's decision,
+    // 2026-11-29: connect directly and re-record the key instead of refusing
+    // it. The node was verified with Tailscale, and the allow/deny decision is
+    // kept per node, so one record replaces the other.
     let replacement = Node::start_with(strict_a, at_a);
-    let error = b
+    let replaced = b
         .manager
         .connect(ConnectRequest {
             node: Some(node("nA")),
             ..b.request(replacement.addr, None)
         })
         .await
-        .unwrap_err();
-    assert_eq!(error.kind, FailureKind::TailscaleIdentity);
+        .expect("a device that changed its key connects without pairing");
     assert_eq!(
-        b.trust.get(&a.id()).unwrap().tailscale_node_id.as_deref(),
+        b.trust
+            .get(&replacement.id())
+            .unwrap()
+            .tailscale_node_id
+            .as_deref(),
         Some("nA")
     );
+    assert!(
+        b.trust.get(&a.id()).is_none(),
+        "the previous application key is replaced by the current one"
+    );
+    b.manager.close(replaced.local_id).await.unwrap();
     at_b.0
         .lock()
         .unwrap()

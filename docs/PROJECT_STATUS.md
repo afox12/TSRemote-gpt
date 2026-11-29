@@ -561,12 +561,12 @@ Implemented from the owner's report:
 | GUI tests | PASS | 107 passed, including `following_one_monitor_never_changes_another` and `a_virtual_monitor_without_the_size_asks_the_driver_to_add_it` |
 | Other suites | PASS | protocol 62, platform 85 (1 ignored), service, agent, audio, capture, codec, session, network |
 | Real desktop codec test | FAILED (environment) | `the_real_desktop_survives_encoding_and_decoding` on this machine's live 4K desktop; unchanged by this round and not weakened |
-| Release and ZIP | PASS | x64 EXE 24,616,448 bytes; 14 files verified against the manifest, including `TESTING_0.2.12.zh-CN.md` (rebuilt after the follow-up) |
+| Release and ZIP | PASS | x64 EXE 24,619,520 bytes; 14 files verified against the manifest, including `TESTING_0.2.12.zh-CN.md` (rebuilt after the follow-up) |
 | Real driver add/remove/ensure-mode | PENDING_TEST | No VDD on this machine; the script paths were never executed against a real adapter |
 | Two-machine keyboard/clipboard/fullscreen | PENDING_TEST | Needs a person and two computers |
 
 Local package: `dist/TSRemote-0.2.12-x64.zip`. ZIP SHA-256:
-`759cfa03927e95d25ffc2779f5b8e617a671a928073923806b9b6033042c9325`.
+`95964ca00b53fbeb714578e02ee8a99d658a289a0bd0e772147320cbea58f2d0`.
 
 ### 13.1 Owner follow-up (same day)
 
@@ -587,6 +587,21 @@ Local package: `dist/TSRemote-0.2.12-x64.zip`. ZIP SHA-256:
   `tsremote.exe connect --pair <code> <device>`), because a peer that changed
   its data directory, was reinstalled or switched data source has a new device
   key that no longer matches the pin.
+
+### 13.2 Owner follow-up: connect directly, no key check
+
+The owner asked to remove the pairing requirement and the application-key
+check. Outgoing connections no longer pass a pinned device id
+(`targets::resolve` returns `expected: None`), and `TrustStore::remember_tailnet`
+now accepts a device whose key changed on the same verified Tailscale node: the
+stale record is replaced, the node's allow/deny decision is kept, and the
+permissions of the node's previous record are inherited by the new key.
+TLS mutual authentication, Tailscale `whois` node verification and per-node
+deny decisions are unchanged; a key that appears under a different node is
+still refused. The two tests that encoded the old pinning rule were rewritten
+to the new specification (not weakened):
+`a_changed_key_on_the_same_node_is_accepted_and_replaces_the_record` and
+`direct_tailnet_auth_needs_no_code_and_refuses_a_replaced_remote_key`.
 
 **Deferred, with reason:** "仅使用虚拟屏" still only changes the capture target.
 Turning the physical displays off and back on needs `SetDisplayConfig` with a

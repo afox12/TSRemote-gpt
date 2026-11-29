@@ -219,30 +219,20 @@ impl TrustStore {
         })
     }
 
-    /// Verify a TLS key against its stable node and remember the first key.
-    /// Node identity has already been independently checked with Tailscale.
-    /// This never changes an explicit allow/deny decision.
+    /// Records the application key a verified Tailscale node presented.
+    ///
+    /// Node identity has already been independently checked with Tailscale
+    /// (`whois`), and the allow/deny decision is stored per node, not per key.
+    /// Owner's decision, 2026-11-29: a device that changed its application key
+    /// (reinstall, other data directory, another data source) is accepted
+    /// directly instead of being refused, so pairing is not needed. A previous
+    /// record for the same node is replaced, and an explicit denial keeps
+    /// applying because it is keyed by the node.
     pub fn remember_tailnet(&self, device: TrustedDevice) -> Result<()> {
         let node = device.tailscale_node_id.as_deref().ok_or_else(|| {
             SecurityError::Storage("verified Tailscale node is required".to_owned())
         })?;
         let mut state = self.write();
-        if let Some(policy) = state.tailnet_nodes.get(node)
-            && policy
-                .pinned_device
-                .is_some_and(|id| id != device.device_id)
-        {
-            return Err(SecurityError::Storage(
-                "the Tailscale device's application key changed".to_owned(),
-            ));
-        }
-        if state.values().any(|known| {
-            known.tailscale_node_id.as_deref() == Some(node) && known.device_id != device.device_id
-        }) {
-            return Err(SecurityError::Storage(
-                "the Tailscale device's application key changed".to_owned(),
-            ));
-        }
         if state
             .get(&device.device_id)
             .and_then(|d| d.tailscale_node_id.as_deref())
@@ -253,6 +243,18 @@ impl TrustStore {
             ));
         }
         let before = state.clone();
+        // One record per node: the key it uses now replaces a stale one.
+        let stale: Vec<_> = state
+            .values()
+            .filter(|known| {
+                known.tailscale_node_id.as_deref() == Some(node)
+                    && known.device_id != device.device_id
+            })
+            .map(|known| known.device_id)
+            .collect();
+        for old in stale {
+            state.remove(&old);
+        }
         let allowed = state.tailnet_nodes.get(node).is_none_or(|p| p.allowed);
         state.tailnet_nodes.insert(
             node.to_owned(),
@@ -551,17 +553,34 @@ mod tests {
     }
 
     #[test]
-    fn tailnet_pins_both_directions_and_rejects_changed_keys() {
+    fn a_changed_key_on_the_same_node_is_accepted_and_replaces_the_record() {
+        // Owner's decision, 2026-11-29: a device that changed its application
+        // key connects directly instead of failing an identity check. The
+        // node keeps its allow/deny decision and ends up with one record.
         let store = TrustStore::in_memory();
         let known = device(1, "controller");
         store.remember_tailnet(known.clone()).unwrap();
         let mut changed_key = device(2, "controller");
         changed_key.tailscale_node_id = known.tailscale_node_id.clone();
-        assert!(store.remember_tailnet(changed_key).is_err());
-        let mut changed_node = known.clone();
-        changed_node.tailscale_node_id = Some("nOTHER".into());
-        assert!(store.remember_tailnet(changed_node).is_err());
-        assert_eq!(store.get(&known.device_id), Some(known));
+        store.remember_tailnet(changed_key.clone()).unwrap();
+        assert_eq!(store.get(&changed_key.device_id), Some(changed_key.clone()));
+        assert_eq!(store.get(&known.device_id), None, "the stale key is gone");
+        assert_eq!(store.len(), 1);
+        assert!(store.tailnet_allowed(changed_key.tailscale_node_id.as_deref().unwrap()));
+
+        // A denial follows the node, so the new key stays denied.
+        store
+            .set_tailnet_allowed(changed_key.tailscale_node_id.as_deref().unwrap(), false)
+            .unwrap();
+        let mut third_key = device(3, "controller");
+        third_key.tailscale_node_id = changed_key.tailscale_node_id.clone();
+        store.remember_tailnet(third_key.clone()).unwrap();
+        assert!(!store.tailnet_allowed(third_key.tailscale_node_id.as_deref().unwrap()));
+
+        // A key that moves to another node is still refused.
+        let mut moved = third_key.clone();
+        moved.tailscale_node_id = Some("nOTHER".into());
+        assert!(store.remember_tailnet(moved).is_err());
     }
 
     #[test]

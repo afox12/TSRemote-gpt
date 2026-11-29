@@ -166,7 +166,14 @@ fn remember_tailnet(
     peer: &PeerDescriptor,
     node: &NodeInfo,
 ) -> Result<(), SessionError> {
-    let previous = trust.get(&peer.device_id);
+    // A device that changed its application key has no record under the new
+    // id; its permissions follow the Tailscale node it was paired through.
+    let previous = trust.get(&peer.device_id).or_else(|| {
+        trust
+            .list()
+            .into_iter()
+            .find(|d| d.tailscale_node_id.as_deref() == Some(node.stable_id.as_str()))
+    });
     trust
         .remember_tailnet(TrustedDevice {
             device_id: peer.device_id,

@@ -155,7 +155,7 @@ impl From<NetworkError> for SessionError {
                 return Self::new(
                     FailureKind::IdentityMismatch,
                     format!(
-                        "{error}。对方设备身份与本机记录不一致（对方可能更换了数据目录、重装或切换了数据来源）。恢复方法：在对方运行 tsremote.exe pair 取得配对码，再在本机执行 tsremote.exe connect --pair <配对码> <对方设备名>。"
+                        "{error}。对方没有提供有效的 TS Remote 设备证书；请确认对方运行的是 TS Remote 且两端版本一致。"
                     ),
                 );
             }

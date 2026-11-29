@@ -34,10 +34,15 @@ tasks. Update it before you finish.
    verification, no wildcard listener, no plaintext secrets, no bypass of
    authorization, secrets never in logs. **Owner's change, 2026-11-29:**
    normal tailnet connections do not require pairing. Verify current peer
-   membership with fresh Tailscale status and whois, pin each application key
-   to its stable node, and enforce persistent per-node allow/deny decisions.
-   New nodes default to allowed; removed/denied nodes must stay denied through
-   rediscovery and restart. Legacy denied grants remain denied on migration.
+   membership with fresh Tailscale status and whois, and enforce persistent
+   per-node allow/deny decisions. New nodes default to allowed; removed/denied
+   nodes must stay denied through rediscovery and restart. Legacy denied grants
+   remain denied on migration. **Owner's change, 2026-11-29 (later):** do not
+   pin the peer's application key and never refuse a device whose key changed
+   (reinstall, other data directory, other data source) - connect directly,
+   re-record the key for that verified node, and keep the node's allow/deny
+   decision and permissions. Mutual TLS and Tailscale node verification stay
+   mandatory.
 4. **Protect the owner's system.** Ask before anything that needs
    administrator rights or changes the system: installing a service,
    firewall rules, drivers, Tailscale configuration. Never disable the

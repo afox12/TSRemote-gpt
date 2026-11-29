@@ -195,13 +195,6 @@ pub(crate) async fn resolve(shared: &Shared, target: &str) -> Result<ResolvedTar
         unavailable("this device has no Tailscale address of the same family as the target")
     })?;
 
-    let bound: Vec<DeviceId> = shared
-        .trust
-        .list()
-        .into_iter()
-        .filter(|d| d.tailscale_node_id.as_deref() == Some(device.stable_id.as_str()))
-        .map(|d| d.device_id)
-        .collect();
     let remote_port = explicit.map_or(port, |a| a.port());
 
     Ok(ResolvedTarget {
@@ -211,11 +204,13 @@ pub(crate) async fn resolve(shared: &Shared, target: &str) -> Result<ResolvedTar
             stable_id: device.stable_id.clone(),
             name: device.name.clone(),
         }),
-        expected: if bound.len() == 1 {
-            Some(bound[0])
-        } else {
-            None
-        },
+        // Owner's decision, 2026-11-29: connect directly, without pinning the
+        // peer's application key. The peer is still mutually authenticated by
+        // TLS, its node is verified with Tailscale whois, and the allow/deny
+        // decision is enforced per node. A device that changed its key (new
+        // data directory, reinstall, another data source) therefore connects
+        // instead of failing with an identity mismatch.
+        expected: None,
         display: device.name.clone(),
         resolver: Some(Arc::new(NodeResolver {
             tailscale: shared.tailscale.clone(),
