@@ -100,7 +100,7 @@ impl App {
         let Some((width, height)) = self.host_primary_size(viewing.local_id) else {
             self.backend.notify(
                 false,
-                "还没有被控端显示屏信息，无法把虚拟屏调整为被控端分辨率。",
+                "被控端没有报告物理显示屏，无法把虚拟屏调整为被控端分辨率。",
             );
             return true;
         };

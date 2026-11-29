@@ -500,14 +500,14 @@ Implemented:
 | Virtual-follow tests | PASS | `a_virtual_monitor_takes_the_controlled_computers_resolution` (sends `DesktopConfigure` with the host size), `a_new_virtual_monitor_waits_for_the_next_topology_report` |
 | Keyboard and agent tests | PASS | `windows_chords_reach_the_remote_desktop_and_never_the_local_shell`, `the_fullscreen_chord_stays_local_and_plain_f_still_reaches_the_remote`, `losing_the_foreground_pauses_capture_without_latching_the_f8_disarm`, `a_contended_clipboard_drops_only_the_paste_trigger_of_one_batch` |
 | Workspace tests | 2 FAILED (environment) | 103 GUI and every other suite pass. `tsremote-codec --test roundtrip the_real_desktop_survives_encoding_and_decoding` fails on this machine's live 4K desktop: idle P-frames settle at ~20 KB against the test's 25 %-of-IDR bound, which the same test met earlier in this session on a plainer desktop. `tsremote-input injecting_a_pointer_move_reaches_windows` fails while the physical pointer is being moved and passes when it is still. Codec, capture and input sources were not changed by this build; the tests were not weakened |
-| Release and ZIP | PASS | x64 EXE 24,450,048 bytes; 13 files verified against the manifest (the new monitor-count script included); packaged EXE matches the release output |
+| Release and ZIP | PASS | x64 EXE 24,450,048 bytes; 14 files verified against the manifest (the monitor-count script and the 0.2.11 testing guide included); packaged EXE matches the release output |
 | Extracted-package startup | PASS | Packaged console service reports 0.2.11, loopback listener up, clean `shutdown` |
 | Real driver monitor-count change | PENDING_TEST | The virtual display driver is not installed on this machine and changing a display topology needs the owner's consent. The script's edit and adapter restart have never run against a real installed VDD |
 | Physical keyboard/fullscreen acceptance | PENDING_TEST | Needs two machines and a person: Win+V, Ctrl+C/V, Ctrl+Alt+F and the taskbar-free fullscreen |
 | Virtual monitor at the host resolution | PENDING_TEST | The window-side request is covered by tests; applying it to a real virtual adapter was never seen because no VDD is installed here. A host size the driver does not advertise falls back to the closest mode |
 
 Local package: `dist/TSRemote-0.2.11-x64.zip`. ZIP SHA-256:
-`4351b98444d7982e4d5a139915810a38e957bdc9ab7855232370f029d8f4153e`.
+`4cdff160c45faf3307e1dbe17c12820a93a6b7a963485aafe5d6abac71baac4a`.
 
 **Decision:** creating or removing a monitor is executed by the background, not
 by the desktop agent, because only LocalSystem may restart a display device;
