@@ -41,6 +41,14 @@ fn monitors_source(action: &str, result: &str) -> String {
     )
 }
 
+fn mode_source(width: u32, height: u32, result: &str) -> String {
+    format!(
+        "& {{\n{MONITORS_SCRIPT}\n}} -Action {} -Width {width} -Height {height} -MaxMonitors {MAX_VIRTUAL_MONITORS} -ResultPath {}",
+        ps_literal("mode"),
+        ps_literal(result)
+    )
+}
+
 fn powershell_exe() -> PathBuf {
     std::env::var_os("WINDIR")
         .map(PathBuf::from)
@@ -113,6 +121,38 @@ fn run_script(
 /// the adapter starts, so the script rewrites the count and restarts the
 /// device. Every other setting is preserved and the device is never removed.
 pub fn set_monitor_count(add: bool) -> std::result::Result<String, String> {
+    let detail =
+        edit_monitors(move |report| monitors_source(if add { "add" } else { "remove" }, report))?;
+    let count = detail
+        .strip_prefix("count=")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    Ok(if count == 0 {
+        "已移除全部虚拟屏（0 个）；可用“＋ 虚拟屏”重新添加。".to_owned()
+    } else if add {
+        format!("已新增虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
+    } else {
+        format!("已删除一个虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
+    })
+}
+
+/// Offers one exact mode on the virtual display driver of THIS computer.
+///
+/// The driver only knows the resolutions in its settings file, so a controller
+/// resolution it was never installed with could not be selected at all. The
+/// script appends the entry, keeps every existing one and restarts the adapter.
+pub fn ensure_mode(width: u32, height: u32) -> std::result::Result<String, String> {
+    if !(320..=16384).contains(&width) || !(200..=16384).contains(&height) {
+        return Err("虚拟屏不支持该分辨率尺寸。".into());
+    }
+    edit_monitors(|report| mode_source(width, height, report))?;
+    Ok(format!(
+        "已为被控端虚拟屏添加 {width}×{height} 分辨率；正在刷新显示屏列表。"
+    ))
+}
+
+/// Runs the monitor-count script and returns its result line (`count=N`).
+fn edit_monitors(source: impl FnOnce(&str) -> String) -> std::result::Result<String, String> {
     let _guard = INSTALL
         .try_lock()
         .map_err(|_| "该电脑正在安装或调整虚拟屏，请稍候。".to_owned())?;
@@ -125,10 +165,7 @@ pub fn set_monitor_count(add: bool) -> std::result::Result<String, String> {
     std::fs::create_dir(&directory).map_err(|e| format!("无法准备虚拟屏设置：{e}"))?;
     let result = (|| {
         let report = directory.join("result.txt");
-        let source = monitors_source(
-            if add { "add" } else { "remove" },
-            &report.to_string_lossy(),
-        );
+        let source = source(&report.to_string_lossy());
         let success = run_script(
             &source,
             false,
@@ -136,28 +173,18 @@ pub fn set_monitor_count(add: bool) -> std::result::Result<String, String> {
             "调整虚拟屏超过 90 秒，Windows 可能仍在重启显示设备；请稍后刷新显示屏列表。",
         )?;
         let detail = std::fs::read_to_string(&report).unwrap_or_default();
-        let detail = detail.trim();
+        let detail = detail.trim().to_owned();
         if !success {
             return Err(format!(
                 "虚拟屏设置失败：{}",
                 if detail.is_empty() {
                     "Windows 未提供结果，请在被控端设备管理器中检查虚拟显示设备。"
                 } else {
-                    detail
+                    &detail
                 }
             ));
         }
-        let count = detail
-            .strip_prefix("count=")
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        Ok(if count == 0 {
-            "已移除全部虚拟屏（0 个）；可用“＋ 虚拟屏”重新添加。".to_owned()
-        } else if add {
-            format!("已新增虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
-        } else {
-            format!("已删除一个虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
-        })
+        Ok(detail)
     })();
     let _ = std::fs::remove_dir_all(directory);
     result

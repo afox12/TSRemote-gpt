@@ -34,6 +34,8 @@ struct StartingWindow {
     tray: Option<TrayIcon>,
     tray_error: Option<String>,
     quitting: bool,
+    /// Stop the installed background once while quitting.
+    stop_background: bool,
     activation: Option<tsremote_platform::instance::WindowActivation>,
 }
 
@@ -81,7 +83,21 @@ impl StartingWindow {
             tray,
             tray_error,
             quitting: false,
+            stop_background: false,
             activation,
+        }
+    }
+
+    /// Quitting stops the background so this computer is not controllable
+    /// until the program is started again. The prompt is the same administrator
+    /// request the install and uninstall actions use.
+    fn stop_background_now(&mut self) {
+        if !std::mem::take(&mut self.stop_background) {
+            return;
+        }
+        if let Err(error) = crate::local::stop_background(self.instance.as_deref()) {
+            // The window is closing; there is no notice to show any more.
+            eprintln!("cannot stop the background while quitting: {error}");
         }
     }
 
@@ -136,8 +152,13 @@ impl eframe::App for StartingWindow {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::Quit => {
+                    self.stop_background = self
+                        .app
+                        .as_ref()
+                        .is_some_and(|app| app.stop_background_on_exit());
                     self.quitting = true;
                     self.app = None;
+                    self.stop_background_now();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -145,12 +166,19 @@ impl eframe::App for StartingWindow {
         if self.quitting {
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.tray.is_some()
-            && self.app.as_ref().is_none_or(|app| app.close_to_tray())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.tray.is_some() && self.app.as_ref().is_none_or(|app| app.close_to_tray()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                // The window is really closing: stop the background first, so
+                // the device cannot be controlled afterwards.
+                self.stop_background = self
+                    .app
+                    .as_ref()
+                    .is_some_and(|app| app.stop_background_on_exit());
+                self.stop_background_now();
+            }
         }
         if self.app.is_none() {
             match self.startup.try_recv() {
@@ -273,6 +301,7 @@ mod tests {
             tray: None,
             tray_error: None,
             quitting: false,
+            stop_background: false,
             activation,
         };
         let mut frame = eframe::Frame::_new_kittest();

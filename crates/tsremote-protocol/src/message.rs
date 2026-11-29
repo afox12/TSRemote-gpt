@@ -445,9 +445,22 @@ pub struct HostDevicesState {
 pub enum HostDisplayAction {
     Refresh,
     AddVirtual,
-    RemoveVirtual { device: String },
-    OnlyVirtual { enabled: bool },
-    Scale { device: String, percent: u16 },
+    RemoveVirtual {
+        device: String,
+    },
+    OnlyVirtual {
+        enabled: bool,
+    },
+    Scale {
+        device: String,
+        percent: u16,
+    },
+    /// Offer this exact mode on the virtual display driver, which otherwise
+    /// only knows the resolutions written when it was installed.
+    EnsureVirtualMode {
+        width: u16,
+        height: u16,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

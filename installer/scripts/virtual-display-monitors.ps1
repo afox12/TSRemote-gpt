@@ -12,8 +12,10 @@ text, so this file needs no specific code page.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('add', 'remove')][string]$Action,
+    [ValidateSet('add', 'remove', 'mode')][string]$Action,
     [int]$MaxMonitors = 4,
+    [int]$Width = 0,
+    [int]$Height = 0,
     [string]$ResultPath
 )
 Set-StrictMode -Version Latest
@@ -54,13 +56,49 @@ try {
     $current = 0
     if (-not [int]::TryParse($node.InnerText.Trim(), [ref]$current)) { $current = 1 }
     if ($current -lt 1) { $current = 1 }
-    $target = if ($Action -eq 'add') { $current + 1 } else { $current - 1 }
-    if ($target -gt $MaxMonitors) { throw "The virtual display driver keeps at most $MaxMonitors monitors." }
-    if ($target -lt 0) { $target = 0 }
-    if ($target -eq $current) { throw "The virtual display driver already has $current monitor(s)." }
-    $node.InnerText = [string]$target
-    $document.Save($settings)
-    $written = $true
+    if ($Action -eq 'mode') {
+        # The driver only offers the resolutions written to its settings file.
+        # Add the exact mode the controlling device needs, keep every existing
+        # entry, and restart the adapter so Windows enumerates it.
+        if ($Width -lt 320 -or $Height -lt 200 -or $Width -gt 16384 -or $Height -gt 16384) {
+            throw "Unsupported resolution ${Width}x${Height}."
+        }
+        $resolutions = $document.SelectSingleNode('/vdd_settings/resolutions')
+        if (-not $resolutions) {
+            $resolutions = $document.CreateElement('resolutions')
+            $document.DocumentElement.AppendChild($resolutions) | Out-Null
+        }
+        $existing = $false
+        foreach ($entry in $resolutions.SelectNodes('resolution')) {
+            $w = 0; $h = 0
+            [void][int]::TryParse($entry.SelectSingleNode('width').InnerText.Trim(), [ref]$w)
+            [void][int]::TryParse($entry.SelectSingleNode('height').InnerText.Trim(), [ref]$h)
+            if ($w -eq $Width -and $h -eq $Height) { $existing = $true }
+        }
+        if (-not $existing) {
+            $entry = $document.CreateElement('resolution')
+            foreach ($pair in @(@('width', $Width), @('height', $Height))) {
+                $child = $document.CreateElement($pair[0])
+                $child.InnerText = [string]$pair[1]
+                $entry.AppendChild($child) | Out-Null
+            }
+            $rate = $document.CreateElement('refresh_rate')
+            $rate.InnerText = '60'
+            $entry.AppendChild($rate) | Out-Null
+            $resolutions.AppendChild($entry) | Out-Null
+        }
+        $document.Save($settings)
+        $written = $true
+        $target = $current
+    } else {
+        $target = if ($Action -eq 'add') { $current + 1 } else { $current - 1 }
+        if ($target -gt $MaxMonitors) { throw "The virtual display driver keeps at most $MaxMonitors monitors." }
+        if ($target -lt 0) { $target = 0 }
+        if ($target -eq $current) { throw "The virtual display driver already has $current monitor(s)." }
+        $node.InnerText = [string]$target
+        $document.Save($settings)
+        $written = $true
+    }
 
     # The count is read when the adapter starts, so restart every virtual
     # adapter instance that is present on this computer.
@@ -87,8 +125,8 @@ try {
     }
     if ($ResultPath) { [IO.File]::WriteAllText($ResultPath, "count=$target", [Text.UTF8Encoding]::new($false)) }
     Write-Output "count=$target"
-    exit 0
-} catch {
+    if ($Action -eq 'mode') { Write-Output "mode=${Width}x${Height}" }
+    exit 0} catch {
     $failure = $_.Exception
     while ($failure.InnerException) { $failure = $failure.InnerException }
     $message = $failure.Message

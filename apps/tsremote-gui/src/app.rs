@@ -320,6 +320,8 @@ pub struct App {
     instance: Option<String>,
     keyboard: KeyboardCapture,
     raw_keyboard: bool,
+    /// The native hook failed once; the user is told once per window.
+    keyboard_warning_shown: bool,
     keyboard_waker_set: bool,
     screen_menu: ScreenMenu,
     show_shortcut_config: bool,
@@ -327,7 +329,9 @@ pub struct App {
     control_center_open: bool,
     keyboard_released: bool,
     ball_position: Option<egui::Pos2>,
-    follow_local_display: bool,
+    /// The remote monitor whose mode follows this window's own screen, as
+    /// `(session, display)`. Other monitors keep their own resolution.
+    follow_local_display: Option<(u64, u8)>,
     follow_attempt: Option<(u64, u8, u32, u32)>,
     follow_candidate: Option<((u32, u32), Instant)>,
     show_network: bool,
@@ -436,6 +440,7 @@ impl App {
             instance,
             keyboard,
             raw_keyboard: false,
+            keyboard_warning_shown: false,
             keyboard_waker_set: false,
             screen_menu: ScreenMenu::default(),
             show_shortcut_config: false,
@@ -443,7 +448,7 @@ impl App {
             control_center_open: false,
             keyboard_released: false,
             ball_position: None,
-            follow_local_display: false,
+            follow_local_display: None,
             follow_attempt: None,
             follow_candidate: None,
             show_network: false,
@@ -1327,11 +1332,14 @@ impl App {
     fn exit_remote(&mut self, ctx: &egui::Context, local_id: u64) {
         self.stop_microphone(local_id);
         self.control_center_open = false;
-        self.follow_local_display = false;
+        self.follow_local_display = None;
         self.release_remote_input(local_id);
         if !self.borrowed_view {
             self.display_windows.clear();
             self.backend.send(Command::StopVideo { local_id });
+            // Leaving the remote screen ends the connection too: the device
+            // must not stay connected to this computer after the view closes.
+            self.backend.send(Command::Disconnect { local_id });
         }
         self.set_fullscreen(ctx, false);
         self.set_small_window(ctx, false);
@@ -1546,6 +1554,13 @@ impl App {
         if self.keyboard.failed() && keyboard && self.preferences.capture_system_shortcuts {
             // Keep ordinary typing usable when a Windows hook is unavailable.
             ui.ctx().request_repaint_after(Duration::from_millis(100));
+            if !self.keyboard_warning_shown {
+                self.keyboard_warning_shown = true;
+                self.backend.notify(
+                    false,
+                    "Windows 拒绝了键盘钩子，快捷键仍会在本机生效。请关闭并重新打开 TS Remote；若仍失败，请以管理员身份运行。",
+                );
+            }
         }
         if !self.control {
             self.send_input(local_id, keys);
@@ -1553,14 +1568,17 @@ impl App {
             let _ = self.backend.take_remote_clipboard();
             return;
         }
-        // Only the foreground viewer owns this computer's clipboard. Other
-        // remote windows keep their clipboard private until activated.
-        if !focused || !self.preferences.clipboard_sync {
+        // The main remote window keeps this computer's clipboard in step even
+        // while another program is in front: the user copies here and pastes
+        // there. A detached monitor window only syncs while it is focused, so
+        // two windows never fight over one clipboard.
+        let clipboard_active = self.preferences.clipboard_sync && (focused || !self.borrowed_view);
+        if !clipboard_active {
             self.clipboard = None;
             self.pending_clipboard = None;
             let _ = self.backend.take_remote_clipboard();
         }
-        if focused && self.preferences.clipboard_sync {
+        if clipboard_active {
             let window_paste = if keyboard {
                 ui.input(|input| {
                     input.events.iter().find_map(|event| match event {

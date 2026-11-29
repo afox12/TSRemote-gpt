@@ -123,6 +123,27 @@ impl App {
             }
             return false;
         };
+        if mode_for_resolution(&state.supported, width, height, state.current.refresh_hz).is_none()
+            && self.remote_target_is_virtual(viewing.local_id, display)
+        {
+            // The driver was installed with a fixed resolution list. Offer the
+            // controlled computer's own size to it, then apply it once the
+            // adapter has restarted and the list is refreshed.
+            self.backend.send(Command::ConfigureHostDisplay {
+                local_id: viewing.local_id,
+                request: tsremote_protocol::message::HostDisplayConfigure {
+                    action: tsremote_protocol::message::HostDisplayAction::EnsureVirtualMode {
+                        width: width.min(u32::from(u16::MAX)) as u16,
+                        height: height.min(u32::from(u16::MAX)) as u16,
+                    },
+                },
+            });
+            self.backend.notify(
+                true,
+                format!("正在为被控端虚拟屏添加 {width}×{height} 分辨率，显示设备会短暂重启…"),
+            );
+            return false;
+        }
         let Some(mode) = matching_mode(&state.supported, (width, height), state.current.refresh_hz)
         else {
             self.backend.notify(
@@ -162,12 +183,10 @@ impl App {
         viewing: &Viewing,
         targets: &[HostDisplayTarget],
     ) {
-        let Some(follow) = self.virtual_follow.as_ref() else {
+        let Some(follow) = self.virtual_follow.take() else {
             return;
         };
-        if follow.local_id != viewing.local_id || follow.started.elapsed() > Duration::from_secs(20)
-        {
-            self.virtual_follow = None;
+        if follow.local_id != viewing.local_id {
             return;
         }
         let virtuals: Vec<u8> = targets
@@ -175,23 +194,35 @@ impl App {
             .filter(|t| t.active && t.is_virtual)
             .filter_map(|t| t.index)
             .collect();
-        let display = match follow.display {
-            Some(display) => display,
-            None => {
-                if virtuals.len() <= follow.before {
-                    return;
-                }
-                match virtuals.iter().max().copied() {
-                    Some(newest) => newest,
-                    None => return,
-                }
+        let mut keep = true;
+        if follow.started.elapsed() > Duration::from_secs(45) {
+            if follow.display.is_none() && virtuals.len() <= follow.before {
+                // The driver was changed but Windows never enumerated it.
+                self.backend.notify(
+                    false,
+                    "驱动已修改，但 Windows 没有枚举到新的虚拟屏。请在被控端设备管理器查看虚拟显示设备，或重启被控端后刷新列表。",
+                );
             }
-        };
-        if !virtuals.contains(&display) {
-            return;
+            keep = false;
+        } else {
+            let wanted = match follow.display {
+                Some(display) => virtuals.contains(&display).then_some(display),
+                None => {
+                    if virtuals.len() > follow.before {
+                        virtuals.iter().max().copied()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(display) = wanted
+                && self.follow_host_resolution(viewing, display)
+            {
+                keep = false;
+            }
         }
-        if self.follow_host_resolution(viewing, display) {
-            self.virtual_follow = None;
+        if keep {
+            self.virtual_follow = Some(follow);
         }
     }
 
@@ -205,8 +236,27 @@ impl App {
         });
     }
 
+    /// Whether one remote monitor is a virtual display of the pinned driver.
+    fn remote_target_is_virtual(&self, local_id: u64, display: u8) -> bool {
+        self.backend.read(|m| {
+            m.host_display_state
+                .as_ref()
+                .filter(|(id, _)| *id == local_id)
+                .and_then(|(_, state)| {
+                    state
+                        .targets
+                        .iter()
+                        .find(|target| target.index == Some(display))
+                        .map(|target| target.is_virtual)
+                })
+                .unwrap_or(false)
+        })
+    }
+
     pub(super) fn sync_local_display(&mut self, ctx: &egui::Context, viewing: &Viewing) {
-        if !self.follow_local_display {
+        // Only the monitor that was explicitly set to follow changes; the
+        // other monitors of the same device keep their own resolution.
+        if self.follow_local_display != Some((viewing.local_id, viewing.wanted_display)) {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -221,10 +271,6 @@ impl App {
         }
         // Wait for a stable current_monitor while dragging across display edges.
         if candidate.1.elapsed() < Duration::from_millis(600) {
-            return;
-        }
-        let key = (viewing.local_id, viewing.wanted_display, target.0, target.1);
-        if self.follow_attempt == Some(key) {
             return;
         }
         let state = self.backend.read(|m| {
@@ -243,10 +289,58 @@ impl App {
         let Some(state) = state else {
             return;
         };
+        let key = (viewing.local_id, viewing.wanted_display, target.0, target.1);
+        if (state.current.width, state.current.height) == target {
+            // The monitor already has this computer's size.
+            if self.follow_attempt == Some(key) {
+                self.follow_attempt = None;
+            }
+            return;
+        }
+        if self.follow_attempt == Some(key) {
+            return;
+        }
+        self.follow_attempt = Some(key);
+        if let Some(mode) = mode_for_resolution(
+            &state.supported,
+            target.0,
+            target.1,
+            state.current.refresh_hz,
+        ) {
+            self.backend.send(Command::ConfigureDesktop {
+                local_id: viewing.local_id,
+                display: state.display,
+                mode: Some(mode),
+                restore_mode: false,
+                prevent_sleep: state.prevent_sleep,
+            });
+            return;
+        }
+        if self.remote_target_is_virtual(viewing.local_id, viewing.wanted_display) {
+            // The driver only offers the resolutions it was installed with.
+            // Ask the controlled computer to add this exact one, then apply it
+            // on a later frame once the refreshed list arrives.
+            self.backend.send(Command::ConfigureHostDisplay {
+                local_id: viewing.local_id,
+                request: tsremote_protocol::message::HostDisplayConfigure {
+                    action: tsremote_protocol::message::HostDisplayAction::EnsureVirtualMode {
+                        width: target.0.min(u32::from(u16::MAX)) as u16,
+                        height: target.1.min(u32::from(u16::MAX)) as u16,
+                    },
+                },
+            });
+            self.backend.notify(
+                true,
+                format!(
+                    "正在为被控端虚拟屏添加 {}×{} 分辨率，显示设备会短暂重启…",
+                    target.0, target.1
+                ),
+            );
+            return;
+        }
         let Some(mode) = matching_mode(&state.supported, target, state.current.refresh_hz) else {
             return;
         };
-        self.follow_attempt = Some(key);
         if mode != state.current {
             self.backend.send(Command::ConfigureDesktop {
                 local_id: viewing.local_id,
@@ -256,9 +350,13 @@ impl App {
                 prevent_sleep: state.prevent_sleep,
             });
         }
-        if (mode.width, mode.height) != target {
-            self.backend.notify(false, format!("被控显示器不支持 {}×{}，已选择最接近的 {}×{}；精确匹配需要显示器或虚拟显示驱动支持。", target.0, target.1, mode.width, mode.height));
-        }
+        self.backend.notify(
+            false,
+            format!(
+                "被控显示器不支持 {}×{}，已选择最接近的 {}×{}；精确匹配需要显示器支持该分辨率。",
+                target.0, target.1, mode.width, mode.height
+            ),
+        );
     }
 
     pub(super) fn desktop_controls(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
@@ -308,18 +406,21 @@ impl App {
             state.current.width, state.current.height, state.current.refresh_hz
         ));
         let mode = desktop_mode_picker(ui, &state.supported, state.current);
-        if mode.is_some() {
-            self.follow_local_display = false;
+        let following =
+            self.follow_local_display == Some((viewing.local_id, viewing.wanted_display));
+        if mode.is_some() && following {
+            self.follow_local_display = None;
             self.follow_attempt = None;
             self.follow_candidate = None;
         }
+        let mut follow = following;
         if ui
-            .checkbox(
-                &mut self.follow_local_display,
-                "跟随本机（控制端）屏幕分辨率",
-            )
+            .checkbox(&mut follow, "跟随本机（控制端）屏幕分辨率")
+            .on_hover_text("只作用于当前这块被控显示屏；切换显示屏不会影响其它屏幕。")
             .changed()
         {
+            self.follow_local_display =
+                follow.then_some((viewing.local_id, viewing.wanted_display));
             self.follow_attempt = None;
             self.follow_candidate = None;
         }
@@ -336,7 +437,9 @@ impl App {
             )
             .clicked();
         if restore {
-            self.follow_local_display = false;
+            if following {
+                self.follow_local_display = None;
+            }
             self.follow_attempt = None;
         }
         if sleep_changed || restore || mode.is_some() {
@@ -355,13 +458,17 @@ impl App {
     }
 
     fn virtual_display_controls(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
-        let (state, installing) = self.backend.read(|m| {
+        let (state, installing, pending) = self.backend.read(|m| {
             (
                 m.host_devices_state
                     .as_ref()
                     .filter(|(id, _)| *id == viewing.local_id)
                     .map(|(_, s)| s.clone()),
                 m.virtual_display_installing == Some(viewing.local_id),
+                m.host_display_pending
+                    .as_ref()
+                    .filter(|(id, _, _)| *id == viewing.local_id)
+                    .map(|(_, _, label)| label.clone()),
             )
         });
         ui.strong("被控端虚拟显示屏");
@@ -379,6 +486,13 @@ impl App {
                 ui.spinner();
                 ui.label("被控端正在安装并创建设备，请稍候…");
             });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else if let Some(label) = &pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(label);
+            });
+            ui.small("被控端会重启显示设备；结果会显示在通知中。");
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
         if ui.button("刷新被控端显示屏列表").clicked() {
@@ -414,6 +528,156 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session whose second monitor is a virtual display at 1920x1080.
+    fn following_model(display: u8) -> (crate::backend::Model, Viewing) {
+        use tsremote_protocol::message::{DesktopState, DisplayDesc, HostDisplayState};
+        let viewing = Viewing {
+            local_id: 7,
+            peer: "WIN11".into(),
+            quality: Quality {
+                max_width: 0,
+                fps: 30,
+                bitrate_kbps: 8000,
+            },
+            wanted_display: display,
+            displays: vec![
+                DisplayDesc {
+                    width: 2160,
+                    height: 1440,
+                    primary: true,
+                },
+                DisplayDesc {
+                    width: 1920,
+                    height: 1080,
+                    primary: false,
+                },
+            ],
+            display,
+            cursor: 0,
+            restored_audio: None,
+        };
+        let mut model = crate::backend::Model::default();
+        model.viewing = Some(viewing.clone());
+        model.host_display_state = Some((
+            7,
+            HostDisplayState {
+                targets: vec![
+                    HostDisplayTarget {
+                        device: r"\\.\DISPLAY1".into(),
+                        name: "physical".into(),
+                        active: true,
+                        is_virtual: false,
+                        scale_percent: Some(100),
+                        index: Some(0),
+                        left: 0,
+                        top: 0,
+                        width: 2160,
+                        height: 1440,
+                    },
+                    HostDisplayTarget {
+                        device: r"\\.\DISPLAY9".into(),
+                        name: "virtual".into(),
+                        active: true,
+                        is_virtual: true,
+                        scale_percent: Some(100),
+                        index: Some(1),
+                        left: 2160,
+                        top: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+                only_virtual: false,
+                virtual_limit: 4,
+            },
+        ));
+        model.desktop_states.insert(
+            (7, display),
+            DesktopState {
+                display,
+                current: DesktopMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                },
+                supported: vec![DesktopMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                }],
+                changed: false,
+                prevent_sleep: true,
+            },
+        );
+        (model, viewing)
+    }
+
+    fn follow_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .monitor_size = Some(egui::vec2(2160.0, 1440.0));
+        let mut output = ctx.run_ui(input, |_| {});
+        output.textures_delta.clear();
+        ctx
+    }
+
+    #[test]
+    fn following_one_monitor_never_changes_another() {
+        let (model, viewing) = following_model(1);
+        let (backend, mut receive) = Backend::for_ui_test(model);
+        let mut app = App::new(backend, None, None, Preferences::default());
+        app.viewed = Some(7);
+        app.tab = Tab::Screen;
+        // Display 1 follows this window; display 0 must stay untouched.
+        app.follow_local_display = Some((7, 1));
+        app.follow_candidate = Some(((2160, 1440), Instant::now() - Duration::from_secs(2)));
+        let other = Viewing {
+            wanted_display: 0,
+            display: 0,
+            ..viewing.clone()
+        };
+        app.sync_local_display(&follow_context(), &other);
+        assert_eq!(
+            receive(),
+            None,
+            "a monitor that does not follow must not receive a mode change"
+        );
+    }
+
+    #[test]
+    fn a_virtual_monitor_without_the_size_asks_the_driver_to_add_it() {
+        use tsremote_protocol::message::HostDisplayAction;
+        let (model, viewing) = following_model(1);
+        let (backend, mut receive) = Backend::for_ui_test(model);
+        let mut app = App::new(backend, None, None, Preferences::default());
+        app.viewed = Some(7);
+        app.tab = Tab::Screen;
+        app.follow_local_display = Some((7, 1));
+        app.follow_candidate = Some(((2160, 1440), Instant::now() - Duration::from_secs(2)));
+        app.sync_local_display(&follow_context(), &viewing);
+        let mut requested = None;
+        while let Some(command) = receive() {
+            if let Command::ConfigureHostDisplay { local_id, request } = command {
+                requested = Some((local_id, request.action));
+            }
+        }
+        assert_eq!(
+            requested,
+            Some((
+                7,
+                HostDisplayAction::EnsureVirtualMode {
+                    width: 2160,
+                    height: 1440
+                }
+            )),
+            "the driver is asked for the exact size instead of a wrong fallback"
+        );
+    }
 
     fn render_picker(
         ctx: &egui::Context,

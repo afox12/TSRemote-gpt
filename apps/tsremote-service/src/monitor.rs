@@ -35,14 +35,20 @@ fn display_change_authorized(shared: &Shared, local_id: u64) -> bool {
             .is_some()
 }
 
-/// Adds or removes one virtual monitor of the pinned driver.
+/// A device change of the pinned virtual display driver.
+enum VirtualTask {
+    Count(bool),
+    Mode(u32, u32),
+}
+
+/// Adds or removes one virtual monitor, or offers one exact mode to the driver.
 ///
-/// The driver reads its monitor count when the adapter starts, so this runs in
-/// the background (LocalSystem) rather than in the desktop agent: the agent is
-/// an ordinary user process and cannot restart a display device. The agent is
+/// The driver reads its settings when the adapter starts, so this runs in the
+/// background (LocalSystem) rather than in the desktop agent: the agent is an
+/// ordinary user process and cannot restart a display device. The agent is
 /// asked to refresh its list twice, because Windows enumerates the new monitor
 /// asynchronously.
-async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, add: bool) {
+async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: VirtualTask) {
     use tsremote_protocol::message::{HostDisplayConfigure, VirtualDisplayInstallResult};
     let authorized = display_change_authorized(&shared, local_id);
     let result = if !authorized {
@@ -53,8 +59,11 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, add: boo
     {
         Err("被控端已有一个虚拟屏任务，请稍后刷新。".to_owned())
     } else {
-        let result = tokio::task::spawn_blocking(move || {
-            tsremote_platform::virtual_display::set_monitor_count(add)
+        let result = tokio::task::spawn_blocking(move || match task {
+            VirtualTask::Count(add) => tsremote_platform::virtual_display::set_monitor_count(add),
+            VirtualTask::Mode(width, height) => {
+                tsremote_platform::virtual_display::ensure_mode(width, height)
+            }
         })
         .await
         .unwrap_or_else(|error| Err(format!("被控端虚拟屏任务异常：{error}")));
@@ -328,14 +337,34 @@ pub(crate) async fn forward_session_events(
                         match request.action {
                             tsremote_protocol::message::HostDisplayAction::AddVirtual => {
                                 let shared = shared.clone();
-                                tokio::spawn(configure_virtual_monitors(shared, local_id, true));
+                                tokio::spawn(configure_virtual_monitors(
+                                    shared,
+                                    local_id,
+                                    VirtualTask::Count(true),
+                                ));
                                 continue;
                             }
                             tsremote_protocol::message::HostDisplayAction::RemoveVirtual {
                                 ..
                             } => {
                                 let shared = shared.clone();
-                                tokio::spawn(configure_virtual_monitors(shared, local_id, false));
+                                tokio::spawn(configure_virtual_monitors(
+                                    shared,
+                                    local_id,
+                                    VirtualTask::Count(false),
+                                ));
+                                continue;
+                            }
+                            tsremote_protocol::message::HostDisplayAction::EnsureVirtualMode {
+                                width,
+                                height,
+                            } => {
+                                let shared = shared.clone();
+                                tokio::spawn(configure_virtual_monitors(
+                                    shared,
+                                    local_id,
+                                    VirtualTask::Mode(u32::from(width), u32::from(height)),
+                                ));
                                 continue;
                             }
                             _ => {}

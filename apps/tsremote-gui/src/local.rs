@@ -139,6 +139,15 @@ pub(super) fn stop_installed_service(exe: &Path) -> Result<String, String> {
     )
 }
 
+/// Stops the installed background so this computer cannot be controlled until
+/// the program is started again. Development instances are left alone.
+pub(crate) fn stop_background(instance: Option<&str>) -> Result<String, String> {
+    if instance.is_some() {
+        return Ok("隔离实例不修改 Windows 服务。".to_owned());
+    }
+    elevated(&["service", "stop"], "已停止被控后台。")
+}
+
 /// Installs TS Remote as a Windows service (UAC prompt). With `firewall`,
 /// also allows inbound connections from Tailscale addresses.
 pub fn install_service(firewall: bool) -> Result<String, String> {

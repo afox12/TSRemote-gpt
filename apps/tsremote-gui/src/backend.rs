@@ -349,6 +349,9 @@ pub struct Model {
     pub host_devices_state: Option<(u64, HostDevicesState)>,
     pub virtual_display_installing: Option<u64>,
     virtual_display_install_started: Option<Instant>,
+    /// A virtual-monitor add/remove/mode change is running in the background.
+    /// It reports the same result message as the driver installation.
+    pub host_display_pending: Option<(u64, Instant, String)>,
     pub microphone_state: Option<(u64, MicrophoneState)>,
     desktop_target: Option<(u64, u8)>,
     /// Text copied on the remote device that the window has not put on
@@ -409,6 +412,7 @@ impl Model {
         self.host_devices_state = None;
         self.virtual_display_installing = None;
         self.virtual_display_install_started = None;
+        self.host_display_pending = None;
         self.microphone_state = None;
         self.desktop_target = None;
         self.view_connection = None;
@@ -426,6 +430,7 @@ impl Model {
         self.host_display_transition = None;
         self.virtual_display_installing = None;
         self.virtual_display_install_started = None;
+        self.host_display_pending = None;
         self.host_devices_state = None;
         self.microphone_state = None;
         self.view_generation = self.view_generation.wrapping_add(1);
@@ -2098,27 +2103,31 @@ async fn execute(
             // Adding or removing a virtual monitor changes a device on the
             // controlled computer and reports its own result, exactly like the
             // driver installation does.
-            let device_change = matches!(
-                request.action,
-                tsremote_protocol::message::HostDisplayAction::AddVirtual
-                    | tsremote_protocol::message::HostDisplayAction::RemoveVirtual { .. }
-            );
+            let device_change = match &request.action {
+                tsremote_protocol::message::HostDisplayAction::AddVirtual => {
+                    Some("正在被控端新增虚拟屏，Windows 会短暂重启显示设备…")
+                }
+                tsremote_protocol::message::HostDisplayAction::RemoveVirtual { .. } => {
+                    Some("正在被控端删除虚拟屏，Windows 会短暂重启显示设备…")
+                }
+                tsremote_protocol::message::HostDisplayAction::EnsureVirtualMode {
+                    width,
+                    height,
+                } => Some(if *width > 0 && *height > 0 {
+                    "正在为被控端虚拟屏添加该分辨率…"
+                } else {
+                    "正在调整被控端虚拟屏…"
+                }),
+                _ => None,
+            };
             {
                 let mut state = lock(&model);
                 state.busy.push(label.into());
-                if device_change {
-                    state.virtual_display_installing = Some(local_id);
-                    state.virtual_display_install_started = Some(Instant::now());
+                if let Some(text) = device_change {
+                    state.host_display_pending = Some((local_id, Instant::now(), text.to_owned()));
                     state.notice = Some(Notice {
                         ok: true,
-                        text: if matches!(
-                            request.action,
-                            tsremote_protocol::message::HostDisplayAction::AddVirtual
-                        ) {
-                            "正在被控端新增虚拟屏，Windows 会短暂重启显示设备…".into()
-                        } else {
-                            "正在被控端删除虚拟屏，Windows 会短暂重启显示设备…".into()
-                        },
+                        text: text.to_owned(),
                     });
                 }
             }
@@ -2130,10 +2139,8 @@ async fn execute(
                 .await
                 .map(|_| "已发送显示屏设置，等待被控端确认。".into())
                 .map_err(|error| format!("被控端显示屏设置失败：{error}"));
-            if result.is_err() && device_change {
-                let mut state = lock(&model);
-                state.virtual_display_installing = None;
-                state.virtual_display_install_started = None;
+            if result.is_err() && device_change.is_some() {
+                lock(&model).host_display_pending = None;
             }
             report(&model, label, result);
             repaint();
@@ -2728,9 +2735,11 @@ async fn run(
                             }
                             Event::Session(SessionEvent::VirtualDisplayInstallResult { local_id, result }) => {
                                 let mut model = lock(&model);
-                                if model.virtual_display_installing == Some(*local_id) {
+                                let pending = model.host_display_pending.as_ref().is_some_and(|(id, _, _)| *id == *local_id);
+                                if model.virtual_display_installing == Some(*local_id) || pending {
                                     model.virtual_display_installing = None;
                                     model.virtual_display_install_started = None;
+                                    model.host_display_pending = None;
                                     model.notice = Some(Notice { ok: result.ok, text: format!("被控端虚拟屏：{}", result.reason) });
                                 }
                             }
@@ -2779,6 +2788,10 @@ async fn run(
                         state.virtual_display_install_started = None;
                         state.virtual_display_installing = None;
                         state.notice = Some(Notice { ok: false, text: "被控端尚未报告虚拟屏安装结果，请在被控端核对安装日志后重试。".into() });
+                    }
+                    if state.host_display_pending.as_ref().is_some_and(|(_, at, _)| at.elapsed() > Duration::from_secs(90)) {
+                        state.host_display_pending = None;
+                        state.notice = Some(Notice { ok: false, text: "被控端没有报告虚拟屏操作结果。请在被控端设备管理器检查虚拟显示设备，或在被控端运行解压目录里的 virtual-display-monitors.ps1 查看原因。".into() });
                     }
                     let session = state.viewing.as_ref().and_then(|viewing| {
                         state.sessions.iter().find(|session| session.session.local_id == viewing.local_id)

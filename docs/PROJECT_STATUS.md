@@ -12,11 +12,11 @@ column. It never means more than those tests cover.
 | Item | Value |
 |---|---|
 | Project | TS Remote |
-| Version | 0.2.11 (local regression and ZIP verified; no public release) |
+| Version | 0.2.12 (local regression and ZIP verified; no public release) |
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | 0.2.11 single-row monitor toolbar, runtime virtual-monitor add/remove through the background, keyboard-capture hardening (Win chords, Ctrl+Alt+F, foreground adoption), paste ordering, picture-only fullscreen. **Physical two-machine acceptance, the real driver monitor-count change on an installed VDD, and Windows system DPI changes remain pending.** |
+| Current work | 0.2.12: one-row toolbar, virtual-monitor add/remove and exact-mode offer through the background, per-monitor follow, disconnect on exit, background stop on quit, clipboard/keyboard diagnostics. **Physical two-machine acceptance, the real driver changes on an installed VDD, and physical-display detaching for "only virtual" remain pending.** |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
@@ -515,3 +515,61 @@ the agent keeps reporting geometry and falls back to composite capture.
 Windows system DPI changes remain unsupported. No installed service, firewall
 rule, Tailscale setting, driver or display topology was changed by this
 session.
+
+## 13. 2026-11-29 — 0.2.12 owner feedback round: display row, virtual monitors, exit
+
+Application and minimum background are 0.2.12; local IPC is 2 and TSRP is 1.3.
+The window needs the 0.2.12 background: monitor add/remove and the exact-mode
+offer run there.
+
+Implemented from the owner's report:
+
+* **One top row.** A single device needs no device tab bar any more; the
+  toolbar already names the peer and carries `✕ 退出远控并断开`. The tab bar
+  returns only when a second device is open.
+* **Virtual monitors keep the controlled computer's size.** The follow request
+  now asks the background for the exact mode (`EnsureVirtualMode`) when the
+  driver was installed without it: `virtual-display-monitors.ps1 -Action mode`
+  appends the resolution to `vdd_settings.xml` (existing entries kept) and
+  restarts the adapter; the window applies the mode when the refreshed list
+  arrives. A non-virtual monitor still uses the closest supported mode and says
+  so.
+* **Follow is per monitor.** `follow_local_display` is now `(session, display)`,
+  so following one remote monitor never changes another one; switching monitors
+  keeps each one's own choice.
+* **Leaving a view disconnects.** 退出远控, the toolbar `✕` and closing a device
+  tab send `StopVideo` **and** `Disconnect`; a detached monitor window still
+  only stops its own picture.
+* **Quitting stops the background.** New preference "退出程序时停止被控后台"
+  (default on) runs the elevated `service stop` while quitting, so the computer
+  is not controllable until the program is started again. Development
+  instances are untouched.
+* **Virtual-monitor feedback.** Device changes have their own pending state and
+  label ("正在被控端新增/删除虚拟屏…", "正在为被控端虚拟屏添加该分辨率…")
+  instead of the driver-install spinner; the result always clears it, a 90 s
+  timeout explains what to check, and an add that Windows never enumerates is
+  reported instead of spinning forever.
+* **Clipboard and keyboard.** The main remote window keeps the clipboard in
+  step while another program is in front (a detached window still syncs only
+  while focused), so copy-here/paste-there works; a failed keyboard hook is
+  reported once with an actionable notice instead of silently leaking
+  shortcuts.
+
+| Verification | Result | Evidence / scope |
+|---|---|---|
+| Format and lint | PASS | `cargo fmt --all --check`; workspace/all-target Clippy, warnings denied |
+| GUI tests | PASS | 107 passed, including `following_one_monitor_never_changes_another` and `a_virtual_monitor_without_the_size_asks_the_driver_to_add_it` |
+| Other suites | PASS | protocol 62, platform 85 (1 ignored), service, agent, audio, capture, codec, session, network |
+| Real desktop codec test | FAILED (environment) | `the_real_desktop_survives_encoding_and_decoding` on this machine's live 4K desktop; unchanged by this round and not weakened |
+| Release and ZIP | PASS | x64 EXE 24,496,640 bytes; 14 files verified against the manifest, including `TESTING_0.2.12.zh-CN.md` |
+| Real driver add/remove/ensure-mode | PENDING_TEST | No VDD on this machine; the script paths were never executed against a real adapter |
+| Two-machine keyboard/clipboard/fullscreen | PENDING_TEST | Needs a person and two computers |
+
+Local package: `dist/TSRemote-0.2.12-x64.zip`. ZIP SHA-256:
+`48fd3736c5a0e6434d4890ddedb0aa1694fbe5c666c546e2eeb8d8b4e30e9092`.
+
+**Deferred, with reason:** "仅使用虚拟屏" still only changes the capture target.
+Turning the physical displays off and back on needs `SetDisplayConfig` with a
+crash-safe topology journal; a failed restore would leave the controlled
+computer with a dark screen, so it is not added in this round. The background
+also still uses the stock tray icon because the program embeds no icon resource.

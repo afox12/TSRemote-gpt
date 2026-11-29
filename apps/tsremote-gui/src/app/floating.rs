@@ -177,6 +177,14 @@ impl App {
                                         RichText::new("● 已连接")
                                             .color(Color32::from_rgb(28, 143, 94)),
                                     );
+                                    if !self.borrowed_view
+                                        && ui
+                                            .small_button("✕")
+                                            .on_hover_text("退出远控并断开连接")
+                                            .clicked()
+                                    {
+                                        self.exit_remote(ctx, viewing.local_id);
+                                    }
                                     ui.label(
                                         RichText::new(&viewing.peer)
                                             .strong()

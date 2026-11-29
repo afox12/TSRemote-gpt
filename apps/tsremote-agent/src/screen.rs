@@ -476,12 +476,20 @@ fn share(
                             // Reaching this branch means an older background
                             // forwarded the request unchanged.
                             let _ = notices.send(AgentMessage::DesktopSettingsFailed {
-                                reason: "新增虚拟屏需要在被控端后台执行；请安装并启动 0.2.11 或更新版本的 Windows 服务后重试。".into(),
+                                reason: "新增虚拟屏需要在被控端后台执行；请安装并启动 0.2.12 或更新版本的 Windows 服务后重试。".into(),
                             });
                         }
                         HostDisplayAction::RemoveVirtual { .. } => {
                             let _ = notices.send(AgentMessage::DesktopSettingsFailed {
-                                reason: "删除虚拟屏需要在被控端后台执行；请安装并启动 0.2.11 或更新版本的 Windows 服务后重试。".into(),
+                                reason: "删除虚拟屏需要在被控端后台执行；请安装并启动 0.2.12 或更新版本的 Windows 服务后重试。".into(),
+                            });
+                        }
+                        HostDisplayAction::EnsureVirtualMode { .. } => {
+                            // The background rewrites the driver settings and
+                            // restarts the adapter; the agent only reports the
+                            // new list after the refresh that follows.
+                            let _ = notices.send(AgentMessage::DesktopSettingsFailed {
+                                reason: "新增分辨率需要在被控端后台执行；请安装并启动 0.2.12 或更新版本的 Windows 服务后重试。".into(),
                             });
                         }
                         HostDisplayAction::Scale { percent, .. } => {

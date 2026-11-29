@@ -96,7 +96,10 @@ impl App {
                     .tabs
                     .get(workspace.active)
                     .is_some_and(|tab| tab.app.fullscreen);
-                if !picture_only {
+                // One device needs no tab bar: the toolbar already names it.
+                // Only a second device makes the row worth its space.
+                let single_device = workspace.tabs.len() <= 1;
+                if !picture_only && !single_device {
                     egui::Panel::top("remote-device-tabs").show(ui, |ui| {
                         egui::ScrollArea::horizontal().show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -202,6 +205,13 @@ impl RemoteWorkspace {
         let active_removed = index == self.active;
         if active_removed {
             self.deactivate(ctx);
+        }
+        // Closing a device tab ends its session, not only its picture.
+        if let Some(tab) = self.tabs.get(index)
+            && let Some(local_id) = tab.app.viewed
+        {
+            tab.app.backend.send(Command::StopVideo { local_id });
+            tab.app.backend.send(Command::Disconnect { local_id });
         }
         self.tabs.remove(index);
         self.active = if index < self.active {

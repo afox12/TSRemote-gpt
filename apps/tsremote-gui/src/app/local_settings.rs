@@ -31,6 +31,10 @@ impl App {
     pub(crate) fn close_to_tray(&self) -> bool {
         self.preferences.close_to_tray
     }
+    /// Whether quitting must stop the installed background first.
+    pub(crate) fn stop_background_on_exit(&self) -> bool {
+        self.preferences.stop_background_on_exit
+    }
     pub(crate) fn set_tray_available(&mut self, available: bool) {
         self.tray_available = available;
     }
@@ -112,6 +116,18 @@ impl App {
                 .checkbox(
                     &mut self.preferences.close_to_tray,
                     "关闭主窗口时收起到托盘",
+                )
+                .changed()
+            {
+                self.save_preferences();
+            }
+            if ui
+                .checkbox(
+                    &mut self.preferences.stop_background_on_exit,
+                    "退出程序时停止被控后台（需管理员授权）",
+                )
+                .on_hover_text(
+                    "关闭后，本机在退出 TS Remote 后仍可被远控；开启时退出会停止后台，需重新打开程序才能被控。",
                 )
                 .changed()
             {

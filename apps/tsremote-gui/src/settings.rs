@@ -44,6 +44,9 @@ pub struct Preferences {
     /// Stored as four 8-bit channels so the setting remains portable in TOML.
     pub overlay_color: [u8; 4],
     pub close_to_tray: bool,
+    /// Quitting the program stops the installed background, so this computer
+    /// is not controllable until the program is started again.
+    pub stop_background_on_exit: bool,
 }
 
 impl Default for Preferences {
@@ -67,6 +70,7 @@ impl Default for Preferences {
             overlay_opacity: 0.18,
             overlay_color: [0, 0, 0, 255],
             close_to_tray: true,
+            stop_background_on_exit: true,
         }
     }
 }

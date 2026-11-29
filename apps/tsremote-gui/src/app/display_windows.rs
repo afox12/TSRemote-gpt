@@ -312,7 +312,7 @@ impl App {
             self.host_display_command(viewing.local_id, HostDisplayAction::Refresh);
             self.backend.notify(
                 false,
-                "等待被控端更新显示屏信息；两端需要 0.2.11 或更新版本。",
+                "等待被控端更新显示屏信息；两端需要 0.2.12 或更新版本。",
             );
             return;
         }
