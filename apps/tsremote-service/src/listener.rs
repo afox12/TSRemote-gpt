@@ -52,9 +52,27 @@ impl Bound {
 pub(crate) async fn run(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let network = shared.config.network.clone();
     let mut bound: Option<Bound> = None;
+    let mut accepting = shared.accepting_incoming.subscribe();
     loop {
         if *shutdown.borrow() {
             break;
+        }
+        if !*accepting.borrow() {
+            // The program is not running: refuse new connections instead of
+            // leaving this computer reachable.
+            if let Some(old) = bound.take() {
+                tracing::info!(address = %old.ip, "paused by the window; closing the listener");
+                old.close("paused").await;
+            }
+            shared.set_listener(ListenerView::Waiting {
+                reason: "已暂停接收连接（退出程序时停止被控）；重新打开 TS Remote 即可恢复。"
+                    .into(),
+            });
+            tokio::select! {
+                _ = accepting.changed() => {}
+                _ = shutdown.changed() => {}
+            }
+            continue;
         }
         let desired = desired_address(&shared).await;
 
@@ -106,6 +124,7 @@ pub(crate) async fn run(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>
         tokio::select! {
             () = tokio::time::sleep(network.bind_retry_interval()) => {}
             _ = shutdown.changed() => {}
+            _ = accepting.changed() => {}
         }
     }
     if let Some(current) = bound.take() {

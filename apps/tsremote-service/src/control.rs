@@ -843,6 +843,30 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
                  `tsremote service stop`",
             )),
         },
+        Request::SetListening { enabled } => {
+            let _ = shared.accepting_incoming.send(enabled);
+            if enabled {
+                tracing::info!("incoming connections accepted again");
+            } else {
+                // Refuse new connections and end the ones other devices opened
+                // to this computer; sessions this device opened stay.
+                tracing::info!("incoming connections paused by the window");
+                let peers: Vec<_> = shared
+                    .manager
+                    .sessions()
+                    .into_iter()
+                    .filter(|session| session.direction == Direction::Incoming)
+                    .map(|session| session.peer_device_id)
+                    .collect();
+                for device in peers {
+                    shared
+                        .manager
+                        .disconnect_incoming(device, CloseReason::SHUTDOWN)
+                        .await;
+                }
+            }
+            Ok(Response::Ok)
+        }
         Request::Input { local_id, events } => {
             shared.manager.send_input(local_id, events).await?;
             Ok(Response::Ok)

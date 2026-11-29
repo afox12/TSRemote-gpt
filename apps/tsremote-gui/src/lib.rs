@@ -95,7 +95,7 @@ impl StartingWindow {
         if !std::mem::take(&mut self.stop_background) {
             return;
         }
-        if let Err(error) = crate::local::stop_background(self.instance.as_deref()) {
+        if let Err(error) = crate::local::set_listening(self.instance.as_deref(), false) {
             // The window is closing; there is no notice to show any more.
             eprintln!("cannot stop the background while quitting: {error}");
         }
@@ -118,6 +118,20 @@ impl StartingWindow {
         if let Some(error) = self.tray_error.take() {
             backend.notify(false, error);
         }
+        // A previous exit may have paused the background; the window is the
+        // reason this computer is controllable again.
+        let instance = self.instance.clone();
+        std::thread::spawn(move || {
+            for attempt in 0..3 {
+                match crate::local::set_listening(instance.as_deref(), true) {
+                    Ok(_) => return,
+                    Err(error) if attempt == 2 => {
+                        eprintln!("cannot resume incoming connections: {error}")
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(500)),
+                }
+            }
+        });
         self.app = Some(app::App::new(
             backend,
             self.view.take(),

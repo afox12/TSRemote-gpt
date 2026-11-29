@@ -12,7 +12,8 @@ text, so this file needs no specific code page.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('add', 'remove', 'mode')][string]$Action,
+    [ValidateSet('add', 'remove', 'mode', 'set')][string]$Action,
+    [int]$Target = -1,
     [int]$MaxMonitors = 4,
     [int]$Width = 0,
     [int]$Height = 0,
@@ -90,6 +91,21 @@ try {
         $document.Save($settings)
         $written = $true
         $target = $current
+    } elseif ($Action -eq 'set') {
+        # Reclaiming a session: put the count back to the value it had before
+        # the controlling device added monitors.
+        if ($Target -lt 0 -or $Target -gt $MaxMonitors) {
+            throw "Unsupported monitor count $Target."
+        }
+        $target = $Target
+        if ($target -eq $current) {
+            if ($ResultPath) { [IO.File]::WriteAllText($ResultPath, "count=$current", [Text.UTF8Encoding]::new($false)) }
+            Write-Output "count=$current"
+            exit 0
+        }
+        $node.InnerText = [string]$target
+        $document.Save($settings)
+        $written = $true
     } else {
         $target = if ($Action -eq 'add') { $current + 1 } else { $current - 1 }
         if ($target -gt $MaxMonitors) { throw "The virtual display driver keeps at most $MaxMonitors monitors." }

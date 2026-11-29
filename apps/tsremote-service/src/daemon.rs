@@ -279,6 +279,7 @@ impl Daemon {
         let (events, _) = broadcast::channel(512);
         let (shutdown, _) = watch::channel(false);
         let (stop_request, _) = watch::channel(false);
+        let (accepting_incoming, _) = watch::channel(true);
         let (activity, _) = watch::channel(Activity::default());
         let (agent_data, agent_data_rx) = tokio::sync::mpsc::channel(4);
         let shared = Arc::new(Shared {
@@ -294,6 +295,8 @@ impl Daemon {
             events,
             shutdown,
             stop_request,
+            accepting_incoming,
+            virtual_monitor_baseline: Mutex::new(None),
             started: Instant::now(),
             listener: Mutex::new(ListenerView::Starting),
             agent: Mutex::new(AgentView::Disabled),

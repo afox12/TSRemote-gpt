@@ -8,6 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use tsremote_ipc::client::ControlClient;
+use tsremote_ipc::control::Request;
 use tsremote_platform::elevate::{ElevatedOutcome, ElevationLaunch, run_elevated, spawn_elevated};
 
 /// Time allowed for an elevated install or uninstall, including the prompt.
@@ -139,13 +141,33 @@ pub(super) fn stop_installed_service(exe: &Path) -> Result<String, String> {
     )
 }
 
-/// Stops the installed background so this computer cannot be controlled until
-/// the program is started again. Development instances are left alone.
-pub(crate) fn stop_background(instance: Option<&str>) -> Result<String, String> {
-    if instance.is_some() {
-        return Ok("隔离实例不修改 Windows 服务。".to_owned());
-    }
-    elevated(&["service", "stop"], "已停止被控后台。")
+/// Lets the running background accept or refuse incoming connections.
+///
+/// This goes through the local control pipe, so quitting the program never
+/// needs an administrator prompt: the background keeps running but stops
+/// listening until the program is started again.
+pub(crate) fn set_listening(instance: Option<&str>, enabled: bool) -> Result<String, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let client = ControlClient::connect(
+            &tsremote_core::paths::control_pipe_name(instance),
+            Duration::from_millis(800),
+        )
+        .await
+        .map_err(|error| format!("无法连接后台：{error}"))?;
+        client
+            .call(Request::SetListening { enabled }, Duration::from_secs(3))
+            .await
+            .map_err(|error| format!("后台未接受请求：{error}"))?;
+        Ok(if enabled {
+            "已恢复接收连接。".to_owned()
+        } else {
+            "已停止接收连接，重新打开 TS Remote 即可恢复。".to_owned()
+        })
+    })
 }
 
 /// Installs TS Remote as a Windows service (UAC prompt). With `firewall`,

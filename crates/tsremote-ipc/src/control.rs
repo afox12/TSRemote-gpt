@@ -144,6 +144,11 @@ pub enum Request {
     },
     /// Stops a service running in console mode.
     Shutdown,
+    /// Accepts or refuses incoming connections. The window clears this while
+    /// the program is not running, so no administrator prompt is needed.
+    SetListening {
+        enabled: bool,
+    },
 }
 
 impl Request {
@@ -192,6 +197,7 @@ impl Request {
             Request::FileData { .. } => "file_data",
             Request::FileEnd => "file_end",
             Request::Shutdown => "shutdown",
+            Request::SetListening { .. } => "set_listening",
         }
     }
 }

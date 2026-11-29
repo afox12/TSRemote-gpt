@@ -41,6 +41,14 @@ fn monitors_source(action: &str, result: &str) -> String {
     )
 }
 
+fn count_source(target: u32, result: &str) -> String {
+    format!(
+        "& {{\n{MONITORS_SCRIPT}\n}} -Action {} -Target {target} -MaxMonitors {MAX_VIRTUAL_MONITORS} -ResultPath {}",
+        ps_literal("set"),
+        ps_literal(result)
+    )
+}
+
 fn mode_source(width: u32, height: u32, result: &str) -> String {
     format!(
         "& {{\n{MONITORS_SCRIPT}\n}} -Action {} -Width {width} -Height {height} -MaxMonitors {MAX_VIRTUAL_MONITORS} -ResultPath {}",
@@ -120,20 +128,36 @@ fn run_script(
 /// The driver keeps its monitor count in `vdd_settings.xml` and reads it when
 /// the adapter starts, so the script rewrites the count and restarts the
 /// device. Every other setting is preserved and the device is never removed.
-pub fn set_monitor_count(add: bool) -> std::result::Result<String, String> {
+pub fn set_monitor_count(add: bool) -> std::result::Result<(u32, String), String> {
     let detail =
         edit_monitors(move |report| monitors_source(if add { "add" } else { "remove" }, report))?;
     let count = detail
         .strip_prefix("count=")
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    Ok(if count == 0 {
+    let message = if count == 0 {
         "已移除全部虚拟屏（0 个）；可用“＋ 虚拟屏”重新添加。".to_owned()
     } else if add {
         format!("已新增虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
     } else {
         format!("已删除一个虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
-    })
+    };
+    Ok((count, message))
+}
+
+/// Sets the number of virtual monitors to an absolute value, used to give a
+/// finished session's monitors back in one adapter restart.
+pub fn set_monitor_count_to(target: u32) -> std::result::Result<u32, String> {
+    if target > MAX_VIRTUAL_MONITORS {
+        return Err(format!(
+            "虚拟屏最多 {MAX_VIRTUAL_MONITORS} 个，无法设置为 {target}。"
+        ));
+    }
+    let detail = edit_monitors(|report| count_source(target, report))?;
+    Ok(detail
+        .strip_prefix("count=")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(target))
 }
 
 /// Offers one exact mode on the virtual display driver of THIS computer.

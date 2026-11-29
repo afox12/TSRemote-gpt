@@ -148,9 +148,18 @@ impl From<NetworkError> for SessionError {
     fn from(error: NetworkError) -> Self {
         let kind = match &error {
             NetworkError::ConnectTimeout { .. } | NetworkError::TimedOut => FailureKind::Timeout,
-            NetworkError::IdentityMismatch | NetworkError::NoPeerIdentity => {
-                FailureKind::IdentityMismatch
+            NetworkError::IdentityMismatch => {
+                // The peer proved a different device key than the one pinned
+                // for its Tailscale node: it was reinstalled, or it now runs
+                // from a different data directory. Re-pairing replaces the pin.
+                return Self::new(
+                    FailureKind::IdentityMismatch,
+                    format!(
+                        "{error}。对方设备身份与本机记录不一致（对方可能更换了数据目录、重装或切换了数据来源）。恢复方法：在对方运行 tsremote.exe pair 取得配对码，再在本机执行 tsremote.exe connect --pair <配对码> <对方设备名>。"
+                    ),
+                );
             }
+            NetworkError::NoPeerIdentity => FailureKind::IdentityMismatch,
             NetworkError::Protocol(_) => FailureKind::Protocol,
             NetworkError::Config(_) => FailureKind::InvalidRequest,
             NetworkError::ClosedByPeer { code, .. } => match *code {

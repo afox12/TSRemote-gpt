@@ -124,10 +124,10 @@ impl App {
             if ui
                 .checkbox(
                     &mut self.preferences.stop_background_on_exit,
-                    "退出程序时停止被控后台（需管理员授权）",
+                    "退出程序时停止接收被控连接",
                 )
                 .on_hover_text(
-                    "关闭后，本机在退出 TS Remote 后仍可被远控；开启时退出会停止后台，需重新打开程序才能被控。",
+                    "开启时退出程序会立即断开并拒绝新的远控连接（后台保留、无需管理员授权），重新打开程序即恢复；关闭后退出仍可被远控。",
                 )
                 .changed()
             {

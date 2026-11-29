@@ -123,6 +123,10 @@ pub(crate) struct Shared {
     pub shutdown: watch::Sender<bool>,
     /// Set when a client asks a console-mode daemon to stop.
     pub stop_request: watch::Sender<bool>,
+    /// Whether new incoming connections are accepted. The window clears this
+    /// while the program is not running, so the device cannot be controlled
+    /// until it is started again. No administrator rights are involved.
+    pub accepting_incoming: watch::Sender<bool>,
     pub started: Instant,
     pub listener: Mutex<ListenerView>,
     pub agent: Mutex<AgentView>,
@@ -156,6 +160,9 @@ pub(crate) struct Shared {
     pub capture_target: Mutex<Option<(u64, VideoRequest)>>,
     pub capture_fence: CaptureFence,
     pub virtual_display_installing: AtomicBool,
+    /// Monitor count before the current view added virtual monitors; leaving
+    /// the view restores it.
+    pub virtual_monitor_baseline: Mutex<Option<u32>>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

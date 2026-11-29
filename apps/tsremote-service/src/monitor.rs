@@ -59,14 +59,24 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
     {
         Err("被控端已有一个虚拟屏任务，请稍后刷新。".to_owned())
     } else {
+        let added = matches!(task, VirtualTask::Count(true));
         let result = tokio::task::spawn_blocking(move || match task {
-            VirtualTask::Count(add) => tsremote_platform::virtual_display::set_monitor_count(add),
+            VirtualTask::Count(add) => tsremote_platform::virtual_display::set_monitor_count(add)
+                .map(|(count, message)| (Some(count), message)),
             VirtualTask::Mode(width, height) => {
                 tsremote_platform::virtual_display::ensure_mode(width, height)
+                    .map(|message| (None, message))
             }
         })
         .await
         .unwrap_or_else(|error| Err(format!("被控端虚拟屏任务异常：{error}")));
+        // Remember how many monitors existed before this view added one, so
+        // leaving it can give them back in a single restart.
+        if let Ok((Some(count), _)) = &result
+            && added
+        {
+            lock(&shared.virtual_monitor_baseline).get_or_insert(count.saturating_sub(1));
+        }
         shared
             .virtual_display_installing
             .store(false, Ordering::SeqCst);
@@ -88,7 +98,7 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
         result
     };
     let result = match result {
-        Ok(reason) => VirtualDisplayInstallResult {
+        Ok((_, reason)) => VirtualDisplayInstallResult {
             ok: true,
             reason: tsremote_protocol::message::truncate_reason(reason),
         },
@@ -101,6 +111,36 @@ async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, task: Vi
         .manager
         .send_virtual_display_install_result(local_id, result)
         .await;
+}
+
+/// Gives back the virtual monitors a finished view added, in one adapter
+/// restart, and asks the agent for the current list.
+async fn reclaim_virtual_monitors(shared: Arc<Shared>) {
+    let Some(baseline) = lock(&shared.virtual_monitor_baseline).take() else {
+        return;
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        tsremote_platform::virtual_display::set_monitor_count_to(baseline)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("被控端虚拟屏回收异常：{error}")));
+    match result {
+        Ok(count) => tracing::info!(count, "virtual monitors of the finished view reclaimed"),
+        Err(reason) => tracing::warn!(%reason, "cannot reclaim the virtual monitors"),
+    }
+    let refresh = ServiceMessage::ConfigureHostDisplay {
+        request: tsremote_protocol::message::HostDisplayConfigure {
+            action: tsremote_protocol::message::HostDisplayAction::Refresh,
+        },
+    };
+    let _ = shared.agent_cmd.send(refresh.clone());
+    let commands = shared.agent_cmd.clone();
+    tokio::spawn(async move {
+        for delay in [2u64, 6] {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let _ = commands.send(refresh.clone());
+        }
+    });
 }
 
 async fn install_remote_virtual_display(shared: Arc<Shared>, local_id: u64) {
@@ -243,6 +283,8 @@ pub(crate) async fn forward_session_events(
                         };
                         if was_target {
                             tracing::info!(session = local_id, "screen sharing ended");
+                            let shared = shared.clone();
+                            tokio::spawn(reclaim_virtual_monitors(shared));
                         }
                         SessionEvent::VideoStopped { local_id }
                     }

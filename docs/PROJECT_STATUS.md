@@ -561,12 +561,32 @@ Implemented from the owner's report:
 | GUI tests | PASS | 107 passed, including `following_one_monitor_never_changes_another` and `a_virtual_monitor_without_the_size_asks_the_driver_to_add_it` |
 | Other suites | PASS | protocol 62, platform 85 (1 ignored), service, agent, audio, capture, codec, session, network |
 | Real desktop codec test | FAILED (environment) | `the_real_desktop_survives_encoding_and_decoding` on this machine's live 4K desktop; unchanged by this round and not weakened |
-| Release and ZIP | PASS | x64 EXE 24,496,640 bytes; 14 files verified against the manifest, including `TESTING_0.2.12.zh-CN.md` |
+| Release and ZIP | PASS | x64 EXE 24,616,448 bytes; 14 files verified against the manifest, including `TESTING_0.2.12.zh-CN.md` (rebuilt after the follow-up) |
 | Real driver add/remove/ensure-mode | PENDING_TEST | No VDD on this machine; the script paths were never executed against a real adapter |
 | Two-machine keyboard/clipboard/fullscreen | PENDING_TEST | Needs a person and two computers |
 
 Local package: `dist/TSRemote-0.2.12-x64.zip`. ZIP SHA-256:
-`48fd3736c5a0e6434d4890ddedb0aa1694fbe5c666c546e2eeb8d8b4e30e9092`.
+`759cfa03927e95d25ffc2779f5b8e617a671a928073923806b9b6033042c9325`.
+
+### 13.1 Owner follow-up (same day)
+
+* Quitting no longer asks for administrator rights: the window sends
+  `Request::SetListening { enabled: false }` over the local control pipe. The
+  listener closes, incoming sessions from other devices end, and the status
+  shows "已暂停接收连接"; opening the program again sends
+  `SetListening { true }` and the listener re-binds. The installed service and
+  its data are untouched, so no UAC prompt appears on exit.
+* Leaving a remote view reclaims the virtual monitors it added: the background
+  remembers the monitor count from before the first add
+  (`Shared::virtual_monitor_baseline`) and restores it with one
+  `virtual-display-monitors.ps1 -Action set -Target N` call plus one adapter
+  restart, then refreshes the agent's list. Monitors that existed before the
+  view are kept.
+* An identity mismatch now explains itself: the session error carries the
+  recovery steps (`tsremote.exe pair` on the other device, then
+  `tsremote.exe connect --pair <code> <device>`), because a peer that changed
+  its data directory, was reinstalled or switched data source has a new device
+  key that no longer matches the pin.
 
 **Deferred, with reason:** "仅使用虚拟屏" still only changes the capture target.
 Turning the physical displays off and back on needs `SetDisplayConfig` with a
