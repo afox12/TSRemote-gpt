@@ -512,7 +512,9 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                         });
                     }
                     Message::VideoRequest(request) => {
-                        if incoming && permissions.contains(Permissions::VIEW_SCREEN) {
+                        let supported = request.display != tsremote_protocol::message::VideoRequest::ALL_DISPLAYS
+                            || entry.with(|state| state.peer_capabilities.contains(tsremote_protocol::Capabilities::HOST_DISPLAYS));
+                        if incoming && permissions.contains(Permissions::VIEW_SCREEN) && supported {
                             entry.with(|s| s.video_active = true);
                             let _ = events.send(SessionEvent::VideoRequested {
                                 local_id: entry.local_id,
@@ -607,6 +609,22 @@ pub(crate) async fn run_session(ctx: LoopContext<'_>) -> LoopExit {
                     Message::HostDevicesState(state) => {
                         if !incoming && entry.with(|s| s.peer_capabilities.contains(tsremote_protocol::Capabilities::HOST_DEVICES)) {
                             let _ = events.send(SessionEvent::HostDevicesState { local_id: entry.local_id, state });
+                        }
+                    }
+                    Message::HostDisplayConfigure(request) => {
+                        let authorized = incoming
+                            && permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT)
+                            && entry.with(|s| s.video_active && s.peer_capabilities.contains(tsremote_protocol::Capabilities::HOST_DISPLAYS));
+                        if authorized {
+                            let _ = events.send(SessionEvent::HostDisplayConfigure { local_id: entry.local_id, request });
+                        } else {
+                            let refusal = Message::Error(ErrorMessage::non_fatal(ErrorCode::PERMISSION_DENIED, "请先打开远控画面，并确认画面和键鼠权限。"));
+                            if let Err(e) = writer.send(session_id, &refusal).await { break LoopExit::Failed(e.into()); }
+                        }
+                    }
+                    Message::HostDisplayState(state) => {
+                        if !incoming && entry.with(|s| s.peer_capabilities.contains(tsremote_protocol::Capabilities::HOST_DISPLAYS)) {
+                            let _ = events.send(SessionEvent::HostDisplayState { local_id: entry.local_id, state });
                         }
                     }
                     Message::VirtualDisplayInstall => {

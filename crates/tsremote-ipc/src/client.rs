@@ -105,6 +105,27 @@ pub struct ControlClient {
     reader_task: tokio::task::JoinHandle<()>,
 }
 
+fn validate_background(ipc_version: u32, app_version: &str) -> Result<(), ClientError> {
+    let incompatible =
+        |message| ClientError::Service(IpcError::new("incompatible_version", message));
+    if ipc_version != crate::IPC_VERSION {
+        return Err(incompatible(format!(
+            "后台 IPC 版本 {ipc_version} 与当前程序要求的 {} 不兼容，请更新程序和后台。",
+            crate::IPC_VERSION,
+        )));
+    }
+    let minimum = tsremote_core::version::MIN_BACKGROUND_VERSION;
+    match tsremote_core::version::background_compatible(app_version, minimum) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(incompatible(format!(
+            "后台 v{app_version} 低于当前程序要求的 v{minimum}，请更新后台。",
+        ))),
+        Err(error) => Err(incompatible(format!(
+            "无法确认后台版本，未建立事件订阅：{error}",
+        ))),
+    }
+}
+
 impl ControlClient {
     /// Connects to the control pipe `name`.
     pub async fn connect(name: &str, timeout: Duration) -> Result<Self, ClientError> {
@@ -220,10 +241,27 @@ impl ControlClient {
         &self,
         timeout: Duration,
     ) -> Result<mpsc::UnboundedReceiver<Event>, ClientError> {
+        // GetStatus deliberately remains available without compatibility checks:
+        // startup uses it to discover and update a previous background. Probe
+        // before sending a new request an older service cannot deserialize.
+        match self.call(Request::GetStatus, timeout).await? {
+            Response::Status(status) => {
+                validate_background(status.ipc_version, &status.app_version)?;
+            }
+            other => return Err(ClientError::Unexpected(format!("{other:?}"))),
+        }
         let receiver = self.events.lock().await.take().ok_or_else(|| {
             ClientError::Unexpected("events were already subscribed on this connection".into())
         })?;
-        match self.call(Request::Subscribe, timeout).await? {
+        match self
+            .call(
+                Request::SubscribeVersioned {
+                    ipc_version: crate::IPC_VERSION,
+                },
+                timeout,
+            )
+            .await?
+        {
             Response::Ok => Ok(receiver),
             other => Err(ClientError::Unexpected(format!("{other:?}"))),
         }
@@ -319,6 +357,22 @@ mod tests {
     use tokio::net::windows::named_pipe::NamedPipeServer;
     use tsremote_platform::pipe::{PipeAccess, PipeListener};
     use tsremote_platform::security::current_user_sid;
+
+    #[test]
+    fn incompatible_backgrounds_cannot_start_event_subscriptions() {
+        let minimum = tsremote_core::version::MIN_BACKGROUND_VERSION;
+        assert!(validate_background(crate::IPC_VERSION, minimum).is_ok());
+        assert!(validate_background(crate::IPC_VERSION, "99.0.0").is_ok());
+        for (ipc_version, app_version) in [
+            (1, minimum),
+            (crate::IPC_VERSION + 1, minimum),
+            (crate::IPC_VERSION, "0.2.9"),
+            (crate::IPC_VERSION, "unknown"),
+        ] {
+            let error = validate_background(ipc_version, app_version).unwrap_err();
+            assert_eq!(error.service_kind(), Some("incompatible_version"));
+        }
+    }
 
     async fn connected_pair() -> (ControlClient, NamedPipeServer) {
         static NEXT: AtomicU64 = AtomicU64::new(0);

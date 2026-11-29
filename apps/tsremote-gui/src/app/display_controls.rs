@@ -90,10 +90,17 @@ impl App {
             return;
         }
         let state = self.backend.read(|m| {
-            m.desktop_state
-                .as_ref()
-                .filter(|(id, s)| *id == viewing.local_id && s.display == viewing.wanted_display)
-                .map(|(_, s)| s.clone())
+            m.desktop_states
+                .get(&(viewing.local_id, viewing.wanted_display))
+                .cloned()
+                .or_else(|| {
+                    m.desktop_state
+                        .as_ref()
+                        .filter(|(id, s)| {
+                            *id == viewing.local_id && s.display == viewing.wanted_display
+                        })
+                        .map(|(_, s)| s.clone())
+                })
         });
         let Some(state) = state else {
             return;
@@ -134,21 +141,23 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.release_remote_input(viewing.local_id);
-                    self.follow_attempt = None;
-                    self.backend.send(Command::SelectDisplay {
-                        local_id: viewing.local_id,
-                        display: index as u8,
-                    });
+                    self.select_remote_display(viewing, index as u8);
                 }
             }
             ui.separator();
         }
         let state = self.backend.read(|m| {
-            m.desktop_state
-                .as_ref()
-                .filter(|(id, s)| *id == viewing.local_id && s.display == viewing.wanted_display)
-                .map(|(_, s)| s.clone())
+            m.desktop_states
+                .get(&(viewing.local_id, viewing.wanted_display))
+                .cloned()
+                .or_else(|| {
+                    m.desktop_state
+                        .as_ref()
+                        .filter(|(id, s)| {
+                            *id == viewing.local_id && s.display == viewing.wanted_display
+                        })
+                        .map(|(_, s)| s.clone())
+                })
         });
         let Some(state) = state else {
             ui.small("等待被控端报告显示模式；请确认两端均为新版。");

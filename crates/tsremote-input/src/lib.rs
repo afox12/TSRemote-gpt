@@ -69,7 +69,7 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
                 mouseData: data as u32,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: tsremote_platform::keyboard::REMOTE_INPUT_MARKER,
             },
         },
     }
@@ -84,7 +84,7 @@ fn key(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
                 wScan: scan,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: tsremote_platform::keyboard::REMOTE_INPUT_MARKER,
             },
         },
     }

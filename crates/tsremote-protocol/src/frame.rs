@@ -338,6 +338,25 @@ mod tests {
                 ok: true,
                 reason: "controlled PC driver installed".into(),
             }),
+            Message::HostDisplayConfigure(crate::message::HostDisplayConfigure {
+                action: crate::message::HostDisplayAction::OnlyVirtual { enabled: true },
+            }),
+            Message::HostDisplayState(crate::message::HostDisplayState {
+                targets: vec![crate::message::HostDisplayTarget {
+                    device: r"\.DISPLAY1".into(),
+                    name: "Virtual Display".into(),
+                    active: true,
+                    is_virtual: true,
+                    scale_percent: Some(100),
+                    index: Some(0),
+                    left: 0,
+                    top: 0,
+                    width: 1920,
+                    height: 1080,
+                }],
+                only_virtual: true,
+                virtual_limit: 4,
+            }),
         ]
     }
 

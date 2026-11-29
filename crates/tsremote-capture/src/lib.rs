@@ -37,10 +37,13 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+mod composite;
 mod gdi;
 
 /// Bytes per pixel of a captured frame (BGRA).
 pub const BYTES_PER_PIXEL: usize = 4;
+/// Capture the bounding rectangle of every active display in one picture.
+pub const ALL_DISPLAYS: u32 = 255;
 
 /// Avoid retrying D3D creation on every frame while UAC owns the desktop.
 const RECOVERY_INTERVAL: Duration = Duration::from_millis(250);
@@ -51,6 +54,9 @@ pub enum CaptureError {
     /// The display does not exist.
     #[error("display {0} does not exist")]
     NoSuchDisplay(u32),
+    /// A desktop is too large to capture within the bounded raster budget.
+    #[error("unsupported desktop geometry: {0}")]
+    InvalidGeometry(String),
     /// The process has no access to a desktop that can be duplicated (for
     /// example: a service in session 0, or no display attached).
     #[error("the desktop cannot be captured from this process: {0}")]
@@ -80,7 +86,7 @@ impl CaptureError {
                     | DXGI_ERROR_SESSION_DISCONNECTED
                     | DXGI_ERROR_UNSUPPORTED
             ),
-            Self::NoSuchDisplay(_) => false,
+            Self::NoSuchDisplay(_) | Self::InvalidGeometry(_) => false,
         }
     }
 }
@@ -222,6 +228,7 @@ pub fn displays() -> Result<Vec<DisplayInfo>, CaptureError> {
 ///
 /// Create and use a capturer on one thread.
 pub struct Capturer {
+    composite: Option<Box<composite::Capture>>,
     device: Option<Device>,
     gdi: Option<gdi::Capture>,
     duplication: Option<IDXGIOutputDuplication>,
@@ -259,6 +266,21 @@ fn duplicate(
 impl Capturer {
     /// Starts capturing the display with the given index (0 = first).
     pub fn new(display_index: u32) -> Result<Self, CaptureError> {
+        if display_index == ALL_DISPLAYS {
+            let composite = composite::Capture::new()?;
+            return Ok(Self {
+                display: composite.display().clone(),
+                composite: Some(Box::new(composite)),
+                device: None,
+                gdi: None,
+                duplication: None,
+                staging: None,
+                frame_buffer: Vec::new(),
+                holding: false,
+                next_retry: Instant::now(),
+                generation: 0,
+            });
+        }
         let display = displays()?
             .into_iter()
             .find(|display| display.index == display_index)
@@ -279,6 +301,7 @@ impl Capturer {
             Err(error) => return Err(error),
         };
         Ok(Self {
+            composite: None,
             device,
             gdi,
             duplication,
@@ -312,6 +335,9 @@ impl Capturer {
 
     /// The ordinary desktop is temporarily unavailable (for example UAC).
     pub fn is_recovering(&self) -> bool {
+        if let Some(composite) = &self.composite {
+            return composite.is_recovering();
+        }
         self.duplication.is_none() && self.gdi.is_none()
     }
 
@@ -398,6 +424,12 @@ impl Capturer {
     /// is temporarily not capturable (mode change, secure desktop). The first
     /// call returns the current image.
     pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<Frame>, CaptureError> {
+        if let Some(composite) = &mut self.composite {
+            let result = composite.frame(timeout_ms, std::mem::take(&mut self.frame_buffer));
+            self.display = composite.display().clone();
+            self.generation = composite.generation();
+            return result;
+        }
         if self.is_recovering() {
             if Instant::now() < self.next_retry {
                 return Ok(None);

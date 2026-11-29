@@ -256,6 +256,30 @@ pub(crate) async fn forward_session_events(
                         }
                         continue;
                     }
+                    SessionEvent::HostDisplayConfigure { local_id, request } => {
+                        let accepted = shared.agent_connected.load(Ordering::SeqCst)
+                            && shared
+                                .capture_fence
+                                .with_owner(&shared.capture_target, local_id, || {
+                                    let _ = shared
+                                        .agent_cmd
+                                        .send(ServiceMessage::ConfigureHostDisplay { request });
+                                })
+                                .is_some();
+                        if !accepted {
+                            let manager = shared.manager.clone();
+                            tokio::spawn(async move {
+                                let _ = manager
+                                    .send_notice(
+                                        local_id,
+                                        "[display-settings] 当前远控画面已停止，未修改显示拓扑。"
+                                            .into(),
+                                    )
+                                    .await;
+                            });
+                        }
+                        continue;
+                    }
                     SessionEvent::VirtualDisplayInstall { local_id } => {
                         let shared = shared.clone();
                         tokio::spawn(install_remote_virtual_display(shared, local_id));

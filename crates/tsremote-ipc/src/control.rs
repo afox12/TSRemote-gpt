@@ -86,6 +86,10 @@ pub enum Request {
         local_id: u64,
         request: tsremote_protocol::message::HostDevicesConfigure,
     },
+    ConfigureHostDisplay {
+        local_id: u64,
+        request: tsremote_protocol::message::HostDisplayConfigure,
+    },
     /// Install the bundled signed driver on the controlled computer.
     InstallVirtualDisplay {
         local_id: u64,
@@ -132,8 +136,12 @@ pub enum Request {
     },
     /// The file is complete; answered with [`Response::FileSaved`].
     FileEnd,
-    /// Asks the service to push [`Event`]s on this connection.
+    /// Legacy IPC 1 subscription, retained so newer services can explain an upgrade.
     Subscribe,
+    /// Subscribes only when this client can decode the service's event schema.
+    SubscribeVersioned {
+        ipc_version: u32,
+    },
     /// Stops a service running in console mode.
     Shutdown,
 }
@@ -148,6 +156,7 @@ impl Request {
                 | Request::ListSessions
                 | Request::ListTrusted
                 | Request::Subscribe
+                | Request::SubscribeVersioned { .. }
         )
     }
 
@@ -166,11 +175,13 @@ impl Request {
             Request::Revoke { .. } => "revoke",
             Request::SetIncomingAllowed { .. } => "set_incoming_allowed",
             Request::Subscribe => "subscribe",
+            Request::SubscribeVersioned { .. } => "subscribe_versioned",
             Request::StartVideo { .. } => "start_video",
             Request::StopVideo { .. } => "stop_video",
             Request::ConfigureDesktop { .. } => "configure_desktop",
             Request::ConfigureSecurity { .. } => "configure_security",
             Request::ConfigureHostDevices { .. } => "configure_host_devices",
+            Request::ConfigureHostDisplay { .. } => "configure_host_display",
             Request::InstallVirtualDisplay { .. } => "install_virtual_display",
             Request::Input { .. } => "input",
             Request::Clipboard { .. } => "clipboard",
@@ -560,6 +571,9 @@ mod tests {
                 allowed: false,
             },
             Request::Subscribe,
+            Request::SubscribeVersioned {
+                ipc_version: crate::IPC_VERSION,
+            },
             Request::Shutdown,
             Request::StartVideo {
                 local_id: 1,
@@ -588,6 +602,12 @@ mod tests {
     fn only_queries_are_read_only() {
         assert!(Request::GetStatus.is_read_only());
         assert!(Request::Subscribe.is_read_only());
+        assert!(
+            Request::SubscribeVersioned {
+                ipc_version: crate::IPC_VERSION,
+            }
+            .is_read_only()
+        );
         for request in [
             Request::StartPairing,
             Request::CancelPairing,

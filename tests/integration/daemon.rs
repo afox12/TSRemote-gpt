@@ -83,6 +83,35 @@ async fn stopping_an_unknown_view_reports_the_remote_cleanup_error() {
     node.cleanup().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_subscriptions_reject_legacy_clients_without_hiding_upgrade_status() {
+    let node = TestDaemon::loopback("versioned-subscription").await;
+    let client = node.client().await;
+    for request in [
+        Request::Subscribe,
+        Request::SubscribeVersioned { ipc_version: 1 },
+        Request::SubscribeVersioned {
+            ipc_version: tsremote_ipc::IPC_VERSION + 1,
+        },
+    ] {
+        let error = call(&client, request).await.unwrap_err();
+        assert_eq!(error.service_kind(), Some("incompatible_version"));
+        let Response::Status(status) = call(&client, Request::GetStatus).await.unwrap() else {
+            panic!("upgrade detection must remain available");
+        };
+        assert_eq!(status.ipc_version, tsremote_ipc::IPC_VERSION);
+    }
+    let mut events = client.subscribe(TIMEOUT).await.unwrap();
+    let _code = start_pairing(&client).await;
+    let event = tokio::time::timeout(TIMEOUT, events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(event, Event::PairingChanged { active: true }));
+    drop(client);
+    node.cleanup().await;
+}
+
 // ------------------------------------------------------------------------- //
 // Loopback mode
 // ------------------------------------------------------------------------- //

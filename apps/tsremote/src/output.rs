@@ -527,6 +527,7 @@ pub fn session_event(
         | SessionEvent::DesktopConfigure { .. }
         | SessionEvent::SecurityConfigure { .. }
         | SessionEvent::HostDevicesConfigure { .. }
+        | SessionEvent::HostDisplayConfigure { .. }
         | SessionEvent::VirtualDisplayInstall { .. }
         | SessionEvent::SecurityState { .. }
         | SessionEvent::Input { .. }
@@ -535,6 +536,11 @@ pub fn session_event(
         | SessionEvent::MicrophoneFrame { .. }
         | SessionEvent::ScreenInfo { .. }
         | SessionEvent::Clipboard { .. } => None,
+        SessionEvent::HostDisplayState { local_id, state } => Some(format!(
+            "session {local_id}: remote display topology {} target(s), only virtual={}",
+            state.targets.len(),
+            state.only_virtual,
+        )),
     }
 }
 

@@ -88,6 +88,12 @@ fn text_and_watcher_on_a_private_clipboard() {
     clipboard::write_text("already there").unwrap();
     let mut watcher = TextWatcher::new(1024);
     assert_eq!(watcher.poll(), None, "existing content is not reported");
+    assert_eq!(
+        watcher.snapshot().unwrap().as_deref(),
+        Some("already there"),
+        "explicit paste includes text copied before the viewer was focused"
+    );
+    assert_eq!(watcher.poll(), None, "paste snapshot must not echo");
     clipboard::write_text("copied locally").unwrap();
     assert_eq!(watcher.poll().as_deref(), Some("copied locally"));
     assert_eq!(watcher.poll(), None);

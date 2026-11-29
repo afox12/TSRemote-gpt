@@ -194,6 +194,8 @@ flag_set! {
         HOST_DEVICES = 1 << 18 => "host-devices",
         /// TSRP 1.4: install the pinned virtual display driver on the host.
         VIRTUAL_DISPLAY_INSTALL = 1 << 19 => "virtual-display-install",
+        /// TSRP 1.5: Windows display topology, virtual targets and per-monitor scale.
+        HOST_DISPLAYS = 1 << 20 => "host-displays",
         /// Current Tailscale node identity and per-node authorization replace
         /// manual pairing. Proofs remain bound to the mutually authenticated TLS channel.
         TAILNET_AUTH = 1 << 17 => "tailnet-auth",
@@ -218,6 +220,7 @@ impl Capabilities {
                 | Self::EXTENDED_DISPLAY_MODES.0
                 | Self::HOST_DEVICES.0
                 | Self::VIRTUAL_DISPLAY_INSTALL.0
+                | Self::HOST_DISPLAYS.0
                 | Self::TAILNET_AUTH.0,
         )
     }

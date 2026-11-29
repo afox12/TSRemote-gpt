@@ -515,6 +515,19 @@ mod tests {
     }
 
     #[test]
+    fn display_protocol_upgrade_replaces_the_previous_background() {
+        assert!(background_needs_update("0.2.9", VERSION, MIN_BACKGROUND_VERSION,).unwrap());
+        for state in [RunState::Running, RunState::Stopped] {
+            assert_eq!(
+                decide(None, state, Some("0.2.9"), VERSION, MIN_BACKGROUND_VERSION).unwrap(),
+                Action::Update,
+            );
+        }
+        assert!(!background_needs_update(VERSION, VERSION, MIN_BACKGROUND_VERSION,).unwrap());
+        assert!(!background_needs_update("99.0.0", VERSION, MIN_BACKGROUND_VERSION,).unwrap());
+    }
+
+    #[test]
     fn release_and_prerelease_order_prevents_downgrades() {
         assert_eq!(
             compare_versions("0.2.4", "0.2.4-beta.1").unwrap(),

@@ -1,7 +1,7 @@
 //! Focus-scoped capture of the remote viewer's physical keyboard.
 //!
-//! The hook has no effect until the viewer enables it, never captures injected
-//! input, and fails open when another window has the foreground. F8 always
+//! The hook has no effect until the viewer enables it, ignores this program's
+//! own injected input, and fails open for another foreground window. F8 always
 //! remains local and disarms capture until the viewer explicitly arms it again.
 //! Events live only in a small in-memory queue; nothing is recorded or logged.
 
@@ -19,15 +19,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HHOOK,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const UPDATE_HOOK: u32 = WM_APP + 23;
 const MAX_QUEUED_EVENTS: usize = 512;
 const VK_F8: u16 = 0x77;
 const LOCAL_REPLAY_MARKER: usize = 0x5453_524b;
+/// Distinguishes our remote injection from a local software/remote keyboard.
+/// Those other keyboards must obey the viewer's shortcut capture too.
+pub const REMOTE_INPUT_MARKER: usize = 0x5453_5249;
+
+fn capture_key_source(vk: u32, marker: usize) -> bool {
+    marker != LOCAL_REPLAY_MARKER && marker != REMOTE_INPUT_MARKER && vk != 0xe7
+}
 
 fn owns_foreground(owner: usize, foreground: usize, owner_pid: u32, foreground_pid: u32) -> bool {
     owner != 0 && owner == foreground && owner_pid == foreground_pid
@@ -231,7 +238,8 @@ thread_local! {
 /// Physical keyboard capture while a remote picture owns keyboard focus.
 ///
 /// Physical keys are suppressed before the local IME and drained here.
-/// Injected/software keyboard events keep using the normal window stream.
+/// Software virtual keys are captured too. Unicode (VK_PACKET) keeps using
+/// the normal window stream; our own remote injection cannot loop back.
 /// Always send release events to the current remote peer before changing
 /// peers or closing the view. Drop unhooks the local keyboard; the agent's
 /// existing session teardown releases input if the peer is already gone.
@@ -514,9 +522,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         // SAFETY: Windows supplies a live KBDLLHOOKSTRUCT for the duration
         // of this keyboard callback.
         let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if key.dwExtraInfo != LOCAL_REPLAY_MARKER
-            && key.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) == 0
-        {
+        if capture_key_source(key.vkCode, key.dwExtraInfo) {
             let suppress = HOOK_STATE.with(|slot| {
                 let slot = slot.borrow();
                 let Some(shared) = slot.as_ref() else {
@@ -595,6 +601,24 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn software_shortcuts_are_captured_without_recapturing_remote_or_unicode_input() {
+        for vk in [0x5b, 0x56, 0xa2, 0x43] {
+            assert!(capture_key_source(vk, 0));
+            assert!(capture_key_source(vk, 123));
+            assert!(!capture_key_source(vk, REMOTE_INPUT_MARKER));
+            assert!(!capture_key_source(vk, LOCAL_REPLAY_MARKER));
+        }
+        assert!(!capture_key_source(0xe7, 0));
+        let mut state = CaptureState::default();
+        state.set_active(true);
+        for (vk, down) in [(0x5b, true), (0x56, true), (0x56, false), (0x5b, false)] {
+            assert!(capture_key_source(vk, 123));
+            assert!(state.key(vk as u16, down));
+        }
+        assert_eq!(state.take_events().len(), 4);
+    }
 
     #[test]
     fn native_shortcut_hook_installs_and_stops_without_keyboard_injection() {

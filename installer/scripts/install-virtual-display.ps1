@@ -33,7 +33,18 @@ try {
     Expand-Archive -LiteralPath $SourceZip -DestinationPath $extract
     $inf = Join-Path $extract 'VirtualDisplayDriver\MttVDD.inf'
     $cat = Join-Path $extract 'VirtualDisplayDriver\mttvdd.cat'
-    if ((Get-AuthenticodeSignature -LiteralPath $cat).Status -ne 'Valid') { throw 'Windows cannot validate the driver catalog signature; no device was created.' }
+    $signature = Get-AuthenticodeSignature -LiteralPath $cat
+    if ($signature.Status -ne 'Valid' -or -not $signature.SignerCertificate) { throw 'Windows cannot validate the driver catalog signature; no device was created.' }
+    # A valid Authenticode chain is distinct from publisher trust. Session 0
+    # cannot show the Windows publisher prompt and otherwise fails E0000242.
+    # Trust only this pinned package's validated signing leaf, never a root CA.
+    $publisher = [Security.Cryptography.X509Certificates.X509Store]::new('TrustedPublisher','LocalMachine')
+    try {
+        $publisher.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+        if (-not ($publisher.Certificates | Where-Object { $_.Thumbprint -eq $signature.SignerCertificate.Thumbprint })) {
+            $publisher.Add($signature.SignerCertificate)
+        }
+    } finally { $publisher.Close() }
     # VDD reads VDDPATH, not the INF extraction directory. Preserve existing settings.
     $key = 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver'
     $existing = Get-ItemProperty -LiteralPath $key -Name VDDPATH -ErrorAction SilentlyContinue
@@ -65,21 +76,37 @@ public static class TSRemoteVddSetup {
  [DllImport("setupapi.dll",SetLastError=true)] static extern bool SetupDiCallClassInstaller(uint function,IntPtr list,ref Device data);
  [DllImport("setupapi.dll",SetLastError=true)] static extern bool SetupDiDestroyDeviceInfoList(IntPtr list);
  [DllImport("newdev.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr parent,string hardwareId,string inf,uint flags,out bool reboot);
- static void Check(bool ok) { if(!ok) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+ static void Check(bool ok,string stage) { CheckError(ok,stage,Marshal.GetLastWin32Error()); }
+ static void CheckError(bool ok,string stage,int code) {
+  if(!ok) { string detail=new Win32Exception(code).Message;
+   if(unchecked((uint)code)==0xe0000242) detail="Windows does not trust this driver publisher. Check LocalMachine TrustedPublisher policy on the controlled computer.";
+   throw new InvalidOperationException(stage+": "+detail+" (0x"+unchecked((uint)code).ToString("X8")+"). See C:\\Windows\\INF\\setupapi.dev.log.");
+  }
+ }
+ public static bool CompleteUpdate(bool updated,bool create,int error,bool reboot) {
+  // ERROR_NO_MORE_ITEMS means no better driver was found. This is success
+  // only for a device that was already registered before this request.
+  if(!updated && !create && error==259) return false;
+  CheckError(updated,"Install virtual display driver",error);
+  return reboot;
+ }
  public static bool Install(string inf,bool create) {
   Guid g=new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
   IntPtr list=SetupDiCreateDeviceInfoList(ref g,IntPtr.Zero);
-  if(list==new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+  Check(list!=new IntPtr(-1),"Create device list");
   Device d=new Device(); d.cbSize=(uint)Marshal.SizeOf(typeof(Device)); bool registered=false;
   try {
    if(create) {
-    Check(SetupDiCreateDeviceInfoW(list,"MttVDD",ref g,"TS Remote Virtual Display",IntPtr.Zero,1,ref d));
+    Check(SetupDiCreateDeviceInfoW(list,"MttVDD",ref g,"TS Remote Virtual Display",IntPtr.Zero,1,ref d),"Create virtual adapter");
     byte[] id=System.Text.Encoding.Unicode.GetBytes("Root\\MttVDD\0\0");
-    Check(SetupDiSetDeviceRegistryPropertyW(list,ref d,1,id,(uint)id.Length));
-    Check(SetupDiCallClassInstaller(0x19,list,ref d)); registered=true;
+    Check(SetupDiSetDeviceRegistryPropertyW(list,ref d,1,id,(uint)id.Length),"Set hardware ID");
+    Check(SetupDiCallClassInstaller(0x19,list,ref d),"Register virtual adapter"); registered=true;
    }
-   bool reboot; Check(UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero,"Root\\MttVDD",inf,1,out reboot));
-   return reboot;
+   // INSTALLFLAG_NONINTERACTIVE, without INSTALLFLAG_FORCE. Reinstalling an
+   // already current active adapter unnecessarily can require a device restart.
+   bool reboot; bool updated=UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero,"Root\\MttVDD",inf,4,out reboot);
+   int error=Marshal.GetLastWin32Error();
+   return CompleteUpdate(updated,create,error,reboot);
   } catch { if(registered) SetupDiCallClassInstaller(5,list,ref d); throw; }
   finally { SetupDiDestroyDeviceInfoList(list); }
  }
@@ -105,7 +132,9 @@ public static class TSRemoteVddSetup {
     Write-Output $message
     exit 0
 } catch {
-    $message = $_.Exception.Message
+    $failure = $_.Exception
+    while ($failure.InnerException) { $failure = $failure.InnerException }
+    $message = $failure.Message
     if ($ResultPath) { [IO.File]::WriteAllText($ResultPath,$message,[Text.UTF8Encoding]::new($false)) }
     Write-Error $message -ErrorAction Continue
     exit 1

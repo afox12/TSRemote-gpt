@@ -1089,6 +1089,18 @@ impl SessionManager {
         local_id: u64,
         request: VideoRequest,
     ) -> Result<(), SessionError> {
+        if request.display == VideoRequest::ALL_DISPLAYS
+            && !self.entry(local_id)?.with(|state| {
+                state
+                    .peer_capabilities
+                    .contains(tsremote_protocol::Capabilities::HOST_DISPLAYS)
+            })
+        {
+            return Err(SessionError::new(
+                FailureKind::UnsupportedVersion,
+                "被控端不支持多屏合成，请更新两端程序和后台。",
+            ));
+        }
         self.send_control(local_id, Message::VideoRequest(request))
             .await?;
         self.entry(local_id)?
@@ -1290,6 +1302,59 @@ impl SessionManager {
             return Ok(());
         }
         self.send_control(local_id, Message::HostDevicesState(state))
+            .await
+    }
+
+    /// Display changes require the active viewer and input permission.
+    pub async fn configure_host_display(
+        &self,
+        local_id: u64,
+        request: tsremote_protocol::message::HostDisplayConfigure,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        let (capabilities, viewing, permissions, active) = entry.with(|state| {
+            (
+                state.peer_capabilities,
+                state.video_active,
+                state.info.permissions,
+                state.info.state.is_active(),
+            )
+        });
+        if entry.direction != Direction::Outgoing || !active || !viewing {
+            return Err(SessionError::new(
+                FailureKind::InvalidRequest,
+                "请先打开远控画面，再修改显示设置。",
+            ));
+        }
+        if !permissions.contains(Permissions::VIEW_SCREEN | Permissions::CONTROL_INPUT) {
+            return Err(SessionError::new(
+                FailureKind::PermissionDenied,
+                "修改显示设置需要画面与键鼠权限。",
+            ));
+        }
+        if !capabilities.contains(tsremote_protocol::Capabilities::HOST_DISPLAYS) {
+            return Err(SessionError::new(
+                FailureKind::UnsupportedVersion,
+                "被控端不支持多屏设置，请更新两端程序和后台。",
+            ));
+        }
+        self.send_control(local_id, Message::HostDisplayConfigure(request))
+            .await
+    }
+
+    pub async fn send_host_display_state(
+        &self,
+        local_id: u64,
+        state: tsremote_protocol::message::HostDisplayState,
+    ) -> Result<(), SessionError> {
+        let entry = self.entry(local_id)?;
+        if !entry.with(|s| {
+            s.peer_capabilities
+                .contains(tsremote_protocol::Capabilities::HOST_DISPLAYS)
+        }) {
+            return Ok(());
+        }
+        self.send_control(local_id, Message::HostDisplayState(state))
             .await
     }
 

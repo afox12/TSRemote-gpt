@@ -305,7 +305,22 @@ pub(crate) async fn handle_client(shared: Arc<Shared>, pipe: NamedPipeServer, pe
             _ => {}
         }
 
-        if matches!(request, Request::Subscribe) {
+        if matches!(
+            request,
+            Request::Subscribe | Request::SubscribeVersioned { .. }
+        ) {
+            if !matches!(request, Request::SubscribeVersioned { ipc_version } if ipc_version == tsremote_ipc::IPC_VERSION)
+            {
+                let error = IpcError::new(
+                    "incompatible_version",
+                    format!(
+                        "后台事件需要 IPC 版本 {}，请更新程序后重新连接。",
+                        tsremote_ipc::IPC_VERSION,
+                    ),
+                );
+                let _ = out_tx.send(ServerMessage::reply(id, Err(error))).await;
+                continue;
+            }
             if subscription.is_none() {
                 let (mut events, out) = (shared.events.subscribe(), out_tx.clone());
                 subscription = Some(tokio::spawn(async move {
@@ -860,6 +875,13 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
             shared.manager.install_virtual_display(local_id).await?;
             Ok(Response::Ok)
         }
+        Request::ConfigureHostDisplay { local_id, request } => {
+            shared
+                .manager
+                .configure_host_display(local_id, request)
+                .await?;
+            Ok(Response::Ok)
+        }
         Request::Clipboard { local_id, text } => {
             shared.manager.send_clipboard(local_id, text).await?;
             Ok(Response::Ok)
@@ -882,6 +904,7 @@ async fn handle_request(shared: &Shared, request: Request) -> Result<Response, I
         }
         // Handled by the connection loop.
         Request::Subscribe
+        | Request::SubscribeVersioned { .. }
         | Request::StartVideo { .. }
         | Request::StopVideo { .. }
         | Request::SetAudio { .. }

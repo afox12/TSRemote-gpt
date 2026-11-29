@@ -2,6 +2,7 @@
 
 mod control_center;
 mod display_controls;
+mod display_windows;
 mod floating;
 mod local_settings;
 mod microphone_controls;
@@ -58,6 +59,31 @@ fn displayed_size(
 
 fn keyboard_to_remote(control: bool, focused: bool, popup_open: bool) -> bool {
     control && focused && !popup_open
+}
+
+fn clipboard_text_for_paste(text: Option<String>) -> tsremote_platform::Result<String> {
+    text.filter(|text| {
+        !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES && !text.contains('\0')
+    })
+    .ok_or_else(|| {
+        tsremote_platform::PlatformError::InvalidArgument(
+            "剪贴板中没有可同步的文本，或文本超过同步限制".into(),
+        )
+    })
+}
+
+fn suppress_paste_presses(events: &mut Vec<tsremote_protocol::input::InputEvent>) {
+    // A prior frame may already have sent the press. Preserve releases even
+    // when this repeated paste cannot read the clipboard.
+    events.retain(|event| {
+        !matches!(
+            event,
+            tsremote_protocol::input::InputEvent::Key {
+                vk: 0x56 | 0x2d,
+                down: true,
+            }
+        )
+    });
 }
 
 fn enable_picture_keyboard(
@@ -155,6 +181,7 @@ fn screen_events(
         .collect()
 }
 
+#[allow(dead_code)]
 fn paint_remote_picture(
     ui: &mut egui::Ui,
     texture: egui::TextureId,
@@ -163,6 +190,27 @@ fn paint_remote_picture(
     available: egui::Vec2,
     control: bool,
 ) -> (egui::Rect, egui::Response, egui::Rect) {
+    paint_remote_picture_uv(
+        ui,
+        texture,
+        source,
+        scale,
+        available,
+        control,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_remote_picture_uv(
+    ui: &mut egui::Ui,
+    texture: egui::TextureId,
+    source: egui::Vec2,
+    scale: ViewScale,
+    available: egui::Vec2,
+    control: bool,
+    uv: egui::Rect,
+) -> (egui::Rect, egui::Response, egui::Rect) {
     let size = displayed_size(source, available, scale, ui.ctx().pixels_per_point());
     let draw = |ui: &mut egui::Ui, viewport: egui::Vec2| {
         let (area, response) =
@@ -170,12 +218,7 @@ fn paint_remote_picture(
         let picture = egui::Rect::from_center_size(area.center(), size);
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 6.0, Color32::from_rgb(6, 12, 23));
-        painter.image(
-            texture,
-            picture,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        painter.image(texture, picture, uv, Color32::WHITE);
         (picture, response, picture.intersect(ui.clip_rect()))
     };
     match scale {
@@ -242,6 +285,11 @@ pub struct App {
     viewed: Option<u64>,
     /// The remote picture as drawn.
     texture: Option<egui::TextureHandle>,
+    shared_texture: Option<std::sync::Arc<std::sync::Mutex<Option<egui::TextureHandle>>>>,
+    display_windows: Vec<display_windows::DisplayWindow>,
+    selected_display: Option<u8>,
+    borrowed_view: bool,
+    display_detach_request: Option<(u8, Option<egui::Pos2>)>,
     /// Translates what happens over the picture into remote input.
     mapper: InputMapper,
     /// Follows the local clipboard while a remote screen is controlled.
@@ -355,6 +403,11 @@ impl App {
             auto_view: view,
             viewed: None,
             texture: None,
+            shared_texture: None,
+            display_windows: Vec::new(),
+            selected_display: None,
+            borrowed_view: false,
+            display_detach_request: None,
             mapper: InputMapper::default(),
             clipboard: None,
             pending_clipboard: None,
@@ -971,6 +1024,10 @@ impl App {
         self.mapper = InputMapper::default();
         self.meter = RateMeter::default();
         self.texture = None;
+        self.shared_texture = None;
+        self.display_windows.clear();
+        self.selected_display = None;
+        self.display_detach_request = None;
         self.clipboard = None;
         self.pending_clipboard = None;
         self.microphone = None;
@@ -1257,7 +1314,10 @@ impl App {
         self.control_center_open = false;
         self.follow_local_display = false;
         self.release_remote_input(local_id);
-        self.backend.send(Command::StopVideo { local_id });
+        if !self.borrowed_view {
+            self.display_windows.clear();
+            self.backend.send(Command::StopVideo { local_id });
+        }
         self.set_fullscreen(ctx, false);
         self.set_small_window(ctx, false);
         self.toolbar_hidden = false;
@@ -1268,6 +1328,15 @@ impl App {
     }
 
     fn screen_tab(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
+        let composite = viewing.display == VideoRequest::ALL_DISPLAYS;
+        let mut selected_viewing = viewing.clone();
+        if composite {
+            selected_viewing.wanted_display = self.selected_display.unwrap_or(0);
+            selected_viewing.display = selected_viewing.wanted_display;
+        } else {
+            selected_viewing.wanted_display = viewing.display;
+        }
+        let viewing = &selected_viewing;
         let local_id = viewing.local_id;
         let content_rect = ui.max_rect();
         self.pump_microphone(ui.ctx(), local_id);
@@ -1280,6 +1349,9 @@ impl App {
             .filter(|info| info.local_id == local_id);
         if let Some(info) = &info {
             self.meter.update(info.pictures, info.bytes);
+        }
+        if let Some(shared) = &self.shared_texture {
+            self.texture = shared.lock().unwrap_or_else(|p| p.into_inner()).clone();
         }
         if let Some((picture_of, image)) = self.backend.take_picture()
             && picture_of == local_id
@@ -1295,6 +1367,9 @@ impl App {
                 }
             }
             self.recovery_requested = None;
+            if let Some(shared) = &self.shared_texture {
+                *shared.lock().unwrap_or_else(|p| p.into_inner()) = self.texture.clone();
+            }
         }
         if self
             .recovery_requested
@@ -1311,6 +1386,7 @@ impl App {
         self.sync_local_display(ui.ctx(), viewing);
         if !self.toolbar_hidden && !self.fullscreen {
             ui.add_space(55.0);
+            self.display_strip(ui, viewing);
         }
         let over_controls =
             ui.input(|i| i.pointer.hover_pos().is_some_and(|p| overlay.contains(p)));
@@ -1320,7 +1396,20 @@ impl App {
             || self.show_shortcut_config
             || self.show_custom_quality;
         let available = ui.available_size().max(egui::vec2(1.0, 1.0));
-        let Some((texture, source)) = self.texture.as_ref().map(|t| (t.id(), t.size_vec2())) else {
+        let uv = if composite {
+            self.display_uv(viewing.local_id, viewing.wanted_display)
+        } else {
+            Some(egui::Rect::from_min_max(
+                egui::Pos2::ZERO,
+                egui::pos2(1.0, 1.0),
+            ))
+        };
+        let Some((texture, source)) = self
+            .texture
+            .as_ref()
+            .zip(uv)
+            .map(|(t, uv)| (t.id(), t.size_vec2() * uv.size()))
+        else {
             let (area, _) = ui.allocate_exact_size(available, egui::Sense::hover());
             ui.painter().rect_filled(area, 0.0, Color32::BLACK);
             ui.painter().text(
@@ -1333,13 +1422,14 @@ impl App {
             self.release_remote_input(local_id);
             return;
         };
-        let (picture, response, visible) = paint_remote_picture(
+        let (picture, response, visible) = paint_remote_picture_uv(
             ui,
             texture,
             source,
             self.view_scale,
             available,
             self.control,
+            uv.unwrap(),
         );
         let focused = ui.input(|i| i.focused);
         let picture_pressed = ui.input(|i| {
@@ -1405,8 +1495,9 @@ impl App {
             self.send_input(local_id, releases);
             self.raw_keyboard = raw;
         }
-        let keys = self.keyboard.take_events();
-        self.send_input(local_id, keys);
+        let mut keys = self.keyboard.take_events();
+        let native_paste = self.keyboard.take_paste_request();
+        let mut paste_blocked = false;
         if !keyboard {
             self.release_remote_input(local_id);
         }
@@ -1415,6 +1506,7 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         if !self.control {
+            self.send_input(local_id, keys);
             self.clipboard = None;
             let _ = self.backend.take_remote_clipboard();
             return;
@@ -1427,10 +1519,38 @@ impl App {
             let _ = self.backend.take_remote_clipboard();
         }
         if focused && self.preferences.clipboard_sync {
+            let window_paste = if keyboard {
+                ui.input(|input| {
+                    input.events.iter().find_map(|event| match event {
+                        egui::Event::Paste(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                })
+            } else {
+                None
+            };
             let watcher = self
                 .clipboard
                 .get_or_insert_with(|| TextWatcher::new(MAX_CLIPBOARD_BYTES));
-            if let Some(text) = self.backend.take_remote_clipboard() {
+            // The local clipboard can change while another window has focus,
+            // before this watcher exists. Explicit paste always snapshots it
+            // and queues the text BEFORE the physical Ctrl+V/Shift+Insert.
+            if native_paste || window_paste.is_some() {
+                self.pending_clipboard = None;
+                let _ = self.backend.take_remote_clipboard();
+                let copied = window_paste
+                    .map(Some)
+                    .map(Ok)
+                    .unwrap_or_else(|| watcher.snapshot());
+                match copied.and_then(clipboard_text_for_paste) {
+                    Ok(text) => self.backend.send(Command::Clipboard { local_id, text }),
+                    Err(error) => {
+                        paste_blocked = true;
+                        self.backend
+                            .notify(false, format!("读取粘贴内容失败，请重试：{error}"));
+                    }
+                }
+            } else if let Some(text) = self.backend.take_remote_clipboard() {
                 self.pending_clipboard = Some((text, Instant::now()));
             }
             if let Some((text, at)) = &self.pending_clipboard {
@@ -1456,6 +1576,10 @@ impl App {
                 self.backend.send(Command::Clipboard { local_id, text });
             }
         }
+        if paste_blocked {
+            suppress_paste_presses(&mut keys);
+        }
+        self.send_input(local_id, keys);
         if response.hovered() && !popup_open && !over_controls {
             ui.ctx()
                 .set_cursor_icon(remote::cursor_icon(viewing.cursor));
@@ -1482,6 +1606,10 @@ impl App {
         } else {
             self.mapper.translate(&events, picture)
         };
+        let mut events = display_windows::map_pointer_to_desktop(events, uv.unwrap());
+        if paste_blocked {
+            suppress_paste_presses(&mut events);
+        }
         self.send_input(local_id, events);
         if self.show_network {
             let rtt = self.backend.read(|m| {
@@ -1652,7 +1780,9 @@ impl Drop for App {
     fn drop(&mut self) {
         if let Some(local_id) = self.viewed {
             self.release_remote_input(local_id);
-            self.backend.send(Command::StopVideo { local_id });
+            if !self.borrowed_view {
+                self.backend.send(Command::StopVideo { local_id });
+            }
         } else {
             let _ = self.keyboard.release();
         }
@@ -1719,6 +1849,9 @@ impl App {
                     }
                 });
             self.notices(ui.ctx(), true);
+            if !self.borrowed_view {
+                self.show_display_windows(ui.ctx());
+            }
             return;
         }
         self.keyboard.set_active(false);
@@ -1866,6 +1999,7 @@ impl App {
             }
         });
         self.notices(ui.ctx(), false);
+        self.show_display_windows(ui.ctx());
     }
 }
 
@@ -1874,6 +2008,7 @@ impl eframe::App for App {
         let viewport = ctx.input(|input| input.viewport().clone());
         self.maintain_viewport_activity(&viewport);
         self.maintain_remote_workspace_activity(ctx);
+        self.maintain_display_windows(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1908,6 +2043,74 @@ mod tests {
         assert!(!keyboard_to_remote(true, true, true));
         let menu_keys = [key(egui::Key::ArrowDown), key(egui::Key::Enter)];
         assert!(screen_events(&menu_keys, false, false, visible()).is_empty());
+    }
+
+    #[test]
+    fn paste_without_syncable_text_cannot_trigger_the_remote_clipboard() {
+        use tsremote_protocol::input::InputEvent;
+
+        for text in [
+            None,
+            Some(String::new()),
+            Some("x".repeat(MAX_CLIPBOARD_BYTES + 1)),
+            Some("invalid\0text".into()),
+        ] {
+            assert!(clipboard_text_for_paste(text).is_err());
+            let mut events = vec![
+                InputEvent::Key {
+                    vk: 0x56,
+                    down: true,
+                },
+                InputEvent::Key {
+                    vk: 0x56,
+                    down: false,
+                },
+                InputEvent::Key {
+                    vk: 0x2d,
+                    down: true,
+                },
+                InputEvent::Key {
+                    vk: 0x2d,
+                    down: false,
+                },
+                InputEvent::Key {
+                    vk: 0xa2,
+                    down: false,
+                },
+                InputEvent::MouseButton {
+                    button: 1,
+                    down: false,
+                },
+            ];
+            suppress_paste_presses(&mut events);
+            assert_eq!(
+                events,
+                vec![
+                    InputEvent::Key {
+                        vk: 0x56,
+                        down: false
+                    },
+                    InputEvent::Key {
+                        vk: 0x2d,
+                        down: false
+                    },
+                    InputEvent::Key {
+                        vk: 0xa2,
+                        down: false
+                    },
+                    InputEvent::MouseButton {
+                        button: 1,
+                        down: false
+                    },
+                ]
+            );
+        }
+        let valid = "你好\r\nremote clipboard".to_owned();
+        assert_eq!(
+            clipboard_text_for_paste(Some(valid.clone())).unwrap(),
+            valid
+        );
+        assert!(clipboard_text_for_paste(Some("x".repeat(MAX_CLIPBOARD_BYTES))).is_ok());
     }
 
     #[test]

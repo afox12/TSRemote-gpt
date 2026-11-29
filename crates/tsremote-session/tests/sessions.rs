@@ -2571,3 +2571,121 @@ async fn desktop_settings_require_an_active_authorized_remote_view() {
         FailureKind::PermissionDenied
     );
 }
+
+#[tokio::test]
+async fn host_display_settings_require_an_active_authorized_remote_view() {
+    use tsremote_protocol::message::{
+        HostDisplayAction, HostDisplayConfigure, HostDisplayState, HostDisplayTarget,
+    };
+    let host = Node::start("display-host");
+    let viewer = Node::start("display-viewer");
+    let session = viewer.pair_with(&host).await;
+    wait_for("the incoming display session", WAIT, || {
+        host.manager.sessions().len() == 1
+    })
+    .await;
+    let incoming = host.manager.sessions()[0].local_id;
+    let request = HostDisplayConfigure {
+        action: HostDisplayAction::OnlyVirtual { enabled: true },
+    };
+    let video = VideoRequest {
+        display: 0,
+        max_width: 1280,
+        fps: 30,
+        bitrate_kbps: 4000,
+        keyframe: true,
+    };
+    assert_eq!(
+        viewer
+            .manager
+            .configure_host_display(session.local_id, request.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    viewer
+        .manager
+        .request_video(session.local_id, video)
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .configure_host_display(session.local_id, request.clone())
+        .await
+        .unwrap();
+    wait_for("the authorized host display request", WAIT, || {
+        host.has_event(|event| matches!(event, SessionEvent::HostDisplayConfigure { local_id, request: got } if *local_id == incoming && *got == request))
+    }).await;
+    let state = HostDisplayState {
+        targets: vec![HostDisplayTarget {
+            device: r"\\.\DISPLAY2".into(),
+            name: "Virtual Display".into(),
+            active: true,
+            is_virtual: true,
+            scale_percent: Some(125),
+            index: Some(1),
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        }],
+        only_virtual: true,
+        virtual_limit: 4,
+    };
+    host.manager
+        .send_host_display_state(incoming, state.clone())
+        .await
+        .unwrap();
+    wait_for("the host display state read-back", WAIT, || {
+        viewer.has_event(|event| matches!(event, SessionEvent::HostDisplayState { local_id, state: got } if *local_id == session.local_id && *got == state))
+    }).await;
+    assert_eq!(
+        host.manager
+            .configure_host_display(incoming, request.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    viewer.manager.stop_video(session.local_id).await.unwrap();
+    assert_eq!(
+        viewer
+            .manager
+            .configure_host_display(session.local_id, request.clone())
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::InvalidRequest
+    );
+    viewer.manager.close(session.local_id).await.unwrap();
+    wait_for("the display session to close", WAIT, || {
+        host.manager.sessions().is_empty()
+    })
+    .await;
+    host.trust
+        .set_permissions(
+            &viewer.id(),
+            Permissions::INCOMING_SESSION | Permissions::VIEW_SCREEN,
+        )
+        .unwrap();
+    let limited = viewer
+        .manager
+        .connect(viewer.request(host.addr, Some(host.id())))
+        .await
+        .unwrap();
+    viewer
+        .manager
+        .request_video(limited.local_id, video)
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer
+            .manager
+            .configure_host_display(limited.local_id, request)
+            .await
+            .unwrap_err()
+            .kind,
+        FailureKind::PermissionDenied
+    );
+}

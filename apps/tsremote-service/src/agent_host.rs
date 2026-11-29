@@ -395,6 +395,13 @@ async fn serve_agent(
                         tokio::spawn(async move { let _ = manager.send_host_devices_state(local_id, state).await; });
                     }
                 }
+                Ok(AgentMessage::HostDisplayState { state }) => {
+                    let target = *lock(&shared.capture_target);
+                    if let Some((local_id, _)) = target {
+                        let manager = shared.manager.clone();
+                        tokio::spawn(async move { let _ = manager.send_host_display_state(local_id, state).await; });
+                    }
+                }
                 Ok(AgentMessage::MicrophoneState { state }) => {
                     let target = *lock(&shared.capture_target);
                     if let Some((local_id, _)) = target {

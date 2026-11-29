@@ -1,0 +1,908 @@
+> cargo fmt --all --check
+> cargo clippy --workspace --all-targets --locked -- -D warnings
+    Checking tsremote-service v0.2.10 (<repo>\apps\tsremote-service)
+    Checking tsremote-agent v0.2.10 (<repo>\apps\tsremote-agent)
+    Checking tsremote-gui v0.2.10 (<repo>\apps\tsremote-gui)
+    Checking tsremote-ipc v0.2.10 (<repo>\crates\tsremote-ipc)
+    Checking tsremote-session v0.2.10 (<repo>\crates\tsremote-session)
+    Checking tsremote-tests v0.2.10 (<repo>\tests)
+    Checking tsremote v0.2.10 (<repo>\apps\tsremote)
+    Checking tsremote-transfer v0.2.10 (<repo>\crates\tsremote-transfer)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 10.12s
+> cargo test --workspace --locked
+   Compiling tsremote-capture v0.2.10 (<repo>\crates\tsremote-capture)
+   Compiling tsremote-input v0.2.10 (<repo>\crates\tsremote-input)
+   Compiling tsremote-tests v0.2.10 (<repo>\tests)
+   Compiling tsremote-gui v0.2.10 (<repo>\apps\tsremote-gui)
+   Compiling tsremote-agent v0.2.10 (<repo>\apps\tsremote-agent)
+   Compiling tsremote-transfer v0.2.10 (<repo>\crates\tsremote-transfer)
+   Compiling tsremote-codec v0.2.10 (<repo>\crates\tsremote-codec)
+   Compiling tsremote v0.2.10 (<repo>\apps\tsremote)
+   Compiling tsremote-service v0.2.10 (<repo>\apps\tsremote-service)
+   Compiling tsremote-ipc v0.2.10 (<repo>\crates\tsremote-ipc)
+   Compiling tsremote-session v0.2.10 (<repo>\crates\tsremote-session)
+   Compiling tsremote-network v0.2.10 (<repo>\crates\tsremote-network)
+   Compiling tsremote-tailscale v0.2.10 (<repo>\crates\tsremote-tailscale)
+   Compiling tsremote-security v0.2.10 (<repo>\crates\tsremote-security)
+   Compiling tsremote-protocol v0.2.10 (<repo>\crates\tsremote-protocol)
+   Compiling tsremote-platform v0.2.10 (<repo>\crates\tsremote-platform)
+   Compiling tsremote-core v0.2.10 (<repo>\crates\tsremote-core)
+   Compiling tsremote-audio v0.2.10 (<repo>\crates\tsremote-audio)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 37s
+     Running unittests src\main.rs (target\debug\build\tsremote/88b2a8e2affa68c7\out\tsremote-88b2a8e2affa68c7.exe)
+
+running 11 tests
+test diagnostics::tests::agent_diagnostics_distinguish_absent_desktop_version_and_privileges ... ok
+test diagnostics::tests::compatible_background_does_not_hide_its_agent_version_mismatch ... ok
+test diagnostics::tests::newer_window_with_compatible_background_is_not_a_diagnostic_fault ... ok
+test diagnostics::tests::diagnostic_export_never_overwrites_an_existing_file ... ok
+test output::tests::loss_ignores_the_probe_in_flight ... ok
+test output::tests::millisecond_formatting ... ok
+test output::tests::redaction ... ok
+test output::tests::table_alignment ... ok
+test service_cmd::tests::changing_the_service_is_refused_without_elevation ... ok
+test service_cmd::tests::program_is_extracted_from_the_service_command_line ... ok
+test service_cmd::tests::the_firewall_rule_is_limited_to_tailscale_addresses ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\exe.rs (target\debug\build\tsremote/507742d536601c6b\out\exe-507742d536601c6b.exe)
+
+running 8 tests
+test a_control_connection_without_its_own_view_cannot_install_a_remote_display ... ok
+test command_line_errors_have_distinct_exit_codes ... ok
+test duplicate_main_windows_exit_and_signal_the_existing_tray_owner ... ok
+test concurrent_console_launches_keep_one_daemon_without_touching_losers_data ... ok
+test one_file_runs_as_service_agent_and_command_line_tool ... ok
+test files_sent_from_one_instance_are_saved_by_the_agent_of_the_other ... ok
+test two_services_pair_and_exchange_messages_through_the_command_line ... ok
+test one_instance_views_and_controls_the_desktop_of_the_other ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.67s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-agent/c3e9ae4741af6818\out\tsremote_agent-c3e9ae4741af6818.exe)
+
+running 20 tests
+test desktop_settings::tests::lock_policy_is_reported_applied_once_and_reset_after_the_view ... ok
+test desktop_settings::tests::disabling_the_policy_cancels_a_pending_lock ... ok
+test desktop_settings::tests::a_failed_lock_is_reported_without_leaking_the_policy_to_another_view ... ok
+test files::tests::names_that_are_taken_get_a_number ... ok
+test files::tests::files_are_saved_complete_or_not_at_all ... ok
+test files::tests::unavailable_user_context_never_falls_back_to_system_file_writes ... ok
+test desktop_settings::tests::power_can_be_disabled_even_when_display_recovery_is_unavailable ... ok
+test input::tests::queue_overflow_invalidates_pending_input_before_worker_teardown ... ok
+test input_notice_tests::clipboard_retries_only_the_latest_update_and_expires_without_another_write ... ok
+test input_notice_tests::input_rejection_is_throttled_and_recovery_is_immediate ... ok
+test desktop_settings::tests::obsolete_virtual_display_requests_do_not_touch_the_desktop_mode_lease ... ok
+test screen::tests::requests_are_limited_to_what_the_agent_supports ... ok
+test screen::tests::a_static_desktop_is_rescaled_when_quality_changes ... ok
+test screen::tests::repeated_driver_presents_do_not_reconvert_or_encode_an_unchanged_picture ... ok
+test sound::microphone_tests::missing_microphone_route_is_reported_without_opening_the_default_speaker ... ok
+test sound::microphone_tests::restarting_a_microphone_route_rejects_queued_frames_from_the_old_route ... ok
+test sound::microphone_tests::stopping_or_replacing_a_route_invalidates_inflight_endpoint_opening ... ok
+test screen::tests::static_picture_recovery_supplies_the_codec_a_finite_warmup ... ok
+test screen::tests::a_one_fps_capture_stops_without_waiting_for_the_next_picture ... ok
+test screen::tests::the_capture_thread_shares_the_real_desktop ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.53s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-audio/314e1d391797f153\out\tsremote_audio-314e1d391797f153.exe)
+
+running 7 tests
+test speaker::tests::mute_is_restored_on_drop_and_on_explicit_disable_only_once ... ok
+test speaker::tests::original_mute_and_later_local_unmute_are_preserved ... ok
+test speaker::tests::partial_device_failure_still_restores_the_original_mute ... ok
+test tests::silence_is_recognised ... ok
+test tests::explicit_output_never_falls_back_to_the_default_speaker ... ok
+test tests::a_full_player_drops_what_does_not_fit ... ok
+test tests::what_is_played_is_captured ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-capture/6d9cf39e9fa80987\out\tsremote_capture-6d9cf39e9fa80987.exe)
+
+running 13 tests
+test composite::tests::negative_coordinates_and_monitor_gaps_are_composed_without_stale_pixels ... ok
+test composite::tests::oversized_or_overflowing_desktop_bounds_are_rejected_before_allocating ... ok
+test composite::tests::captures_every_actual_monitor_as_one_bounded_frame ... ok
+test composite::tests::one_invalidated_monitor_discards_the_entire_previous_desktop_epoch ... ok
+test gdi::tests::an_invalidated_gdi_context_requests_capture_recovery ... ok
+test tests::desktop_transition_errors_are_recoverable ... ok
+test tests::a_missing_display_is_reported ... ok
+test tests::captures_the_real_desktop ... ok
+test tests::monitor_order_is_primary_first_and_stable_across_adapter_order ... ok
+test tests::pointer_only_notifications_never_supply_the_initial_desktop_image ... ok
+test tests::enumerates_and_captures_each_active_monitor_by_the_same_index ... ok
+test tests::gdi_fallback_reads_an_actual_monitor_without_a_mode_change ... ok
+test tests::invalidated_capture_retries_and_delivers_a_fresh_first_frame ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.22s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-codec/55ce701ab19d4ccb\out\tsremote_codec-55ce701ab19d4ccb.exe)
+
+running 9 tests
+test convert::tests::padded_sources_are_cropped ... ok
+test convert::tests::primary_colours_survive_a_round_trip ... ok
+test convert::tests::requested_widths_preserve_detail_instead_of_rounding_the_scale_to_an_integer ... ok
+test convert::tests::shrinking_averages_blocks ... ok
+test convert::tests::sizes ... ok
+test convert::tests::vectorized_resize_matches_scalar_for_native_bilinear_box_and_short_tails ... ok
+test convert::tests::non_integer_resizing_preserves_colours_and_the_full_image_extent ... ok
+test encoder_settings_tests::software_encoder_uses_cbr_with_a_small_rate_control_buffer ... ok
+test encoder_settings_tests::software_decoder_enables_low_latency_and_releases_the_first_picture ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests\aac.rs (target\debug\build\tsremote-codec/9c12f00e43da617d\out\aac-9c12f00e43da617d.exe)
+
+running 4 tests
+test tone_amplitude_measures_a_sine ... ok
+test parameters_are_checked ... ok
+test a_decoder_can_join_a_running_stream_and_survives_gaps ... ok
+test sound_survives_encoding_and_decoding ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running tests\roundtrip.rs (target\debug\build\tsremote-codec/1bb212408e3782ed\out\roundtrip-1bb212408e3782ed.exe)
+
+running 6 tests
+test invalid_parameters_are_rejected ... ok
+test raising_the_bitrate_preserves_more_detail_in_a_changing_desktop ... ok
+test viewer_frame_rates_are_accepted_by_the_real_encoder_and_decoder ... ok
+test the_existing_decoder_recovers_from_a_dependency_gap_at_the_next_idr ... ok
+test the_real_desktop_survives_encoding_and_decoding ... ok
+test synthetic_pictures_survive_encoding_and_decoding ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.97s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-core/85d40a0187ebb4e7\out\tsremote_core-85d40a0187ebb4e7.exe)
+
+running 27 tests
+test config::tests::configured_device_name_wins ... ok
+test config::tests::missing_file_gives_defaults ... ok
+test config::tests::empty_text_gives_defaults ... ok
+test config::tests::partial_file_overrides_only_given_keys ... ok
+test config::tests::shipped_default_file_matches_builtin_defaults ... ok
+test config::tests::serialisation_round_trips ... ok
+test config::tests::validation_catches_bad_ranges ... ok
+test config::tests::unknown_keys_are_rejected ... ok
+test config::tests::wildcard_bind_is_not_available ... ok
+test ids::tests::hex_round_trip ... ok
+test ids::tests::fingerprint_is_grouped_and_parses_back ... ok
+test ids::tests::rejects_bad_input ... ok
+test ids::tests::slice_conversion_checks_length ... ok
+test ids::tests::zero_detection ... ok
+test logging::tests::default_filter_is_valid ... ok
+test paths::tests::instance_gets_its_own_sub_directory ... ok
+test paths::tests::instance_names_are_validated ... ok
+test paths::tests::layout_is_derived_from_data_dir ... ok
+test paths::tests::pipe_names_include_instance ... ok
+test paths::tests::atomic_write_replaces_content ... ok
+test timeutil::tests::formats_known_timestamp ... ok
+test timeutil::tests::now_is_after_2026 ... ok
+test timeutil::tests::duration_formatting ... ok
+test timeutil::tests::zero_formats_as_dash ... ok
+test version::tests::compatibility_is_independent_of_a_later_window_release ... ok
+test version::tests::semantic_precedence_preserves_prereleases_and_ignores_build_metadata ... ok
+test version::tests::unrecognized_versions_fail_closed ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-gui/2050c4bec06ae539\out\tsremote_gui-2050c4bec06ae539.exe)
+
+running 100 tests
+test app::control_center::tests::connection_time_does_not_wrap_after_one_hour ... ok
+test app::display_controls::tests::follows_new_monitor_exact_pixels_and_preserves_nearest_refresh ... ok
+test app::display_windows::tests::closing_a_detached_monitor_does_not_stop_its_shared_remote_session ... ok
+test app::display_windows::tests::negative_monitor_positions_crop_and_route_the_same_desktop ... ok
+test app::display_controls::tests::resolution_and_refresh_controls_can_be_opened_and_selected ... ok
+test app::floating::tests::docked_button_exposes_one_third_and_reveals_on_hover ... ok
+test app::display_windows::tests::remote_screen_render_processes_monitor_detach_requests ... ok
+test app::display_controls::tests::screen_control_center_routes_resolution_to_the_selected_remote_display ... ok
+test app::display_controls::tests::screen_control_center_never_uses_another_devices_or_displays_modes ... ok
+test app::tests::fit_and_actual_pixels_are_independent_of_source_quality ... ok
+test app::tests::clicking_the_picture_keeps_keyboard_focus_between_frames ... ok
+test app::tests::local_toolbar_clicks_and_text_cannot_leak_into_the_remote_picture ... ok
+test app::tests::losing_window_focus_remains_visible_to_the_input_mapper ... ok
+test app::tests::hidden_logic_releases_remote_keys_and_mouse_and_stops_microphone ... ok
+test app::tests::normal_window_typing_and_ime_still_reach_the_remote_with_shortcut_capture ... ok
+test app::tests::remote_keyboard_requires_control_focus_and_no_local_popup ... ok
+test app::tests::resolution_choices_preserve_refresh_when_available_and_never_invent_a_mode ... ok
+test app::tests::paste_without_syncable_text_cannot_trigger_the_remote_clipboard ... ok
+test app::tests::restored_sound_preserves_the_session_choice_instead_of_the_default ... ok
+test app::workspace::tests::custom_megabytes_are_converted_to_protocol_bits_without_losing_other_settings ... ok
+test app::workspace::tests::opening_a_known_device_selects_its_existing_tab ... ok
+test backend::tests::a_pending_keyframe_cannot_cross_a_stop_or_view_generation ... ok
+test app::workspace::tests::hidden_root_keeps_a_focused_remote_viewer_and_suspends_it_when_minimized ... ok
+test backend::tests::a_resumed_session_requests_exactly_one_fresh_picture ... ok
+test backend::tests::a_delayed_keyframe_uses_the_latest_view_quality_and_skips_a_stopped_view ... ok
+test backend::tests::closing_the_view_drains_queued_input_before_stop_video ... ok
+test backend::tests::a_pairing_or_permission_refusal_stops_view_recovery_without_another_attempt ... ok
+test backend::tests::desktop_reports_follow_only_the_pending_view_and_display ... ok
+test backend::tests::explicit_stop_cancels_pending_recovery_before_it_is_dispatched ... ok
+test backend::tests::custom_quality_changes_reach_the_service_and_replace_the_active_view_settings ... ok
+test backend::tests::host_display_transitions_keep_quality_requests_on_the_reported_capture_target ... ok
+test backend::tests::incoming_sessions_cannot_supply_the_viewer_security_policy ... ok
+test backend::tests::only_shutdown_or_local_pipe_loss_preserves_a_view_intent ... ok
+test backend::tests::recovery_disconnects_new_connections_after_cancellation_or_identity_change ... ok
+test backend::tests::recovery_reconnects_only_the_selected_target_and_restores_its_picture_and_audio ... ok
+test backend::tests::recovery_stops_capture_when_cancelled_during_video_or_audio_reply ... ok
+test backend::tests::recovery_uses_audio_changes_during_video_and_audio_requests ... ok
+test backend::tests::refresh_is_single_flight_and_cancellation_releases_the_slot ... ok
+test backend::tests::remote_input_notices_are_scoped_to_the_current_view ... ok
+test backend::tests::reopening_the_same_session_discards_input_and_clipboard_from_both_queues ... ok
+test backend::tests::security_policy_expires_on_disconnect_and_reconnect_but_not_regular_polling ... ok
+test backend::tests::security_reports_require_the_active_pending_view_even_before_rpc_commit ... ok
+test backend::tests::security_request_after_view_loss_reports_an_error_without_sending_it ... ok
+test backend::tests::input_barrier_timeout_joins_old_sender_before_stop_and_same_session_reopen ... ok
+test backend::tests::stalled_screen_recovery_is_rate_limited_and_scoped_to_the_view ... ok
+test backend::tests::stop_cleanup_keeps_key_releases_but_discards_unsent_typing_and_clipboard ... ok
+test backend::tests::view_recovery_is_single_flight_rate_limited_and_has_one_deadline ... ok
+test backend::tests::view_recovery_retries_only_transient_service_failures ... ok
+test keyboard::tests::paste_is_recognized_when_modifier_and_trigger_arrive_in_different_frames ... ok
+test local::tests::declining_uac_is_a_chinese_error_instead_of_a_success ... ok
+test local::tests::remote_window_preserves_the_service_instance_and_literal_device_name ... ok
+test remote::tests::a_continuous_backlog_still_presents_pictures ... ok
+test remote::tests::a_drag_continues_outside_the_picture_and_ends_there ... ok
+test remote::tests::a_slow_decoder_drops_a_whole_chain_and_requests_an_independent_picture ... ok
+test remote::tests::clipboard_shortcuts_reach_the_remote_device_as_keys ... ok
+test remote::tests::decoder_catches_up_after_a_scheduling_pause_even_below_the_frame_limit ... ok
+test remote::tests::decoding_recovers_from_a_missing_keyframe_and_a_resolution_change ... ok
+test remote::tests::decoding_recovers_in_place_after_a_dropped_prediction_chain ... ok
+test remote::tests::every_event_the_mapper_produces_is_valid ... ok
+test remote::tests::key_combinations_release_in_reverse_order ... ok
+test remote::tests::keys_carry_their_modifiers ... ok
+test remote::tests::modifier_keys_are_not_pressed_twice ... ok
+test remote::tests::native_capture_keeps_unicode_and_software_keyboard_input_without_stale_modifiers ... ok
+test remote::tests::native_capture_pointer_click_does_not_duplicate_hook_modifier_ownership ... ok
+test remote::tests::nothing_stays_pressed_when_the_window_loses_the_keyboard ... ok
+test remote::tests::only_the_latest_pointer_position_is_sent ... ok
+test remote::tests::playback_reset_closes_the_gate_and_releases_output_without_draining_the_backlog ... ok
+test remote::tests::playback_volume_scales_pcm_without_changing_sign_or_clipping ... ok
+test remote::tests::pointer_positions_are_relative_to_the_picture ... ok
+test remote::tests::refreshing_discards_pictures_waiting_for_the_old_decoder ... ok
+test remote::tests::remote_pointer_shapes_have_a_local_pointer ... ok
+test remote::tests::text_only_input_is_forwarded_and_normal_keys_are_not_typed_twice ... ok
+test remote::tests::the_rate_meter_follows_the_totals ... ok
+test remote::tests::the_wheel_scrolls_only_over_the_picture ... ok
+test settings::tests::concurrent_windows_merge_unrelated_settings_fields ... ok
+test settings::tests::defaults_start_with_a_compact_fit_view_and_remote_shortcuts ... ok
+test settings::tests::hidden_devices_can_be_detected_again_without_revoking_anything ... ok
+test settings::tests::invalid_numeric_values_are_clamped_and_original_size_is_preserved ... ok
+test settings::tests::malformed_file_is_reported_without_replacing_it ... ok
+test settings::tests::missing_file_and_new_fields_use_defaults ... ok
+test settings::tests::playback_volume_and_local_shortcuts_are_normalized ... ok
+test settings::tests::settings_round_trip_and_replace_the_previous_file_atomically ... ok
+test startup::tests::a_default_window_installs_a_missing_service ... ok
+test startup::tests::data_source_choice_round_trips_without_recording_any_key_material ... ok
+test startup::tests::display_protocol_upgrade_replaces_the_previous_background ... ok
+test startup::tests::first_upgrade_keeps_user_pairings_when_no_machine_service_was_installed ... ok
+test startup::tests::isolated_instances_skip_installation_and_version_checks ... ok
+test startup::tests::older_services_are_updated_but_same_and_newer_services_are_kept ... ok
+test startup::tests::presentation_only_upgrades_reuse_compatible_machine_and_user_backgrounds ... ok
+test startup::tests::release_and_prerelease_order_prevents_downgrades ... ok
+test startup::tests::scm_command_lines_keep_the_whole_executable_path ... ok
+test startup::tests::unreadable_versions_never_trigger_replacement ... ok
+test startup::tests::upgrades_preserve_the_selected_pairing_database_even_if_a_service_appears ... ok
+test tests::hidden_main_window_handles_activation_and_finishes_startup_without_painting ... ok
+test theme::tests::keyboard_focus_and_controls_have_a_distinct_accessible_state ... ok
+test theme::tests::ordinary_and_muted_text_remain_legible_on_light_surfaces ... ok
+test backend::tests::a_second_keyframe_note_is_sent_after_the_throttle_without_another_note ... ok
+test transfers::tests::failures_are_listed_and_do_not_stop_the_queue ... ok
+test backend::tests::slow_status_poll_does_not_block_commands_or_events ... ok
+test backend::tests::gui_backend_talks_to_a_running_service ... ok
+
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.42s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-input/879fdd7798b34722\out\tsremote_input-879fdd7798b34722.exe)
+
+running 12 tests
+test tests::invalid_events_do_nothing ... ok
+test tests::key_events_translate ... ok
+test tests::mouse_events_translate ... ok
+test tests::pointer_positions_map_to_any_display ... ok
+test tests::rejected_input_is_reported_even_without_a_windows_error ... ok
+test tests::text_becomes_unicode_key_strokes ... ok
+test tests::the_real_desktop_and_pointer_can_be_read ... ok
+test tracking::tests::partial_success_tracks_records_including_half_a_unicode_event ... ok
+test tracking::tests::controls_held_before_remote_down_are_not_cleanup_owned ... ok
+test tracking::tests::rejected_cleanup_is_retained_and_new_input_waits_for_it ... ok
+test tracking::tests::stop_and_connection_drop_release_only_owned_controls_once ... ok
+test tests::injecting_a_pointer_move_reaches_windows ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-ipc/14f57d4a7900ba91\out\tsremote_ipc-14f57d4a7900ba91.exe)
+
+running 24 tests
+test agent::tests::temporary_desktop_settings_round_trip_without_becoming_video_size ... ok
+test agent::tests::messages_round_trip ... ok
+test agent::tests::input_status_and_legacy_desktop_round_trip ... ok
+test client::tests::a_stalled_video_consumer_never_blocks_control_replies ... ok
+test client::tests::cancelling_a_reply_wait_removes_only_that_request ... ok
+test client::tests::incompatible_backgrounds_cannot_start_event_subscriptions ... ok
+test client::tests::cancelling_a_partial_write_closes_the_pipe_and_removes_its_waiter ... ok
+test codec::tests::malformed_truncated_and_oversized_input ... ok
+test client::tests::a_request_deadline_includes_waiting_for_the_writer ... ok
+test codec::tests::round_trip_including_newlines_inside_strings ... ok
+test codec::tests::several_messages_in_one_chunk_and_blank_lines ... ok
+test control::tests::every_request_round_trips ... ok
+test control::tests::only_queries_are_read_only ... ok
+test control::tests::replies_round_trip ... ok
+test control::tests::requests_have_a_stable_json_form ... ok
+test control::tests::session_errors_keep_their_kind ... ok
+test control::tests::unknown_methods_are_rejected ... ok
+test media::tests::pictures_round_trip_as_base64 ... ok
+test media::tests::stalled_viewer_discards_the_dependency_chain_and_waits_for_an_idr ... ok
+test media::tests::superseded_video_expires_but_a_lone_static_picture_remains_visible ... ok
+test media::tests::video_receiver_wakes_and_finishes_after_the_pipe_closes ... ok
+test codec::tests::reading_is_cancellation_safe ... ok
+test client::tests::a_timed_out_pipe_write_disconnects_only_if_it_was_partial ... ok
+test codec::tests::oversized_messages_are_not_written ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-network/1b241d3db8c12a5e\out\tsremote_network-1b241d3db8c12a5e.exe)
+
+running 3 tests
+test error::tests::transient_errors ... ok
+test error::tests::tls_alerts_are_classified ... ok
+test transport::tests::default_configuration_is_accepted ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\quic.rs (target\debug\build\tsremote-network/32fd2f73eef33252\out\quic-32fd2f73eef33252.exe)
+
+running 15 tests
+test a_port_in_use_is_reported ... ok
+test close_code_and_reason_reach_the_peer ... ok
+test channel_binding_differs_between_connections ... ok
+test datagrams_travel_in_both_directions ... ok
+test frames_travel_in_both_directions ... ok
+test garbage_and_truncated_frames_are_protocol_errors ... ok
+test handshake_proves_both_identities_and_shares_a_channel_binding ... ok
+test oversized_frame_is_rejected_before_its_payload_is_read ... ok
+test pinned_connect_rejects_a_different_device ... ok
+test refused_connection_is_reported ... ok
+test unpinned_connect_reports_the_actual_identity ... ok
+test wildcard_addresses_are_refused ... ok
+test many_connections_are_served_concurrently ... ok
+test connecting_to_a_silent_port_times_out ... ok
+test keep_alive_holds_an_idle_connection_open ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.04s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-platform/c974ed8a0456402f\out\tsremote_platform-c974ed8a0456402f.exe)
+
+running 82 tests
+test autostart::tests::startup_quotes_the_entire_executable_and_uses_hidden_mode ... ok
+test clipboard::tests::nul_characters_are_refused ... ok
+test autostart::tests::startup_preserves_unicode_and_rejects_ambiguous_commands ... ok
+test console::tests::redirected_streams_are_left_alone ... ok
+test display::tests::metrics_are_consistent ... ok
+test display_mode::tests::advertised_modes_share_the_apply_orientation_constraint ... ok
+test display_mode::tests::display_names_cannot_target_arbitrary_win32_devices ... ok
+test display_mode::tests::exact_supported_mode_preserves_rate_or_selects_nearest ... ok
+test desktop::tests::attachment_leaves_a_private_desktop_and_restores_it_on_drop ... ok
+test desktop::tests::dedicated_thread_attaches_without_switching_the_visible_desktop ... ok
+test display_mode::tests::manual_mode_or_monitor_position_changes_are_respected ... ok
+test display_mode::tests::journal_round_trip_preserves_resolution_refresh_and_orientation ... ok
+test display_mode::tests::recovery_distinguishes_reused_process_ids ... ok
+test display_mode::tests::repeated_changes_preserve_original_and_crash_window_covers_both_targets ... ok
+test dpapi::tests::each_protection_is_randomised ... ok
+test dpapi::tests::round_trip ... ok
+test dpapi::tests::empty_input_round_trips ... ok
+test dpapi::tests::tampered_data_is_rejected ... ok
+test dpapi::tests::wrong_entropy_is_rejected ... ok
+test elevate::tests::invalid_arguments_are_refused_before_any_prompt ... ok
+test elevate::tests::relative_paths_are_refused_before_any_prompt ... ok
+test fs_security::tests::owner_of_a_new_directory_is_known ... ok
+test fs_security::tests::invalid_inputs_are_rejected ... ok
+test fs_security::tests::owner_of_missing_path_is_an_error ... ok
+test instance::tests::an_instance_is_available_only_after_its_owner_releases_it ... ok
+test instance::tests::repeated_main_window_launches_signal_one_existing_owner ... ok
+test keyboard::tests::a_stalled_consumer_is_bounded_and_fails_open_without_held_keys ... ok
+test fs_security::tests::protected_dacl_keeps_owner_access_and_applies_to_children ... ok
+test keyboard::tests::another_viewer_or_settings_window_in_the_same_process_cannot_own_capture ... ok
+test keyboard::tests::configured_exceptions_do_not_change_other_remote_shortcuts_or_plain_keys ... ok
+test keyboard::tests::ctrl_shift_escape_exception_needs_both_modifiers_and_releases_every_remote_key ... ok
+test keyboard::tests::exceptions_are_opt_in_and_f8_still_disarms_the_hook ... ok
+test keyboard::tests::f8_disarm_is_visible_to_the_gui_even_if_its_key_event_is_not_consumed ... ok
+test keyboard::tests::f8_remains_local_releases_forwarded_keys_and_requires_rearming ... ok
+test keyboard::tests::local_alt_tab_releases_remote_modifiers_and_replays_a_complete_local_chord ... ok
+test keyboard::tests::local_exception_drops_undelivered_modifiers_instead_of_leaking_them_remotely ... ok
+test keyboard::tests::losing_focus_discards_undelivered_typing_and_releases_only_owned_keys ... ok
+test keyboard::tests::modifier_combinations_and_their_releases_use_one_ordered_stream ... ok
+test keyboard::tests::ordinary_typing_bypasses_the_local_ime_and_reaches_the_remote_as_physical_keys ... ok
+test keyboard::tests::requesting_capture_is_not_reported_ready_before_the_hook_acknowledges ... ok
+test keyboard::tests::shift_ime_toggle_and_typing_share_one_ordered_stream_before_and_after_toggle ... ok
+test keyboard::tests::native_shortcut_hook_installs_and_stops_without_keyboard_injection ... ok
+test keyboard::tests::software_shortcuts_are_captured_without_recapturing_remote_or_unicode_input ... ok
+test keyboard::tests::windows_shortcuts_are_ordered_and_only_captured_when_armed ... ok
+test pipe::tests::a_pipe_for_another_account_denies_this_user ... ok
+test pipe::tests::access_policies_produce_valid_sddl ... ok
+test clipboard::tests::text_round_trips_through_the_real_clipboard ... ok
+test pipe::tests::a_second_listener_cannot_take_over_the_name ... ok
+test pipe::tests::connecting_to_a_missing_pipe_reports_not_found ... ok
+test pipe::tests::pipe_names_are_validated ... ok
+test pipe::tests::round_trip_and_peer_identity ... ok
+test power::tests::disabling_clears_only_our_continuous_request ... ok
+test process::tests::current_process_facts ... ok
+test instance::tests::startup_operations_wait_for_the_other_thread_and_can_time_out ... ok
+test power::tests::requests_are_thread_local_and_release_on_owner_disconnect ... ok
+test process::tests::same_file_comparison ... ok
+test process::tests::unknown_process_is_an_error ... ok
+test process::tests::waiting_for_this_process_only_times_out ... ok
+test security::tests::admin_controlled_sids ... ok
+test security::tests::current_token_is_readable ... ok
+test security::tests::descriptor_without_dacl_is_rejected_for_dacl_use ... ok
+test security::tests::integrity_level_comparison_matches_uipi_direction ... ok
+test security::tests::sddl_parsing ... ok
+test security::tests::sid_text_validation ... ok
+test service::tests::an_existing_system_service_can_be_queried_without_elevation ... ok
+test service::tests::controlling_a_missing_service_fails_cleanly ... ok
+test service::tests::installing_without_elevation_is_refused_with_a_clear_message ... ok
+test service::tests::missing_service_is_reported_as_not_installed ... ok
+test service::tests::recovery_restarts_the_service ... ok
+test service::tests::spec_validation ... ok
+test session::tests::argument_quoting_follows_windows_rules ... ok
+test session::tests::command_line_assembly ... ok
+test session::tests::ordinary_process_cannot_create_a_system_desktop_token ... ok
+test session::tests::secure_desktop_token_requires_the_installed_system_service ... ok
+test session::tests::user_token_needs_system_privileges ... ok
+test tray::tests::native_icon_lifetime_joins_the_worker_and_can_be_created_again ... ignored, requires the interactive Windows Explorer notification area
+test shell::tests::the_download_folder_exists ... ok
+test session::tests::session_queries_do_not_fail_for_the_current_session ... ok
+test util::tests::embedded_nul_is_rejected ... ok
+test util::tests::wide_strings_are_nul_terminated ... ok
+test virtual_display::tests::embedded_installer_is_offline_pinned_and_registers_the_root_device ... ok
+test pipe::tests::busy_pipe_times_out ... ok
+
+test result: ok. 81 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests\clipboard_isolated.rs (target\debug\build\tsremote-platform/18d3ca9c4c59c675\out\clipboard_isolated-18d3ca9c4c59c675.exe)
+
+running 1 test
+test text_and_watcher_on_a_private_clipboard ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-protocol/a4654598736a081c\out\tsremote_protocol-a4654598736a081c.exe)
+
+running 62 tests
+test datagram::tests::microphone_has_a_separate_channel_and_strict_packet_limit ... ok
+test datagram::tests::malformed_datagrams_are_rejected ... ok
+test datagram::tests::oversized_payload_cannot_be_encoded ... ok
+test datagram::tests::audio_round_trip ... ok
+test datagram::tests::probe_size_is_clamped ... ok
+test datagram::tests::probe_round_trip ... ok
+test extension::tests::duplicates_are_rejected ... ok
+test extension::tests::empty_block ... ok
+test extension::tests::oversized_block_is_rejected_before_parsing ... ok
+test extension::tests::round_trip ... ok
+test extension::tests::too_many_extensions ... ok
+test extension::tests::truncated_inputs ... ok
+test extension::tests::unknown_critical_is_rejected ... ok
+test extension::tests::unknown_non_critical_is_kept ... ok
+test extension::tests::wrong_trace_id_length_is_rejected ... ok
+test frame::tests::every_message_round_trips ... ok
+test frame::tests::every_truncation_is_rejected ... ok
+test frame::tests::huge_inner_length_does_not_allocate ... ok
+test frame::tests::invalid_fields_are_rejected ... ok
+test frame::tests::invalid_utf8_is_rejected ... ok
+test frame::tests::no_type_may_exceed_the_global_frame_limit ... ok
+test frame::tests::oversized_length_is_rejected_from_the_header_alone ... ok
+test frame::tests::oversized_text_is_rejected_on_both_sides ... ok
+test frame::tests::reserved_and_unknown_types_are_rejected ... ok
+test frame::tests::trailing_bytes_inside_payload_are_rejected ... ok
+test frame::tests::round_trip_with_extensions ... ok
+test frame::tests::two_frames_in_one_buffer ... ok
+test header::tests::accepts_newer_minor_version ... ok
+test header::tests::layout_is_stable ... ok
+test header::tests::payload_length_limit ... ok
+test header::tests::rejects_bad_magic ... ok
+test header::tests::rejects_unknown_flags_and_reserved_bits ... ok
+test header::tests::rejects_unsupported_version ... ok
+test header::tests::round_trip ... ok
+test header::tests::short_slice_is_truncated ... ok
+test input::tests::validation ... ok
+test message::tests::desktop_power_only_and_restore_are_distinct_validated_requests ... ok
+test message::tests::error_constructors_produce_valid_messages ... ok
+test message::tests::file_names_that_could_leave_the_download_folder_are_refused ... ok
+test message::tests::host_devices_have_bounded_modes_and_independent_mute_requests ... ok
+test message::tests::microphone_routing_requires_a_bounded_explicit_endpoint ... ok
+test message::tests::reason_truncation_respects_char_boundaries ... ok
+test message::tests::reserved_and_unknown_types_are_distinguished ... ok
+test message::tests::type_codes_are_unique_and_resolve ... ok
+test message::tests::video_bitrate_has_no_fifty_megabit_product_cap ... ok
+test message::tests::video_request_all_viewer_frame_rates_round_trip ... ok
+test message::tests::video_request_nonzero_widths_below_minimum_are_refused_in_both_directions ... ok
+test message::tests::video_request_original_size_and_supported_widths_round_trip ... ok
+test message::tests::video_request_original_size_still_checks_frame_rate_and_bitrate_limits ... ok
+test message::tests::virtual_driver_install_messages_have_bounded_stable_new_types ... ok
+test types::tests::current_capabilities_exclude_future_features ... ok
+test types::tests::error_codes_are_unique ... ok
+test types::tests::flag_labels ... ok
+test types::tests::flag_operations ... ok
+test types::tests::open_enum_names ... ok
+test types::tests::unknown_flag_bits_survive ... ok
+test version::tests::inverted_ranges_are_rejected ... ok
+test version::tests::negotiation_fails_without_overlap ... ok
+test version::tests::negotiation_picks_highest_common ... ok
+test version::tests::ordering_is_major_then_minor ... ok
+test version::tests::support_check ... ok
+test frame::tests::corrupted_and_random_input_never_panics ... ok
+
+test result: ok. 62 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-security/b6798e4c21491764\out\tsremote_security-b6798e4c21491764.exe)
+
+running 49 tests
+test auth::tests::proofs_verify_with_the_same_secret_and_context ... ok
+test auth::tests::roles_are_not_interchangeable ... ok
+test auth::tests::every_context_field_is_covered ... ok
+test auth::tests::truncated_or_empty_proofs_fail ... ok
+test auth::tests::wrong_secret_fails ... ok
+test identity::tests::identities_are_unique ... ok
+test identity::tests::debug_output_has_no_key_material ... ok
+test identity::tests::certificate_carries_the_same_public_key ... ok
+test pairing::tests::a_new_code_replaces_the_old_one ... ok
+test identity::tests::restoring_the_key_restores_the_identity ... ok
+test pairing::tests::code_generation ... ok
+test pairing::tests::code_parsing_and_display ... ok
+test identity::tests::load_or_create_persists_and_protects_the_key ... ok
+test pairing::tests::a_forged_client_confirmation_is_rejected ... ok
+test pairing::tests::manager_code_is_single_use ... ok
+test pairing::tests::each_pairing_produces_a_different_secret ... ok
+test pairing::tests::malformed_messages_are_rejected ... ok
+test pairing::tests::manager_limits_attempts ... ok
+test pairing::tests::manager_locks_when_attempts_are_abandoned ... ok
+test pairing::tests::wrong_code_fails_on_both_sides ... ok
+test pairing::tests::matching_codes_yield_the_same_secret ... ok
+test random::tests::below_respects_the_bound ... ok
+test random::tests::values_differ ... ok
+test secret::tests::comparison ... ok
+test secret::tests::debug_never_reveals_the_secret ... ok
+test secret::tests::serde_round_trip ... ok
+test storage::tests::missing_file_is_none ... ok
+test storage::tests::round_trip_and_no_plaintext_on_disk ... ok
+test pairing::tests::exchange_is_bound_to_identities_and_tls_session ... ok
+test tls::tests::certificate_for_a_key_the_peer_does_not_hold_is_rejected ... ok
+test storage::tests::purpose_mismatch_and_damage_are_errors ... ok
+test tls::tests::garbage_is_not_a_certificate ... ok
+test tls::tests::non_ed25519_keys_are_not_accepted ... ok
+test tls::tests::client_without_certificate_is_rejected ... ok
+test tls::tests::mutual_authentication_reveals_both_identities ... ok
+test tls::tests::wrong_server_key_aborts_the_handshake ... ok
+test tls::tests::unpinned_client_accepts_any_device_key ... ok
+test trust::tests::add_get_revoke ... ok
+test trust::tests::an_unseen_node_can_be_denied_before_first_contact ... ok
+test trust::tests::failed_write_rolls_the_change_back ... ok
+test trust::tests::find_by_name_or_id_prefix ... ok
+test trust::tests::re_pairing_replaces_the_secret ... ok
+test trust::tests::persistence_round_trip_without_plaintext_secrets ... ok
+test trust::tests::damaged_store_is_an_error_and_is_kept ... ok
+test trust::tests::tailnet_denial_survives_key_deletion_rediscovery_and_restart ... ok
+test pairing::tests::manager_expires_codes ... ok
+test trust::tests::tailnet_pins_both_directions_and_rejects_changed_keys ... ok
+test trust::tests::updates ... ok
+test trust::tests::upgrading_a_legacy_trust_file_preserves_incoming_denials ... ok
+
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-service/209ce9cc7aee3d9f\out\tsremote_service-209ce9cc7aee3d9f.exe)
+
+running 18 tests
+test console::restart::tests::administrator_handoff_never_switches_account_instance_or_service_mode ... ok
+test agent_host::cleanup_tests::a_login_session_change_drops_the_old_desktop_and_audio_owner ... ok
+test console::restart::tests::repeated_administrator_control_reuses_a_compatible_elevated_daemon ... ok
+test console::tests::administrator_restart_cannot_change_the_instance_settings ... ok
+test agent_host::cleanup_tests::skipped_agent_commands_revoke_control_and_discard_the_retained_tail ... ok
+test control::tests::console_mode_admits_its_only_possible_client ... ok
+test console::tests::administrator_restart_cannot_select_another_dpapi_account ... ok
+test control::tests::service_mode_restricts_changes ... ok
+test console::tests::administrator_restart_is_an_explicit_hidden_option ... ok
+test monitor::cleanup_tests::skipped_session_events_release_host_capture_and_sound_before_resuming ... ok
+test state::capture_tests::capture_commands_cannot_outlive_their_ownership_check ... ok
+test daemon::persistence_tests::a_missing_identity_never_orphans_existing_pairings ... ok
+test targets::tests::explicit_addresses ... ok
+test targets::tests::family_matching ... ok
+test viewers::tests::closing_one_window_keeps_the_other_windows_stream ... ok
+test viewers::tests::sound_remains_enabled_until_the_last_listening_window_mutes_or_leaves ... ok
+test agent_host::picture_forwarding_tests::a_network_drop_cannot_send_dependants_before_the_recovery_idr ... ok
+test daemon::viewer_tests::closing_one_control_pipe_preserves_the_other_windows_shared_view ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-session/367329926d90bbba\out\tsremote_session-367329926d90bbba.exe)
+
+running 11 tests
+test backoff::tests::grows_exponentially_until_the_cap ... ok
+test backoff::tests::jitter_stays_within_twenty_percent_and_below_the_cap ... ok
+test error::tests::close_codes_map_to_kinds ... ok
+test error::tests::peer_errors_map_to_kinds ... ok
+test error::tests::retryable_kinds ... ok
+test event::tests::rtt_statistics ... ok
+test error::tests::serialises_with_snake_case_kind ... ok
+test runner::virtual_display_authorization_tests::install_needs_an_incoming_controlled_view_and_negotiated_capability ... ok
+test event::tests::state_is_flattened_into_the_session_json ... ok
+test verify::tests::no_verification_knows_nobody ... ok
+test verify::tests::tailscale_verifier_maps_addresses_to_nodes ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\sessions.rs (target\debug\build\tsremote-session/5322bc985601bc76\out\sessions-5322bc985601bc76.exe)
+
+running 36 tests
+test a_peer_that_skips_the_handshake_is_rejected ... ok
+test a_device_that_was_never_paired_is_rejected ... ok
+test a_paired_device_without_permission_cannot_open_a_session ... ok
+test a_wrong_pairing_secret_fails_authentication ... ok
+test a_probe_session_ends_without_reconnecting ... ok
+test a_silent_peer_is_disconnected_after_the_authentication_deadline ... ok
+test clipboard_text_flows_both_ways_and_needs_its_permission ... ok
+test connecting_to_a_different_device_than_expected_fails ... ok
+test desktop_settings_require_an_active_authorized_remote_view ... ok
+test direct_tailnet_auth_needs_no_code_and_refuses_a_replaced_remote_key ... ok
+test files_travel_from_the_controller_to_the_controlled_device ... ok
+test garbage_instead_of_a_handshake_is_rejected ... ok
+test heartbeats_measure_round_trip_time_on_both_sides ... ok
+test host_display_settings_require_an_active_authorized_remote_view ... ok
+test an_outage_longer_than_the_resume_window_starts_a_new_session ... ok
+test an_outage_is_detected_and_the_session_resumes_afterwards ... ok
+test large_video_frames_exceeding_the_send_window_keep_control_responsive ... ok
+test microphone_tunnel_requires_an_active_authorized_view_and_stops_with_video ... ok
+test paired_devices_authenticate_without_a_code ... ok
+test notices_are_bounded_non_fatal_and_isolated_to_one_peer ... ok
+test pairing_without_an_active_code_is_refused ... ok
+test pairing_creates_trust_on_both_sides_and_an_active_session ... ok
+test only_the_viewer_is_told_about_the_screen ... ok
+test pictures_and_input_flow_between_paired_devices ... ok
+test revoking_a_device_ends_its_session_and_blocks_reconnects ... ok
+test screen_and_input_need_their_own_permissions ... ok
+test sessions_of_different_devices_are_isolated ... ok
+test shutdown_closes_sessions_and_refuses_new_ones ... ok
+test pending_handshakes_are_limited ... ok
+test text_messages_flow_in_both_directions ... ok
+test the_number_of_incoming_sessions_is_limited ... ok
+test the_tailscale_node_of_a_connection_is_verified ... ok
+test wrong_pairing_codes_are_counted_and_lock_the_code ... ok
+test sound_flows_from_the_controlled_device_to_its_controller ... ok
+test reconnect_attempts_can_be_limited ... ok
+test closing_a_session_while_it_reconnects_stops_the_retries ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.96s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-tailscale/d31f486ae2c0c917\out\tsremote_tailscale-d31f486ae2c0c917.exe)
+
+running 39 tests
+test cli::tests::configured_path_is_exclusive ... ok
+test cli::tests::failure_classification ... ok
+test cli::tests::configured_path_is_used_when_it_exists ... ok
+test cli::tests::candidates_are_absolute_and_unique ... ok
+test model::tests::backend_state_mapping ... ok
+test model::tests::device_matching ... ok
+test model::tests::path_labels ... ok
+test model::tests::path_serialises_with_a_kind_tag ... ok
+test model::tests::ping_report_summary ... ok
+test model::tests::preferred_address_is_ipv4 ... ok
+test cli::tests::missing_cli_is_reported_as_not_installed ... ok
+test parse::tests::a_broken_peer_does_not_hide_the_others ... ok
+test parse::tests::connection_paths_follow_the_official_rules ... ok
+test parse::tests::control_characters_are_removed_from_names ... ok
+test parse::tests::go_durations ... ok
+test parse::tests::logged_out_status ... ok
+test parse::tests::lookup_helpers ... ok
+test parse::tests::offline_peer_details ... ok
+test parse::tests::parses_peers_and_hides_sharee_nodes ... ok
+test parse::tests::parses_self ... ok
+test parse::tests::path_rule_table ... ok
+test parse::tests::ping_failures ... ok
+test parse::tests::ping_output_variants ... ok
+test parse::tests::parses_top_level_fields ... ok
+test parse::tests::ping_output_with_path_upgrade ... ok
+test parse::tests::service_unreachable_detection ... ok
+test parse::tests::starting_status_with_placeholder_self ... ok
+test parse::tests::rejects_output_that_is_not_a_status ... ok
+test parse::tests::unknown_backend_state_is_preserved ... ok
+test parse::tests::whois_output ... ok
+test provider::tests::authorization_never_reuses_the_display_cache ... ok
+test provider::tests::errors_are_cached_too ... ok
+test provider::tests::status_is_cached_within_the_ttl ... ok
+test provider::tests::concurrent_callers_share_one_fetch ... ok
+test provider::tests::whois_is_never_cached ... ok
+test provider::tests::zero_ttl_disables_the_cache ... ok
+test testing::tests::ping_behaviour ... ok
+test testing::tests::serves_and_updates_the_snapshot ... ok
+test cli::tests::output_that_is_not_a_status_is_an_error ... ok
+
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests\real_cli.rs (target\debug\build\tsremote-tailscale/8c6950199e5335ef\out\real_cli-8c6950199e5335ef.exe)
+
+running 3 tests
+test real_ping_reports_local_and_unknown_targets ... ignored, requires a local Tailscale installation that is running
+test real_status_reports_this_machine_and_its_tailnet ... ignored, requires a local Tailscale installation
+test real_whois_identifies_this_machine_and_rejects_foreign_addresses ... ignored, requires a local Tailscale installation that is running
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests lib.rs (target\debug\build\tsremote-tests/134f453299a62ffa\out\tsremote_tests-134f453299a62ffa.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running integration\daemon.rs (target\debug\build\tsremote-tests/5c4dfcd001b365fb\out\integration-5c4dfcd001b365fb.exe)
+
+running 11 tests
+test a_second_daemon_for_the_same_instance_is_refused ... ok
+test explicit_local_permission_enables_remote_control_without_dropping_outgoing_sessions ... ok
+test devices_connect_without_pairing_and_keys_are_bound_to_tailscale_nodes ... ok
+test malformed_control_input_is_answered_and_does_not_disturb_other_clients ... ok
+test stopping_an_unknown_view_reports_the_remote_cleanup_error ... ok
+test event_subscriptions_reject_legacy_clients_without_hiding_upgrade_status ... ok
+test identity_and_pairings_survive_a_restart_and_sessions_reconnect ... ok
+test pair_connect_message_ping_and_revoke_through_the_control_pipe ... ok
+test the_listener_follows_the_state_and_address_of_tailscale ... ok
+test tailnet_policy_applies_before_first_contact_and_survives_removal_and_restart ... ok
+test tailscale_path_changes_are_reported_for_active_sessions ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.77s
+
+     Running network\tailscale_interface.rs (target\debug\build\tsremote-tests/d24b16d5d7ab0781\out\network-d24b16d5d7ab0781.exe)
+
+running 2 tests
+test the_daemon_binds_to_the_real_tailscale_address_and_lists_the_real_tailnet ... ignored, requires a running Tailscale
+test the_listener_is_reachable_on_the_tailscale_address_only ... ignored, requires a running Tailscale
+
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running protocol\wire_format.rs (target\debug\build\tsremote-tests/c52468c274ff3c11\out\protocol-c52468c274ff3c11.exe)
+
+running 4 tests
+test constants ... ok
+test message_bodies ... ok
+test heartbeat_frame_bytes ... ok
+test client_hello_layout_is_frozen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\tsremote-transfer/8f7887430b2dc00b\out\tsremote_transfer-8f7887430b2dc00b.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_agent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_audio
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_capture
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_codec
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_gui
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_input
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_ipc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_network
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_platform
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_security
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_service
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_session
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_tailscale
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_tests
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests tsremote_transfer
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+> cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
+   Compiling windows v0.62.2
+   Compiling tsremote-core v0.2.10 (<repo>\crates\tsremote-core)
+   Compiling tsremote-transfer v0.2.10 (<repo>\crates\tsremote-transfer)
+   Compiling tsremote-protocol v0.2.10 (<repo>\crates\tsremote-protocol)
+   Compiling tsremote-tailscale v0.2.10 (<repo>\crates\tsremote-tailscale)
+   Compiling tsremote-platform v0.2.10 (<repo>\crates\tsremote-platform)
+   Compiling fontique v0.11.1
+   Compiling tsremote-audio v0.2.10 (<repo>\crates\tsremote-audio)
+   Compiling tsremote-codec v0.2.10 (<repo>\crates\tsremote-codec)
+   Compiling tsremote-security v0.2.10 (<repo>\crates\tsremote-security)
+   Compiling tsremote-network v0.2.10 (<repo>\crates\tsremote-network)
+   Compiling tsremote-session v0.2.10 (<repo>\crates\tsremote-session)
+   Compiling egui_system_font_provider v0.37.0
+   Compiling eframe v0.37.0
+   Compiling tsremote-ipc v0.2.10 (<repo>\crates\tsremote-ipc)
+   Compiling tsremote-input v0.2.10 (<repo>\crates\tsremote-input)
+   Compiling tsremote-capture v0.2.10 (<repo>\crates\tsremote-capture)
+   Compiling tsremote-service v0.2.10 (<repo>\apps\tsremote-service)
+   Compiling tsremote-agent v0.2.10 (<repo>\apps\tsremote-agent)
+   Compiling tsremote-gui v0.2.10 (<repo>\apps\tsremote-gui)
+   Compiling tsremote-tests v0.2.10 (<repo>\tests)
+   Compiling tsremote v0.2.10 (<repo>\apps\tsremote)
+    Finished `release` profile [optimized] target(s) in 3m 33s
+
+Built TS Remote 0.2.10
+tsremote.exe             24,452,608 bytes
+Output: <repo>\dist\TSRemote-0.2.10-x64
+Archive: <repo>\dist\TSRemote-0.2.10-x64.zip
+SHA256:  f3f4134617068091b0ee05dea1bd1b4c7761b25e42347530364fb1e0cbe48502

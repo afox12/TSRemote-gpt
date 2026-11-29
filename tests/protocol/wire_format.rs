@@ -102,9 +102,9 @@ fn client_hello_layout_is_frozen() {
 fn constants() {
     assert_eq!(ALPN, b"tsrp/1");
     assert_eq!(HEADER_LEN, 32);
-    assert_eq!(Version::CURRENT, Version::new(1, 4));
+    assert_eq!(Version::CURRENT, Version::new(1, 5));
     assert_eq!(tsremote_core::config::DEFAULT_PORT, 49321);
-    assert_eq!(Capabilities::current().bits(), 0b1111_1111_1111_0000_0111);
+    assert!(Capabilities::current().contains(Capabilities::HOST_DISPLAYS));
     assert_eq!(Capabilities::VIRTUAL_DISPLAY_INSTALL.bits(), 1 << 19);
     assert!(Capabilities::current().contains(Capabilities::TAILNET_AUTH));
     assert!(Capabilities::current().contains(Capabilities::HOST_DEVICES));
@@ -115,6 +115,7 @@ fn constants() {
             .without(Capabilities::VIRTUAL_DISPLAY_INSTALL)
             .without(Capabilities::EXTENDED_DISPLAY_MODES)
             .without(Capabilities::MICROPHONE)
+            .without(Capabilities::HOST_DISPLAYS)
             .bits(),
         0b111_1111_0000_0111,
         "TSRP 1.2 adds a microphone capability without changing older bits"
@@ -127,6 +128,7 @@ fn constants() {
             .without(Capabilities::EXTENDED_DISPLAY_MODES)
             .without(Capabilities::REMOTE_SECURITY)
             .without(Capabilities::MICROPHONE)
+            .without(Capabilities::HOST_DISPLAYS)
             .bits(),
         0b11_1111_0000_0111,
         "the new security capability must preserve every existing capability bit"

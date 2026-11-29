@@ -22,7 +22,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 rust-version = "1.100"
 authors = ["TS Remote contributors"]
@@ -85,6 +85,7 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "defa
 windows-service = "0.8"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

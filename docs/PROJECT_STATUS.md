@@ -12,11 +12,11 @@ column. It never means more than those tests cover.
 | Item | Value |
 |---|---|
 | Project | TS Remote |
-| Version | 0.2.9 (local regression and ZIP verified; no public release) |
+| Version | 0.2.10 (local regression and ZIP verified; no public release) |
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | 0.2.9 host-side embedded virtual-display installation, real resolution/refresh selectors, low-latency CBR and bounded video recovery, concurrent daemon reuse and hidden-window activation. **Real driver installation and two-machine / physical multi-display acceptance remain pending.** |
+| Current work | 0.2.10 monitor windows and composite capture, virtual-display installation diagnostics and lifecycle safeguards, shortcut and clipboard forwarding, versioned IPC subscriptions. **Runtime virtual-monitor add/remove, physical-display disabling, real driver installation and two-machine / physical multi-display acceptance remain pending.** |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
@@ -26,7 +26,7 @@ column. It never means more than those tests cover.
 
 Sections 2–8 below retain the original baseline record. Their feature counts,
 open-problem conclusions and package paths are historical, not the current
-0.2.9 acceptance result. Sections 9 and 10 record subsequent work and evidence.
+0.2.10 acceptance result. Sections 9 onward record subsequent work and evidence.
 
 | Module | Status | Done | Tests |
 |---|---|---:|---|
@@ -403,3 +403,46 @@ test output are retained with the evidence. Real driver installation/UAC,
 physical multi-display switching, hardware codecs and actual two-machine
 LAN/Tailscale/DERP frame rate and latency remain PENDING_TEST. No installed
 service, firewall rule, Tailscale setting or display topology was changed.
+
+## 11. 2026-11-29 — 0.2.10 display and input continuation
+
+Evidence: [0.2.10 local verification](test-results/2026-11-29-v0.2.10-local/README.md).
+Application and minimum background are 0.2.10; local IPC is 2 and TSRP is 1.5.
+
+Implemented bounded composite capture, per-monitor native windows and input
+mapping, actual-capture-aware cropping after virtual-display selection,
+periodic topology reporting, and per-monitor mode caches. The continuation
+review repaired a missing render call which prevented detached windows from
+opening, stale topology/capture-target state, and unsupported-peer requests.
+
+Keyboard/clipboard changes forward modifiers and Windows shortcuts, order
+clipboard writes before paste input, reject unsynchronizable text without
+dropping key releases, and release held input when focus is lost. Software
+H.264 decoding now uses the required low-latency property type and has a
+first-IDR output regression. Installer diagnostics preserve native stage/error
+codes, trust the validated pinned signing leaf, avoid forced reinstalls, and
+treat an already-current driver as unchanged rather than failed.
+
+IPC event subscriptions require the exact negotiated local version, with an
+explicit upgrade error for legacy clients. Basic status remains readable for
+startup upgrade discovery; existing IPC checks reject older desktop agents.
+
+| Verification | Result | Evidence / scope |
+|---|---|---|
+| Format and lint | PASS | Workspace format and all-target Clippy, warnings denied |
+| Workspace tests | PASS | 571 passed, 0 failed, 6 ignored; codec/display required |
+| Installer safeguards | PASS | Pinned package/signature, native result branches and uninstall boundaries; no install |
+| Release and ZIP | PASS | x64 EXE 24,452,608 bytes; ZIP 9,713,765 bytes; 13 files verified |
+| Extracted-package startup | PASS | Service and agent 0.2.10, IPC 2; isolated loopback, clean shutdown |
+| Source delivery | Target origin/develop | Source and sanitized verification records; no tag or public release |
+
+Local package: `dist/TSRemote-0.2.10-x64.zip`. ZIP SHA-256:
+`f3f4134617068091b0ee05dea1bd1b4c7761b25e42347530364fb1e0cbe48502`.
+
+Runtime virtual-monitor add/remove and Windows system DPI changes remain
+unsupported. OnlyVirtual selects a capture target and leaves physical displays
+active. No UU Remote private protocol was captured or replicated. Actual
+driver installation/reboot behavior, physical multi-monitor window/input
+acceptance and two-machine direct/DERP performance remain PENDING_TEST. No
+installed service, firewall, Tailscale configuration, driver or physical
+display topology was changed by this session.

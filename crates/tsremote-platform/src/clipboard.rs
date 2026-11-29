@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
@@ -15,6 +15,10 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+use windows::core::w;
 
 use crate::error::{PlatformError, Result};
 
@@ -35,28 +39,52 @@ pub fn is_empty() -> bool {
 }
 
 /// The open clipboard; closed on drop.
-struct Open;
+struct Open(HWND);
 
 impl Open {
     fn try_new() -> Result<Self> {
-        // SAFETY: no window is passed; the clipboard is closed in `drop`.
-        unsafe { OpenClipboard(None) }
-            .map(|()| Self)
-            .map_err(PlatformError::win32("OpenClipboard"))
+        Self::open_clipboard(1)
     }
 
     fn new() -> Result<Self> {
+        Self::open_clipboard(OPEN_ATTEMPTS)
+    }
+
+    fn open_clipboard(attempts: u32) -> Result<Self> {
+        // EmptyClipboard assigns ownership to the HWND passed to
+        // OpenClipboard. NULL ownership can make SetClipboardData fail and
+        // also lets independent OpenClipboard(NULL) callers share one lock.
+        // This message-only built-in window needs no registration or UI.
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("TS Remote clipboard"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .map_err(PlatformError::win32("CreateWindowExW(clipboard owner)"))?;
         let mut last = None;
-        for attempt in 0..OPEN_ATTEMPTS {
+        for attempt in 0..attempts {
             if attempt > 0 {
                 std::thread::sleep(OPEN_RETRY);
             }
-            // SAFETY: no window is passed; the clipboard is closed in `drop`.
-            match unsafe { OpenClipboard(None) } {
-                Ok(()) => return Ok(Self),
+            // SAFETY: this thread owns the live message-only window.
+            match unsafe { OpenClipboard(Some(owner)) } {
+                Ok(()) => return Ok(Self(owner)),
                 Err(e) => last = Some(e),
             }
         }
+        // SAFETY: opening failed; this thread still owns its unused window.
+        let _ = unsafe { DestroyWindow(owner) };
         Err(PlatformError::Win32 {
             context: "OpenClipboard",
             source: last.unwrap_or_else(windows::core::Error::from_thread),
@@ -68,6 +96,8 @@ impl Drop for Open {
     fn drop(&mut self) {
         // SAFETY: this thread opened the clipboard in `new`.
         let _ = unsafe { CloseClipboard() };
+        // SAFETY: the clipboard is closed and this thread created the window.
+        let _ = unsafe { DestroyWindow(self.0) };
     }
 }
 
@@ -216,6 +246,21 @@ impl TextWatcher {
         self.poll_with(Open::try_new)
     }
 
+    /// Explicit paste must include text copied before this viewer gained
+    /// focus, even when no sequence change was observed by this watcher.
+    /// Unlike polling, this may briefly retry a busy clipboard.
+    pub fn snapshot(&mut self) -> Result<Option<String>> {
+        let seen = sequence();
+        let text = read_text_with(self.max_bytes, Open::new)?;
+        // A writer may replace the clipboard as soon as our read closes it.
+        // Keeping the earlier sequence makes that replacement observable.
+        self.seen = seen;
+        if let Some(text) = &text {
+            self.synced = Some(text.clone());
+        }
+        Ok(text)
+    }
+
     fn poll_with(&mut self, open: fn() -> Result<Open>) -> Option<String> {
         let now = sequence();
         if now == self.seen {
@@ -251,9 +296,12 @@ impl TextWatcher {
                 "clipboard text is too long".to_owned(),
             ));
         }
+        let seen = sequence();
         write_text_with(text, open)?;
         self.synced = Some(text.to_owned());
-        self.seen = sequence();
+        // Poll the completed write once instead of sampling after unlock and
+        // accidentally consuming another program's following copy operation.
+        self.seen = seen;
         Ok(())
     }
 }

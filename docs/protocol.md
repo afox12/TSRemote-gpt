@@ -1,4 +1,4 @@
-# TSRP - Tailscale Remote Protocol, version 1.4
+# TSRP - Tailscale Remote Protocol, version 1.5
 
 TSRP is the application protocol two TS Remote devices speak over QUIC. This
 document matches `crates/tsremote-protocol`; the golden vectors in
@@ -9,6 +9,20 @@ TSRP 1.4 adds `VirtualDisplayInstall` (0x010A) and its asynchronous result
 (bit 19). Only a viewer with active screen and input permissions can ask
 the controlled host to install its embedded driver. The receiving host
 requires an administrator background; it never displays UAC in session 0.
+
+TSRP 1.5 adds `HostDisplayConfigure` (0x010C) and `HostDisplayState`
+(0x010D), gated by `host-displays` (capability bit 20). The state reports
+active monitor geometry, virtual-display identity, scale metadata and the
+stable capture index. `OnlyVirtual` changes the capture target without
+reloading the driver. Runtime add/remove and system-scale changes are
+currently unsupported. A viewer can request display 255 in `VideoRequest` to receive one
+bounded composite desktop with all active monitors and negative-coordinate
+layouts preserved.
+
+Local GUI/service/desktop-agent IPC is version 2 in application 0.2.10.
+Event subscribers send `SubscribeVersioned` with the exact IPC version;
+legacy and mismatched subscriptions receive an upgrade error. `GetStatus`
+remains available to discover an older background before updating it.
 
 TSRP 1.3 adds direct Tailscale authorization (`tailnet-auth`, capability bit
 17). In normal tailnet mode both peers verify each other's current stable
@@ -123,6 +137,8 @@ over after the body are an error.
 | 0x0103 | ScreenInfo | sharer → viewer | 4 KiB (≤ 16 displays) |
 | 0x010A | VirtualDisplayInstall | viewer → sharer | 4 KiB (empty body) |
 | 0x010B | VirtualDisplayInstallResult | sharer → viewer | 4 KiB |
+| 0x010C | HostDisplayConfigure | viewer → sharer | 4 KiB |
+| 0x010D | HostDisplayState | sharer → viewer | 64 KiB |
 | 0x0110 | InputEvents | viewer → sharer | 64 KiB (≤ 64 events) |
 | 0x0120 | AudioRequest | viewer → sharer | 4 KiB |
 | 0x0130 | Clipboard | both, between viewer and sharer | 256 KiB + 16 B |
@@ -166,6 +182,7 @@ Reserved for later versions (recognised and rejected with a precise error):
 * **VideoRequest**: `display`, `max_width` (0 = size of the display),
   `fps`, `bitrate_kbps`, `keyframe` (the next picture must decode on its
   own). Sent again to change the parameters or to ask for a key frame.
+  `display = 255` requests the bounded composite of all active displays.
 * **VideoPacket**: `width`, `height`, `timestamp_us`, `keyframe`, `data`
   (one H.264 picture as an Annex B byte stream; SPS and PPS precede every
   key frame)

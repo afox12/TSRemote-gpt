@@ -669,12 +669,24 @@ impl H264Decoder {
                 let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             let api: Option<ICodecAPI> = transform.cast().ok();
-            set_property(
+            // Unlike the encoder and the generic codec API, Microsoft's
+            // H.264 decoder requires VT_UI4 here, not VARIANT_BOOL. Passing
+            // true can be rejected and leave decoded pictures buffered.
+            // Third-party hardware transforms may implement the generic
+            // Boolean contract instead, so try that only if UI4 is rejected.
+            if !set_property(
                 &api,
                 &CODECAPI_AVLowLatencyMode,
-                VARIANT::from(true),
-                "low latency",
-            );
+                VARIANT::from(1u32),
+                "decoder low latency (UI4)",
+            ) {
+                set_property(
+                    &api,
+                    &CODECAPI_AVLowLatencyMode,
+                    VARIANT::from(true),
+                    "decoder low latency (BOOL)",
+                );
+            }
 
             let input = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
             input
@@ -829,6 +841,46 @@ impl H264Decoder {
 #[cfg(test)]
 mod encoder_settings_tests {
     use super::*;
+
+    #[test]
+    fn software_decoder_enables_low_latency_and_releases_the_first_picture() {
+        let config = EncoderConfig {
+            width: 128,
+            height: 96,
+            fps: 60,
+            bitrate: 1_000_000,
+        };
+        let pair = startup().and_then(|_| {
+            H264Encoder::software(config)
+                .and_then(|encoder| H264Decoder::software().map(|decoder| (encoder, decoder)))
+        });
+        let (mut encoder, mut decoder) = match pair {
+            Ok(pair) => pair,
+            Err(CodecError::Unavailable(reason))
+                if std::env::var_os("TSREMOTE_REQUIRE_CODEC").is_none() =>
+            {
+                println!("skipped: {reason}");
+                return;
+            }
+            Err(error) => panic!("the H.264 codec is required: {error}"),
+        };
+        let api: ICodecAPI = decoder.transform.cast().unwrap();
+        // SAFETY: the live software transform belongs to this test thread.
+        let latency = unsafe { api.GetValue(&CODECAPI_AVLowLatencyMode) }.unwrap();
+        assert_eq!(u32::try_from(&latency).unwrap(), 1);
+
+        // A static desktop must become visible without waiting for a second
+        // input picture (or the next mouse movement) to drain the decoder.
+        let picture = vec![128; convert::nv12_len(config.width, config.height)];
+        let encoded = encoder.encode(&picture, 123_000, true).unwrap();
+        assert_eq!(encoded.len(), 1);
+        assert!(encoded[0].keyframe);
+        let decoded = decoder
+            .decode(&encoded[0].data, encoded[0].timestamp_us)
+            .unwrap();
+        assert_eq!(decoded.len(), 1, "the first IDR must not remain buffered");
+        assert_eq!(decoded[0].timestamp_us, 123_000);
+    }
 
     #[test]
     fn software_encoder_uses_cbr_with_a_small_rate_control_buffer() {

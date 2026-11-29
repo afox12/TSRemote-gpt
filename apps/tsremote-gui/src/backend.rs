@@ -21,7 +21,8 @@ use tsremote_ipc::control::{
 use tsremote_protocol::input::{InputEvent, MAX_EVENTS};
 use tsremote_protocol::message::{
     DesktopConfigure, DesktopMode, DesktopState, DisplayDesc, HostDevicesConfigure,
-    HostDevicesState, MicrophoneCommand, MicrophoneState, SecurityState,
+    HostDevicesState, HostDisplayConfigure, HostDisplayState, MicrophoneCommand, MicrophoneState,
+    SecurityState,
 };
 use tsremote_session::{Direction, FailureKind, SessionEvent, SessionInfo, SessionState};
 
@@ -109,6 +110,10 @@ pub enum Command {
     ConfigureHostDevices {
         local_id: u64,
         request: HostDevicesConfigure,
+    },
+    ConfigureHostDisplay {
+        local_id: u64,
+        request: HostDisplayConfigure,
     },
     InstallVirtualDisplay {
         local_id: u64,
@@ -337,6 +342,9 @@ pub struct Model {
     pub viewing: Option<Viewing>,
     /// Confirmed host display settings, scoped to the viewed session.
     pub desktop_state: Option<(u64, DesktopState)>,
+    pub desktop_states: HashMap<(u64, u8), DesktopState>,
+    pub host_display_state: Option<(u64, HostDisplayState)>,
+    host_display_transition: Option<u64>,
     pub security_state: Option<(u64, SecurityState)>,
     pub host_devices_state: Option<(u64, HostDevicesState)>,
     pub virtual_display_installing: Option<u64>,
@@ -394,6 +402,9 @@ impl Model {
         // keyboard events cannot reach a different newly created session.
         self.viewing = None;
         self.desktop_state = None;
+        self.desktop_states.clear();
+        self.host_display_state = None;
+        self.host_display_transition = None;
         self.security_state = None;
         self.host_devices_state = None;
         self.virtual_display_installing = None;
@@ -410,6 +421,9 @@ impl Model {
     }
 
     fn cancel_view_resume(&mut self) {
+        self.desktop_states.clear();
+        self.host_display_state = None;
+        self.host_display_transition = None;
         self.virtual_display_installing = None;
         self.virtual_display_install_started = None;
         self.host_devices_state = None;
@@ -421,8 +435,64 @@ impl Model {
     }
 
     fn desktop_report(&mut self, local_id: u64, state: &DesktopState) {
+        if self.desktop_target.is_some_and(|(id, _)| id == local_id) {
+            self.desktop_states
+                .insert((local_id, state.display), state.clone());
+        }
         if self.desktop_target == Some((local_id, state.display)) {
             self.desktop_state = Some((local_id, state.clone()));
+        }
+    }
+
+    fn host_display_report(&mut self, local_id: u64, state: &HostDisplayState) {
+        if !self.security_view_active(local_id) {
+            return;
+        }
+        let was_only_virtual = self
+            .host_display_state
+            .as_ref()
+            .is_some_and(|(id, old)| *id == local_id && old.only_virtual);
+        if state.only_virtual != was_only_virtual {
+            self.host_display_transition = Some(local_id);
+        }
+        let display = if state.only_virtual {
+            state
+                .targets
+                .iter()
+                .find(|target| target.active && target.is_virtual)
+                .and_then(|target| target.index)
+        } else {
+            None
+        };
+        if let Some(display) = display {
+            if let Some(viewing) = self.viewing.as_mut().filter(|v| v.local_id == local_id) {
+                viewing.wanted_display = display;
+            }
+            self.desktop_target = Some((local_id, display));
+            self.desktop_state = self
+                .desktop_states
+                .get(&(local_id, display))
+                .cloned()
+                .map(|state| (local_id, state));
+        }
+        self.host_display_state = Some((local_id, state.clone()));
+    }
+
+    fn screen_report(&mut self, local_id: u64, info: &tsremote_protocol::message::ScreenInfo) {
+        if let Some(viewing) = self.viewing.as_mut().filter(|v| v.local_id == local_id) {
+            viewing.displays = info.displays.clone();
+            viewing.display = info.display;
+            viewing.cursor = info.cursor;
+            if self.host_display_transition == Some(local_id) {
+                viewing.wanted_display = info.display;
+                self.desktop_target = Some((local_id, info.display));
+                self.desktop_state = self
+                    .desktop_states
+                    .get(&(local_id, info.display))
+                    .cloned()
+                    .map(|state| (local_id, state));
+                self.host_display_transition = None;
+            }
         }
     }
 
@@ -1061,6 +1131,8 @@ fn describe_event(event: &Event, states: &mut HashMap<u64, String>) -> Option<St
             | SessionEvent::SecurityState { .. }
             | SessionEvent::HostDevicesConfigure { .. }
             | SessionEvent::HostDevicesState { .. }
+            | SessionEvent::HostDisplayConfigure { .. }
+            | SessionEvent::HostDisplayState { .. }
             | SessionEvent::VirtualDisplayInstall { .. }
             | SessionEvent::VirtualDisplayInstallResult { .. }
             | SessionEvent::Clipboard { .. },
@@ -2018,6 +2090,24 @@ async fn execute(
             repaint();
             return;
         }
+        Command::ConfigureHostDisplay { local_id, request } => {
+            let label = "正在更改被控端显示屏…";
+            if !lock(&model).security_view_active(local_id) {
+                return;
+            }
+            lock(&model).busy.push(label.into());
+            let result = client
+                .call(
+                    Request::ConfigureHostDisplay { local_id, request },
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map(|_| "已发送显示屏设置，等待被控端确认。".into())
+                .map_err(|error| format!("被控端显示屏设置失败：{error}"));
+            report(&model, label, result);
+            repaint();
+            return;
+        }
         Command::InstallVirtualDisplay { local_id } => {
             let label = "正在被控端安装虚拟显示驱动…";
             {
@@ -2094,10 +2184,12 @@ async fn execute(
             restore_mode,
             prevent_sleep,
         } => {
-            let current_view = lock(&model)
-                .viewing
-                .as_ref()
-                .is_some_and(|v| v.local_id == local_id && v.wanted_display == display);
+            let current_view = lock(&model).viewing.as_ref().is_some_and(|v| {
+                v.local_id == local_id
+                    && (v.wanted_display == display
+                        || v.wanted_display
+                            == tsremote_protocol::message::VideoRequest::ALL_DISPLAYS)
+            });
             if !current_view {
                 return;
             }
@@ -2196,6 +2288,7 @@ async fn execute(
         | Command::ConfigureDesktop { .. }
         | Command::ConfigureSecurity { .. }
         | Command::ConfigureHostDevices { .. }
+        | Command::ConfigureHostDisplay { .. }
         | Command::InstallVirtualDisplay { .. }
         | Command::SetAudio { .. }
         | Command::ConfigureMicrophone { .. }
@@ -2584,14 +2677,7 @@ async fn run(
                                 }
                             }
                             Event::Session(SessionEvent::ScreenInfo { local_id, info }) => {
-                                let mut model = lock(&model);
-                                if let Some(viewing) =
-                                    model.viewing.as_mut().filter(|v| v.local_id == *local_id)
-                                {
-                                    viewing.displays = info.displays.clone();
-                                    viewing.display = info.display;
-                                    viewing.cursor = info.cursor;
-                                }
+                                lock(&model).screen_report(*local_id, info);
                             }
                             Event::Session(SessionEvent::DesktopState { local_id, state }) => {
                                 // The first report can beat the StartVideo RPC reply.
@@ -2605,6 +2691,9 @@ async fn run(
                                 if model.security_view_active(*local_id) {
                                     model.host_devices_state = Some((*local_id, state.clone()));
                                 }
+                            }
+                            Event::Session(SessionEvent::HostDisplayState { local_id, state }) => {
+                                lock(&model).host_display_report(*local_id, state);
                             }
                             Event::Session(SessionEvent::VirtualDisplayInstallResult { local_id, result }) => {
                                 let mut model = lock(&model);
@@ -2742,7 +2831,7 @@ async fn run(
                     }
                     Some(QueuedCommand { command: command @ (Command::StartVideo { .. } | Command::StopVideo { .. }
                         | Command::RefreshVideo { .. } | Command::RequestKeyframe { .. } | Command::SelectDisplay { .. }
-                        | Command::Control { .. } | Command::SetAudio { .. } | Command::ConfigureMicrophone { .. } | Command::ConfigureDesktop { .. } | Command::ConfigureSecurity { .. } | Command::ConfigureHostDevices { .. } | Command::InstallVirtualDisplay { .. }), .. }) => {
+                        | Command::Control { .. } | Command::SetAudio { .. } | Command::ConfigureMicrophone { .. } | Command::ConfigureDesktop { .. } | Command::ConfigureSecurity { .. } | Command::ConfigureHostDevices { .. } | Command::ConfigureHostDisplay { .. } | Command::InstallVirtualDisplay { .. }), .. }) => {
                         let _ = video_commands.send(command);
                     }
                     Some(QueuedCommand { command: Command::Refresh, .. }) => {
@@ -2968,6 +3057,78 @@ mod tests {
             ..Model::default()
         };
         (model, session)
+    }
+
+    #[test]
+    fn host_display_transitions_keep_quality_requests_on_the_reported_capture_target() {
+        let (mut model, _) = viewed_model();
+        model.desktop_target = Some((7, 255));
+        model.viewing.as_mut().unwrap().wanted_display = 255;
+        let mut state = HostDisplayState {
+            targets: vec![tsremote_protocol::message::HostDisplayTarget {
+                device: "DISPLAY2".into(),
+                name: "virtual".into(),
+                active: true,
+                is_virtual: true,
+                scale_percent: None,
+                index: Some(1),
+                left: 1920,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            }],
+            only_virtual: true,
+            virtual_limit: 4,
+        };
+        model.host_display_report(7, &state);
+        model.screen_report(
+            7,
+            &tsremote_protocol::message::ScreenInfo {
+                display: 1,
+                displays: vec![],
+                cursor: 0,
+            },
+        );
+        assert_eq!(model.viewing.as_ref().unwrap().wanted_display, 1);
+        assert_eq!(model.desktop_target, Some((7, 1)));
+        state.only_virtual = false;
+        model.host_display_report(7, &state);
+        model.screen_report(
+            7,
+            &tsremote_protocol::message::ScreenInfo {
+                display: 255,
+                displays: vec![],
+                cursor: 0,
+            },
+        );
+        assert_eq!(model.viewing.as_ref().unwrap().wanted_display, 255);
+        // A later explicit physical-screen selection can also leave only-virtual mode.
+        state.only_virtual = true;
+        model.host_display_report(7, &state);
+        model.screen_report(
+            7,
+            &tsremote_protocol::message::ScreenInfo {
+                display: 1,
+                displays: vec![],
+                cursor: 0,
+            },
+        );
+        state.only_virtual = false;
+        model.host_display_report(7, &state);
+        model.screen_report(
+            7,
+            &tsremote_protocol::message::ScreenInfo {
+                display: 0,
+                displays: vec![],
+                cursor: 0,
+            },
+        );
+        assert_eq!(model.viewing.as_ref().unwrap().wanted_display, 0);
+        model.disconnected("lost".into());
+        assert!(model.host_display_state.is_none());
+        assert!(model.desktop_states.is_empty());
+        model.host_display_report(7, &state);
+        assert!(model.host_display_state.is_none());
     }
 
     #[test]

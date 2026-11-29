@@ -209,6 +209,42 @@ impl ClipboardSync {
         }
         self.watcher.try_poll()
     }
+
+    fn receive(&mut self, text: String) {
+        self.pending.replace(text, Instant::now());
+        // A paste can follow in the next pipe message. Applying only on the
+        // 300 ms poll would inject Ctrl+V against the previous clipboard.
+        self.pending
+            .retry(Instant::now(), |text| self.watcher.try_apply(text));
+    }
+
+    fn ready_for_input(&mut self) -> bool {
+        // Brief normal retries are allowed at this ordering barrier only.
+        // Never let a contended or expired write turn a paste into stale
+        // clipboard data. `PendingClipboard::retry` intentionally reports an
+        // expired value as settled, so handle this barrier explicitly.
+        let Some((text, deadline)) = self.pending.0.as_ref() else {
+            return true;
+        };
+        if Instant::now() >= *deadline {
+            self.pending.0 = None;
+            tracing::warn!("clipboard update expired before input; dropping the input batch");
+            return false;
+        }
+        // Do one non-blocking attempt here. The periodic clipboard poll keeps
+        // retrying while this input batch is dropped, so a held clipboard
+        // never stalls the agent's pipe or key-release handling.
+        match self.watcher.try_apply(text) {
+            Ok(()) => {
+                self.pending.0 = None;
+                true
+            }
+            Err(error) => {
+                tracing::debug!(%error, "clipboard is unavailable before input; dropping the input batch");
+                false
+            }
+        }
+    }
 }
 
 /// Makes sure the process at the other end of the pipe really is the
@@ -384,6 +420,7 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                     Ok(ServiceMessage::ConfigureDesktop { request }) => screen.configure(request),
                     Ok(ServiceMessage::ConfigureSecurity { request }) => screen.configure_security(request),
                     Ok(ServiceMessage::ConfigureHostDevices { request }) => screen.configure_host_devices(request),
+                    Ok(ServiceMessage::ConfigureHostDisplay { request }) => screen.configure_host_display(request),
                     Ok(ServiceMessage::StopAudio) => sound.stop(),
                     Ok(ServiceMessage::StopCapture) => {
                         input_active = false;
@@ -420,7 +457,7 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                         // Never logged: it is what the remote user copied.
                         if tsremote_platform::desktop::input_is_default().unwrap_or(false)
                             && let Some(sync) = clipboard.as_mut() {
-                            sync.pending.replace(text, Instant::now());
+                            sync.receive(text);
                         } else {
                             clipboard = None;
                         }
@@ -429,6 +466,12 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                         // Never logged: the events are what the remote user types.
                         // Pointer positions refer to the display being shared.
                         if input_active {
+                            if let Some(sync) = clipboard.as_mut()
+                                && !sync.ready_for_input() {
+                                input.release()?;
+                                tracing::warn!("input discarded while the preceding clipboard update remains busy");
+                                continue;
+                            }
                             let display = *screen::lock_display(&shared_display);
                             input.inject(events, display)?;
                         }

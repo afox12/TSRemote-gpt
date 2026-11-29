@@ -21,7 +21,10 @@ use tsremote_input::DesktopRect;
 use tsremote_ipc::VideoFrameMsg;
 use tsremote_ipc::agent::AgentMessage;
 use tsremote_protocol::limits::{MAX_DISPLAYS, MAX_VIDEO_DATA};
-use tsremote_protocol::message::{DesktopConfigure, DisplayDesc, ScreenInfo, VideoRequest};
+use tsremote_protocol::message::{
+    DesktopConfigure, DisplayDesc, HostDisplayAction, HostDisplayConfigure, HostDisplayState,
+    HostDisplayTarget, ScreenInfo, VideoRequest,
+};
 
 use crate::desktop_settings::DesktopSettings;
 
@@ -38,6 +41,7 @@ enum Order {
     Configure(DesktopConfigure),
     Security(tsremote_protocol::message::SecurityConfigure),
     HostDevices(tsremote_protocol::message::HostDevicesConfigure),
+    HostDisplay(HostDisplayConfigure),
     Stop,
     Exit,
 }
@@ -249,6 +253,10 @@ impl ScreenShare {
     ) {
         let _ = self.orders.send(Order::HostDevices(request));
     }
+
+    pub(crate) fn configure_host_display(&self, request: HostDisplayConfigure) {
+        let _ = self.orders.send(Order::HostDisplay(request));
+    }
 }
 
 impl Drop for ScreenShare {
@@ -273,7 +281,13 @@ fn run(
     loop {
         let request = match orders.recv() {
             Ok(Order::Start(request)) => request,
-            Ok(Order::Stop | Order::Configure(_) | Order::Security(_) | Order::HostDevices(_)) => {
+            Ok(
+                Order::Stop
+                | Order::Configure(_)
+                | Order::Security(_)
+                | Order::HostDevices(_)
+                | Order::HostDisplay(_),
+            ) => {
                 continue;
             }
             Ok(Order::Exit) => return,
@@ -281,6 +295,7 @@ fn run(
         };
         tracing::info!(?request, "screen sharing started");
         desktop.begin(u32::from(request.display), notices);
+        report_host_displays(notices, false);
         let outcome = share(
             Params::of(&request),
             orders,
@@ -308,6 +323,39 @@ fn run(
     }
 }
 
+fn host_display_state(only_virtual: bool) -> HostDisplayState {
+    let active = tsremote_capture::displays().unwrap_or_default();
+    let virtual_names = tsremote_platform::virtual_display::active_display_names();
+    let targets = active
+        .iter()
+        .map(|display| HostDisplayTarget {
+            device: display.name.clone(),
+            name: display.name.clone(),
+            active: true,
+            is_virtual: virtual_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&display.name)),
+            scale_percent: None,
+            index: u8::try_from(display.index).ok(),
+            left: display.left,
+            top: display.top,
+            width: display.width,
+            height: display.height,
+        })
+        .collect();
+    HostDisplayState {
+        targets,
+        only_virtual,
+        virtual_limit: 4,
+    }
+}
+
+fn report_host_displays(notices: &async_mpsc::UnboundedSender<AgentMessage>, only_virtual: bool) {
+    let _ = notices.send(AgentMessage::HostDisplayState {
+        state: host_display_state(only_virtual),
+    });
+}
+
 fn share(
     mut params: Params,
     orders: &mpsc::Receiver<Order>,
@@ -332,6 +380,9 @@ fn share(
     let mut force_keyframe = true;
     let mut next_frame = Instant::now();
     let mut sent = 0u64;
+    let mut only_virtual = false;
+    let mut last_host_state = host_display_state(only_virtual);
+    let mut next_host_report = Instant::now();
 
     loop {
         loop {
@@ -357,6 +408,13 @@ fn share(
                         tracing::info!(?wanted, "screen sharing parameters changed");
                     }
                     params = wanted;
+                    if only_virtual
+                        && !host_display_state(true).targets.iter().any(|target| {
+                            target.is_virtual && target.index.map(u32::from) == Some(params.display)
+                        })
+                    {
+                        only_virtual = false;
+                    }
                     desktop.report(params.display, notices);
                 }
                 Ok(Order::Configure(request)) => {
@@ -390,10 +448,79 @@ fn share(
                     let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
                     desktop.report(params.display, notices);
                 }
+                Ok(Order::HostDisplay(request)) => {
+                    let action = request.action;
+                    match action {
+                        HostDisplayAction::Refresh => {}
+                        HostDisplayAction::OnlyVirtual { enabled } => {
+                            if enabled {
+                                if let Some(target) = host_display_state(true)
+                                    .targets
+                                    .into_iter()
+                                    .find(|target| target.is_virtual && target.index.is_some())
+                                {
+                                    params.display = u32::from(target.index.unwrap());
+                                    only_virtual = true;
+                                } else {
+                                    let _ = notices.send(AgentMessage::DesktopSettingsFailed {
+                                        reason: "当前没有活动虚拟屏，无法切换为仅虚拟屏。".into(),
+                                    });
+                                }
+                            } else {
+                                only_virtual = false;
+                                params.display = tsremote_capture::ALL_DISPLAYS;
+                            }
+                        }
+                        HostDisplayAction::AddVirtual => {
+                            let _ = notices.send(AgentMessage::DesktopSettingsFailed { reason: "虚拟屏驱动最多保留预置目标；新增设备请先在被控端安装/修复驱动后刷新。".into() });
+                        }
+                        HostDisplayAction::RemoveVirtual { .. } => {
+                            let _ = notices.send(AgentMessage::DesktopSettingsFailed { reason: "虚拟屏驱动为持久设备，远控结束不会删除；请在被控端设备管理器中卸载。".into() });
+                        }
+                        HostDisplayAction::Scale { percent, .. } => {
+                            if !(100..=500).contains(&percent) {
+                                let _ = notices.send(AgentMessage::DesktopSettingsFailed {
+                                    reason: "缩放范围必须为 100% 到 500%。".into(),
+                                });
+                            } else {
+                                let _ = notices.send(AgentMessage::DesktopSettingsFailed { reason: "Windows 显示缩放由系统设置管理；已保留请求，不在远控退出时修改系统缩放。".into() });
+                            }
+                        }
+                    }
+                    // Any topology action invalidates DXGI duplication and
+                    // composite geometry, but never restores desktop modes.
+                    capturer = None;
+                    encoder = None;
+                    buffer = PictureBuffer::default();
+                    warmup = PictureWarmup::default();
+                    *lock_display(shared_display) = None;
+                    next_open = Instant::now();
+                    next_frame = Instant::now();
+                    force_keyframe = true;
+                    report_host_displays(notices, only_virtual);
+                    info = screen_info(params.display);
+                    let _ = notices.send(AgentMessage::ScreenInfo { info: info.clone() });
+                    if only_virtual {
+                        tracing::info!(
+                            display = params.display,
+                            "capture restricted to virtual display"
+                        );
+                    }
+                }
                 Ok(Order::Stop) => return Ok(Ended::Stopped),
                 Ok(Order::Exit) => return Ok(Ended::Exiting),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(Ended::Exiting),
+            }
+        }
+        if Instant::now() >= next_host_report {
+            next_host_report = Instant::now() + Duration::from_millis(250);
+            let state = host_display_state(only_virtual);
+            if state != last_host_state {
+                let _ = notices.send(AgentMessage::HostDisplayState {
+                    state: state.clone(),
+                });
+                last_host_state = state;
             }
         }
 
@@ -799,6 +926,7 @@ mod tests {
                             Ok(AgentMessage::DesktopState { .. }) => {}
                             Ok(AgentMessage::SecurityState { .. }) => {}
                             Ok(AgentMessage::HostDevicesState { .. }) => {}
+                            Ok(AgentMessage::HostDisplayState { .. }) => {}
                             Ok(notice) => {
                                 panic!("capture failed while waiting for {what}: {notice:?}")
                             }

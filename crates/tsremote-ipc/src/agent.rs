@@ -49,6 +49,9 @@ pub enum AgentMessage {
     HostDevicesState {
         state: tsremote_protocol::message::HostDevicesState,
     },
+    HostDisplayState {
+        state: tsremote_protocol::message::HostDisplayState,
+    },
     MicrophoneState {
         state: tsremote_protocol::message::MicrophoneState,
     },
@@ -94,6 +97,9 @@ pub enum ServiceMessage {
     },
     ConfigureHostDevices {
         request: tsremote_protocol::message::HostDevicesConfigure,
+    },
+    ConfigureHostDisplay {
+        request: tsremote_protocol::message::HostDisplayConfigure,
     },
     /// Perform keyboard and mouse events.
     Input { events: Vec<InputEvent> },

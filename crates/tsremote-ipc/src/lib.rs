@@ -31,4 +31,4 @@ pub use control::{Event, IpcError, Request, Response};
 pub use media::VideoFrameMsg;
 
 /// Version of the local IPC protocol. Clients and service must agree.
-pub const IPC_VERSION: u32 = 1;
+pub const IPC_VERSION: u32 = 2;

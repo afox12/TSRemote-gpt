@@ -1,0 +1,53 @@
+{
+  "result": "passed",
+  "date": "2026-11-29",
+  "scope": "Single Windows machine; isolated loopback service and desktop agent; no driver installation or physical topology changes.",
+  "tests": {
+    "passed": 571,
+    "failed": 0,
+    "ignored": 6
+  },
+  "version": "tsremote 0.2.10",
+  "service_version": "0.2.10",
+  "agent_version": "0.2.10",
+  "ipc_version": 2,
+  "archive": "dist/TSRemote-0.2.10-x64.zip",
+  "archive_bytes": 9713765,
+  "archive_sha256": "f3f4134617068091b0ee05dea1bd1b4c7761b25e42347530364fb1e0cbe48502",
+  "executable_bytes": 24452608,
+  "exe_sha256": "b271bd792908b12fb593d490b1fa4b08731b9852561add3956c87ff16952cd5f",
+  "release_exe_sha256": "b271bd792908b12fb593d490b1fa4b08731b9852561add3956c87ff16952cd5f",
+  "files": [
+    "common.ps1",
+    "default.toml",
+    "install-virtual-display.ps1",
+    "install.ps1",
+    "README.md",
+    "SHA256SUMS.txt",
+    "start-service.ps1",
+    "stop-service.ps1",
+    "TESTING_0.2.10.zh-CN.md",
+    "THIRD_PARTY_LICENSES.md",
+    "tsremote.exe",
+    "uninstall.ps1",
+    "VirtualDisplayDriver-LICENSE.txt"
+  ],
+  "verified_checksums": {
+    "common.ps1": "748059ce4b9eefa1ba576017a4372a53a8f6331801d8456adc251ce8d0650892",
+    "default.toml": "882d6c5449bb3a539b18d68d786857ceff7f9a8d9a976c2d5c918c11276ca01e",
+    "install-virtual-display.ps1": "6003027b5b30b34f61e783c8f4fb6420c92347e83c3209b55b1e8483099de0bf",
+    "install.ps1": "2b3f18820dd7c7fd915d939f08fff7c04dd45ec0d0e801df4730258dfea53b8e",
+    "README.md": "f5d2209f4d55113fe645f21a8e072b01804ef7a056a5cdd2f0c332e8580f7ee5",
+    "start-service.ps1": "f100e9f2429b26fde537d8200bfffb9797f7d1e3930fc5c9bfe256e2b420c623",
+    "stop-service.ps1": "5ad7bb1c7c7e0262802f153ac2630d9884242aabc70b24dfe095c577b3e32a16",
+    "TESTING_0.2.10.zh-CN.md": "37a861b53a841f8726194fd6913e3f7215ad7e69ca76a55bb44295b0c5dcfbc4",
+    "THIRD_PARTY_LICENSES.md": "ab48de690c4e0a139e7d4e88c5c25e10e91ad7f2d9e5965751501ac84285ba0a",
+    "tsremote.exe": "b271bd792908b12fb593d490b1fa4b08731b9852561add3956c87ff16952cd5f",
+    "uninstall.ps1": "227bffba64bba474078d3a41b4626944aae400f4025786d5c7e7250c19067398",
+    "VirtualDisplayDriver-LICENSE.txt": "c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03"
+  },
+  "service_mode": "console",
+  "listener": "listening",
+  "agent": "connected",
+  "clean_shutdown": true
+}

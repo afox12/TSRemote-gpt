@@ -53,6 +53,8 @@ pub enum MessageType {
     HostDevicesState = 0x0109,
     VirtualDisplayInstall = 0x010A,
     VirtualDisplayInstallResult = 0x010B,
+    HostDisplayConfigure = 0x010C,
+    HostDisplayState = 0x010D,
     InputEvents = 0x0110,
     AudioRequest = 0x0120,
     MicrophoneConfigure = 0x0121,
@@ -81,7 +83,7 @@ pub mod reserved {
 
 impl MessageType {
     /// Every implemented message type.
-    pub const ALL: [MessageType; 36] = [
+    pub const ALL: [MessageType; 38] = [
         MessageType::ClientHello,
         MessageType::ServerHello,
         MessageType::AuthRequest,
@@ -118,6 +120,8 @@ impl MessageType {
         MessageType::Error,
         MessageType::VirtualDisplayInstall,
         MessageType::VirtualDisplayInstallResult,
+        MessageType::HostDisplayConfigure,
+        MessageType::HostDisplayState,
     ];
 
     pub const fn code(self) -> u16 {
@@ -152,6 +156,8 @@ impl MessageType {
             MessageType::HostDevicesState => "HostDevicesState",
             MessageType::VirtualDisplayInstall => "VirtualDisplayInstall",
             MessageType::VirtualDisplayInstallResult => "VirtualDisplayInstallResult",
+            MessageType::HostDisplayConfigure => "HostDisplayConfigure",
+            MessageType::HostDisplayState => "HostDisplayState",
             MessageType::InputEvents => "InputEvents",
             MessageType::AudioRequest => "AudioRequest",
             MessageType::MicrophoneConfigure => "MicrophoneConfigure",
@@ -170,7 +176,9 @@ impl MessageType {
         match self {
             MessageType::Heartbeat | MessageType::HeartbeatResponse => MAX_SMALL_PAYLOAD,
             MessageType::Text | MessageType::InputEvents => MAX_CONTROL_PAYLOAD,
-            MessageType::MicrophoneState | MessageType::DesktopState => MAX_CONTROL_PAYLOAD,
+            MessageType::MicrophoneState
+            | MessageType::DesktopState
+            | MessageType::HostDisplayState => MAX_CONTROL_PAYLOAD,
             MessageType::VideoPacket => MAX_VIDEO_PAYLOAD,
             MessageType::Clipboard => MAX_CLIPBOARD_PAYLOAD,
             MessageType::FileChunk => MAX_FILE_CHUNK_PAYLOAD,
@@ -432,6 +440,43 @@ pub struct HostDevicesState {
     pub virtual_display_reason: Option<String>,
 }
 
+/// TSRP 1.5: explicit display changes; Refresh has no desktop side effect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostDisplayAction {
+    Refresh,
+    AddVirtual,
+    RemoveVirtual { device: String },
+    OnlyVirtual { enabled: bool },
+    Scale { device: String, percent: u16 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDisplayConfigure {
+    pub action: HostDisplayAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDisplayTarget {
+    /// GDI source name for active targets; stable adapter/target ID otherwise.
+    pub device: String,
+    pub name: String,
+    pub active: bool,
+    pub is_virtual: bool,
+    pub scale_percent: Option<u16>,
+    pub index: Option<u8>,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDisplayState {
+    pub targets: Vec<HostDisplayTarget>,
+    pub only_virtual: bool,
+    pub virtual_limit: u8,
+}
+
 /// Completion of the pinned virtual display installer on the controlled PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualDisplayInstallResult {
@@ -441,6 +486,8 @@ pub struct VirtualDisplayInstallResult {
 }
 
 impl VideoRequest {
+    /// Composite of all active monitors, capability-gated by HOST_DISPLAYS.
+    pub const ALL_DISPLAYS: u8 = 255;
     pub const MAX_FPS: u8 = 144;
     /// Bounds of the encoder's UINT32 bit/s representation. No product-level
     /// 50 Mbit/s cap is imposed. Both ends must support the requested rate.
@@ -652,6 +699,8 @@ pub enum Message {
     SecurityState(SecurityState),
     HostDevicesConfigure(HostDevicesConfigure),
     HostDevicesState(HostDevicesState),
+    HostDisplayConfigure(HostDisplayConfigure),
+    HostDisplayState(HostDisplayState),
     InputEvents(InputEvents),
     AudioRequest(AudioRequest),
     MicrophoneConfigure(MicrophoneCommand),
@@ -794,6 +843,8 @@ impl Message {
             Message::SecurityState(_) => MessageType::SecurityState,
             Message::HostDevicesConfigure(_) => MessageType::HostDevicesConfigure,
             Message::HostDevicesState(_) => MessageType::HostDevicesState,
+            Message::HostDisplayConfigure(_) => MessageType::HostDisplayConfigure,
+            Message::HostDisplayState(_) => MessageType::HostDisplayState,
             Message::VirtualDisplayInstall => MessageType::VirtualDisplayInstall,
             Message::VirtualDisplayInstallResult(_) => MessageType::VirtualDisplayInstallResult,
             Message::InputEvents(_) => MessageType::InputEvents,
@@ -992,6 +1043,44 @@ impl Message {
                 }
                 Ok(())
             }
+            Message::HostDisplayConfigure(m) => {
+                let device = match &m.action {
+                    HostDisplayAction::RemoveVirtual { device }
+                    | HostDisplayAction::Scale { device, .. } => Some(device),
+                    _ => None,
+                };
+                if device.is_some_and(|value| {
+                    value.is_empty() || value.len() > 128 || value.contains('\0')
+                }) || matches!(m.action, HostDisplayAction::Scale { percent, .. } if !(100..=500).contains(&percent))
+                {
+                    return Err(ProtocolError::InvalidField {
+                        field: "host display",
+                        reason: "invalid request",
+                    });
+                }
+                Ok(())
+            }
+            Message::HostDisplayState(m) => {
+                if m.targets.len() > MAX_DISPLAYS
+                    || m.virtual_limit > 16
+                    || m.targets.iter().any(|target| {
+                        target.device.len() > 128
+                            || target.name.len() > 512
+                            || target.device.contains('\0')
+                            || target.width > 65536
+                            || target.height > 65536
+                            || target
+                                .scale_percent
+                                .is_some_and(|percent| !(100..=500).contains(&percent))
+                    })
+                {
+                    return Err(ProtocolError::InvalidField {
+                        field: "host display",
+                        reason: "invalid state",
+                    });
+                }
+                Ok(())
+            }
             Message::HostDevicesState(m) => {
                 if m.virtual_display.is_some_and(|mode| !mode.is_valid()) {
                     return Err(ProtocolError::InvalidField {
@@ -1050,6 +1139,8 @@ impl Message {
             Message::SecurityState(m) => encode_body(m),
             Message::HostDevicesConfigure(m) => encode_body(m),
             Message::HostDevicesState(m) => encode_body(m),
+            Message::HostDisplayConfigure(m) => encode_body(m),
+            Message::HostDisplayState(m) => encode_body(m),
             Message::VirtualDisplayInstall => encode_body(&()),
             Message::VirtualDisplayInstallResult(m) => encode_body(m),
             Message::InputEvents(m) => encode_body(m),
@@ -1107,6 +1198,8 @@ impl Message {
             MessageType::SecurityState => Message::SecurityState(decode_body(body)?),
             MessageType::HostDevicesConfigure => Message::HostDevicesConfigure(decode_body(body)?),
             MessageType::HostDevicesState => Message::HostDevicesState(decode_body(body)?),
+            MessageType::HostDisplayConfigure => Message::HostDisplayConfigure(decode_body(body)?),
+            MessageType::HostDisplayState => Message::HostDisplayState(decode_body(body)?),
             MessageType::VirtualDisplayInstall => {
                 let () = decode_body(body)?;
                 Message::VirtualDisplayInstall

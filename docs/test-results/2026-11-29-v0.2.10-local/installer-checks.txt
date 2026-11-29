@@ -1,0 +1,2 @@
+Virtual display installer parse, native declarations, pinned package and catalog signature verified; no installation executed.
+PASS: uninstall script syntax, absolute target boundaries and executable parsing.

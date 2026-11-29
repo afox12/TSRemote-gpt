@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use tokio::sync::mpsc::UnboundedSender;
+use tsremote_capture::ALL_DISPLAYS;
 use tsremote_ipc::agent::AgentMessage;
 use tsremote_platform::display_mode::{self, DisplayMode, DisplayModeLease};
 use tsremote_platform::power::SleepGuard;
@@ -69,7 +70,7 @@ impl DesktopSettings {
         if let Err(reason) = self.power(true) {
             Self::failure(notices, reason);
         }
-        self.report(display, notices);
+        self.report(if display == ALL_DISPLAYS { 0 } else { display }, notices);
         self.report_security(notices);
         self.report_host_devices(notices);
     }
@@ -195,6 +196,14 @@ impl DesktopSettings {
             .ok_or_else(|| "所选显示器已断开，未修改显示设置。".into())
     }
 
+    fn selected_display(request: &DesktopConfigure, shared: u32) -> u32 {
+        if shared == ALL_DISPLAYS {
+            u32::from(request.display).min(254)
+        } else {
+            shared
+        }
+    }
+
     pub(crate) fn configure(
         &mut self,
         request: DesktopConfigure,
@@ -202,7 +211,8 @@ impl DesktopSettings {
         notices: &UnboundedSender<AgentMessage>,
     ) {
         let result = (|| -> Result<(), String> {
-            if u32::from(request.display) != shared {
+            let selected = Self::selected_display(&request, shared);
+            if shared != ALL_DISPLAYS && u32::from(request.display) != shared {
                 return Err("只能修改当前正在远控的显示器。".into());
             }
             if request.mode.is_some() || request.restore_mode {
@@ -212,7 +222,7 @@ impl DesktopSettings {
                 if !tsremote_platform::desktop::input_is_default().unwrap_or(false) {
                     return Err("请关闭被控端的系统授权或锁屏页面后再修改显示设置。".into());
                 }
-                let device = Self::device(shared)?;
+                let device = Self::device(selected)?;
                 let lease = self.lease.as_mut().map_err(|error| error.clone())?;
                 match request.mode {
                     Some(mode) if mode.is_valid() => {
@@ -236,7 +246,14 @@ impl DesktopSettings {
         if let Err(reason) = result {
             Self::failure(notices, reason);
         }
-        self.report(shared, notices);
+        self.report(
+            if shared == ALL_DISPLAYS {
+                u32::from(request.display).min(254)
+            } else {
+                shared
+            },
+            notices,
+        );
     }
 
     pub(crate) fn report(&self, display: u32, notices: &UnboundedSender<AgentMessage>) {
