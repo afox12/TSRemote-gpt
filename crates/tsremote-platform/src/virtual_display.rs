@@ -10,8 +10,14 @@ use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
 use windows::core::PCWSTR;
 
 const SCRIPT: &str = include_str!("../../../installer/scripts/install-virtual-display.ps1");
+const MONITORS_SCRIPT: &str =
+    include_str!("../../../installer/scripts/virtual-display-monitors.ps1");
 const DRIVER: &[u8] = include_bytes!("../../../installer/vendor/VirtualDisplayDriver-25.7.23.zip");
 static INSTALL: Mutex<()> = Mutex::new(());
+
+/// The driver creates at most this many virtual monitors. It matches
+/// `HostDisplayState::virtual_limit` reported to the controlling device.
+pub const MAX_VIRTUAL_MONITORS: u32 = 4;
 
 fn ps_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -25,6 +31,136 @@ fn install_source(zip: &str, result: &str) -> String {
         ps_literal(zip),
         ps_literal(result)
     )
+}
+
+fn monitors_source(action: &str, result: &str) -> String {
+    format!(
+        "& {{\n{MONITORS_SCRIPT}\n}} -Action {} -MaxMonitors {MAX_VIRTUAL_MONITORS} -ResultPath {}",
+        ps_literal(action),
+        ps_literal(result)
+    )
+}
+
+fn powershell_exe() -> PathBuf {
+    std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+fn encoded_command(source: &str) -> Vec<String> {
+    let bytes: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    vec![
+        "-NoProfile".into(),
+        "-NonInteractive".into(),
+        "-ExecutionPolicy".into(),
+        "Bypass".into(),
+        "-EncodedCommand".into(),
+        encoded,
+    ]
+}
+
+/// Runs one embedded script on THIS computer. `Ok(false)` means the script
+/// reported a failure in its result file; `Err` means it could not run at all.
+fn run_script(
+    source: &str,
+    allow_elevation: bool,
+    timeout: Duration,
+    timeout_message: &str,
+) -> std::result::Result<bool, String> {
+    let elevated = crate::security::is_elevated();
+    if !elevated && !allow_elevation {
+        return Err("被控端后台没有管理员权限。请在被控端首页的“本机状态与后台管理”完成操作，或安装并启动新版 Windows 服务后重试。".into());
+    }
+    let args = encoded_command(source);
+    let powershell = powershell_exe();
+    if elevated {
+        let mut child = Command::new(&powershell)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("无法启动被控端显示设置任务：{e}"))?;
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Ok(status.success());
+            }
+            if started.elapsed() >= timeout {
+                return Err(timeout_message.to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let outcome = crate::elevate::run_elevated(&powershell, &args, timeout);
+    if matches!(&outcome, Err(crate::PlatformError::Timeout(_))) {
+        return Err(timeout_message.to_owned());
+    }
+    match outcome.map_err(|e| e.to_string())? {
+        crate::elevate::ElevatedOutcome::Exited(code) => Ok(code == 0),
+        crate::elevate::ElevatedOutcome::Declined => {
+            Err("已取消管理员授权，未修改被控端显示设置。".into())
+        }
+    }
+}
+
+/// Add or remove one configured virtual monitor on THIS computer.
+///
+/// The driver keeps its monitor count in `vdd_settings.xml` and reads it when
+/// the adapter starts, so the script rewrites the count and restarts the
+/// device. Every other setting is preserved and the device is never removed.
+pub fn set_monitor_count(add: bool) -> std::result::Result<String, String> {
+    let _guard = INSTALL
+        .try_lock()
+        .map_err(|_| "该电脑正在安装或调整虚拟屏，请稍候。".to_owned())?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let directory =
+        std::env::temp_dir().join(format!("tsremote-vdd-count-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&directory).map_err(|e| format!("无法准备虚拟屏设置：{e}"))?;
+    let result = (|| {
+        let report = directory.join("result.txt");
+        let source = monitors_source(
+            if add { "add" } else { "remove" },
+            &report.to_string_lossy(),
+        );
+        let success = run_script(
+            &source,
+            false,
+            Duration::from_secs(90),
+            "调整虚拟屏超过 90 秒，Windows 可能仍在重启显示设备；请稍后刷新显示屏列表。",
+        )?;
+        let detail = std::fs::read_to_string(&report).unwrap_or_default();
+        let detail = detail.trim();
+        if !success {
+            return Err(format!(
+                "虚拟屏设置失败：{}",
+                if detail.is_empty() {
+                    "Windows 未提供结果，请在被控端设备管理器中检查虚拟显示设备。"
+                } else {
+                    detail
+                }
+            ));
+        }
+        let count = detail
+            .strip_prefix("count=")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        Ok(if count == 0 {
+            "已移除全部虚拟屏（0 个）；可用“＋ 虚拟屏”重新添加。".to_owned()
+        } else if add {
+            format!("已新增虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
+        } else {
+            format!("已删除一个虚拟屏，驱动现在提供 {count} 个虚拟屏；正在刷新被控端显示屏列表。")
+        })
+    })();
+    let _ = std::fs::remove_dir_all(directory);
+    result
 }
 
 /// Install on THIS computer. Remote services pass false, so a non-elevated
@@ -50,55 +186,18 @@ pub fn install(allow_elevation: bool) -> std::result::Result<String, String> {
         let report = directory.join("result.txt");
         std::fs::write(&zip, DRIVER).map_err(|e| format!("无法读取内置虚拟屏安装包：{e}"))?;
         let source = install_source(&zip.to_string_lossy(), &report.to_string_lossy());
-        let bytes: Vec<u8> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let args = vec![
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-ExecutionPolicy".into(),
-            "Bypass".into(),
-            "-EncodedCommand".into(),
-            encoded,
-        ];
-        let powershell = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let success = if elevated {
-            let mut child = Command::new(&powershell)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000)
-                .spawn()
-                .map_err(|e| format!("无法启动被控端虚拟屏安装：{e}"))?;
-            installer_may_be_running = true;
-            let started = Instant::now();
-            loop {
-                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                    installer_may_be_running = false;
-                    break status.success();
-                }
-                if started.elapsed() >= Duration::from_secs(180) {
-                    // Driver updates must finish their own rollback/cleanup.
-                    // The script holds a machine-wide mutex until it exits.
-                    return Err("虚拟屏安装超过 180 秒，安装进程可能仍在运行；已保留其安装文件。请稍后刷新，或在被控端检查设备管理器后重试。".into());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        } else {
-            let outcome =
-                crate::elevate::run_elevated(&powershell, &args, Duration::from_secs(180));
-            installer_may_be_running = outcome.is_err();
-            if matches!(&outcome, Err(crate::PlatformError::Timeout(_))) {
-                return Err("虚拟屏安装超过 180 秒，管理员安装进程可能仍在运行；已保留其安装文件。请稍后刷新，或在被控端检查设备管理器后重试。".into());
-            }
-            match outcome.map_err(|e| e.to_string())? {
-                crate::elevate::ElevatedOutcome::Exited(code) => code == 0,
-                crate::elevate::ElevatedOutcome::Declined => {
-                    return Err("已取消管理员授权，未安装虚拟屏。".into());
-                }
+        let success = match run_script(
+            &source,
+            allow_elevation,
+            Duration::from_secs(180),
+            "虚拟屏安装超过 180 秒，安装进程可能仍在运行；已保留其安装文件。请稍后刷新，或在被控端检查设备管理器后重试。",
+        ) {
+            Ok(success) => success,
+            Err(reason) => {
+                // A timed-out or declined installer may still be running and
+                // owns its staging directory.
+                installer_may_be_running = reason.contains("仍在运行");
+                return Err(reason);
             }
         };
         let detail = std::fs::read_to_string(report).unwrap_or_default();
@@ -174,5 +273,23 @@ mod tests {
         assert!(source.contains("-ResultPath"));
         // CreateProcess permits at most 32767 UTF-16 characters; include base64 expansion.
         assert!(source.encode_utf16().count() * 8 / 3 + 200 < 32767);
+    }
+
+    #[test]
+    fn monitor_count_changes_keep_the_driver_installed_and_bounded() {
+        // The embedded script edits only the count and restarts the adapter.
+        assert!(MONITORS_SCRIPT.contains("/vdd_settings/monitors/count"));
+        assert!(MONITORS_SCRIPT.contains("Root\\MttVDD"));
+        assert!(!MONITORS_SCRIPT.contains("remove-device"));
+        assert!(!MONITORS_SCRIPT.contains("pnputil.exe\" /delete-driver"));
+        let source = monitors_source("add", "C:\\tmp\\O'Neil.txt");
+        assert!(source.contains("-Action 'add'"));
+        assert!(source.contains(&format!("-MaxMonitors {MAX_VIRTUAL_MONITORS}")));
+        assert!(source.contains("'C:\\tmp\\O''Neil.txt'"));
+        assert!(source.encode_utf16().count() * 8 / 3 + 200 < 32767);
+        // The user-facing text stays in Rust; the script itself is ASCII so
+        // Windows PowerShell reads it the same on every code page.
+        assert!(MONITORS_SCRIPT.is_ascii());
+        assert_eq!(MAX_VIRTUAL_MONITORS, 4);
     }
 }

@@ -104,7 +104,10 @@ impl App {
         }
     }
 
-    pub(super) fn display_strip(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
+    /// Monitor tabs for the remote window's single top bar. They live in the
+    /// toolbar row instead of a separate strip, so the picture keeps one line
+    /// of chrome above it.
+    pub(super) fn display_tabs(&mut self, ui: &mut egui::Ui, viewing: &Viewing) {
         let targets = self
             .backend
             .read(|m| {
@@ -114,119 +117,131 @@ impl App {
                     .map(|(_, s)| s.targets.clone())
             })
             .unwrap_or_default();
-        let frame = egui::Frame::new()
-            .fill(Color32::from_rgb(237, 242, 249))
-            .inner_margin(5);
-        frame.show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("monitor-strip")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (index, display) in viewing.displays.iter().enumerate() {
-                            let index = index as u8;
-                            let target = targets.iter().find(|t| t.index == Some(index));
-                            let label = format!(
-                                "{}屏 {} · {}×{}",
-                                if target.is_some_and(|t| t.is_virtual) {
-                                    "虚拟"
-                                } else {
-                                    "显示"
-                                },
-                                index + 1,
-                                display.width,
-                                display.height
-                            );
-                            let response = ui.add(
-                                egui::Button::selectable(viewing.wanted_display == index, label)
-                                    .sense(egui::Sense::click_and_drag()),
-                            );
-                            if response.clicked() {
-                                self.select_remote_display(viewing, index);
+        self.maintain_virtual_follow(viewing, &targets);
+        for (index, display) in viewing.displays.iter().enumerate() {
+            let index = index as u8;
+            if self.borrowed_view && index != viewing.wanted_display {
+                // A detached monitor window shows its own screen; switching
+                // here would reconfigure the shared session behind the main
+                // window's back.
+                continue;
+            }
+            let target = targets.iter().find(|t| t.index == Some(index));
+            let label = format!(
+                "{} {} · {}×{}",
+                if target.is_some_and(|t| t.is_virtual) {
+                    "虚拟屏"
+                } else {
+                    "显示屏"
+                },
+                index + 1,
+                display.width,
+                display.height
+            );
+            let response = ui.add(
+                egui::Button::selectable(viewing.wanted_display == index, label)
+                    .sense(egui::Sense::click_and_drag()),
+            );
+            if response.clicked() {
+                self.select_remote_display(viewing, index);
+            }
+            if response.drag_stopped() && !self.borrowed_view {
+                let origin =
+                    ui.input(|i| i.viewport().outer_rect.map(|r| r.min).unwrap_or_default());
+                let position = ui
+                    .input(|i| i.pointer.latest_pos())
+                    .map(|p| origin + p.to_vec2());
+                self.display_detach_request = Some((index, position));
+            }
+            response.context_menu(|ui| {
+                if ui.button("选中此屏幕").clicked() {
+                    self.select_remote_display(viewing, index);
+                    ui.close();
+                }
+                if !self.borrowed_view && ui.button("分离为独立窗口").clicked() {
+                    self.display_detach_request = Some((index, None));
+                    ui.close();
+                }
+                if ui.button("仅使用虚拟屏").clicked() {
+                    self.host_display_command(
+                        viewing.local_id,
+                        HostDisplayAction::OnlyVirtual { enabled: true },
+                    );
+                    ui.close();
+                }
+                if ui.button("恢复所有显示屏").clicked() {
+                    self.host_display_command(
+                        viewing.local_id,
+                        HostDisplayAction::OnlyVirtual { enabled: false },
+                    );
+                    ui.close();
+                }
+                if ui.button("分辨率与刷新率…").clicked() {
+                    self.select_remote_display(viewing, index);
+                    self.control_center_open = true;
+                    self.screen_menu = ScreenMenu::Display;
+                    ui.close();
+                }
+                ui.menu_button("观看缩放", |ui| self.scale_controls(ui));
+                if let Some(target) = target {
+                    ui.menu_button("被控端系统缩放", |ui| {
+                        for percent in [100, 125, 150, 175, 200, 225, 250, 300] {
+                            if ui
+                                .selectable_label(
+                                    target.scale_percent == Some(percent),
+                                    format!("{percent}%"),
+                                )
+                                .clicked()
+                            {
+                                self.host_display_command(
+                                    viewing.local_id,
+                                    HostDisplayAction::Scale {
+                                        device: target.device.clone(),
+                                        percent,
+                                    },
+                                );
+                                ui.close();
                             }
-                            if response.drag_stopped() && !self.borrowed_view {
-                                let origin = ui.input(|i| {
-                                    i.viewport().outer_rect.map(|r| r.min).unwrap_or_default()
-                                });
-                                let position = ui
-                                    .input(|i| i.pointer.latest_pos())
-                                    .map(|p| origin + p.to_vec2());
-                                self.display_detach_request = Some((index, position));
-                            }
-                            response.context_menu(|ui| {
-                                if ui.button("选中此屏幕").clicked() {
-                                    self.select_remote_display(viewing, index);
-                                    ui.close();
-                                }
-                                if !self.borrowed_view && ui.button("分离为独立窗口").clicked()
-                                {
-                                    self.display_detach_request = Some((index, None));
-                                    ui.close();
-                                }
-                                if ui.button("仅使用虚拟屏").clicked() {
-                                    self.host_display_command(
-                                        viewing.local_id,
-                                        HostDisplayAction::OnlyVirtual { enabled: true },
-                                    );
-                                    ui.close();
-                                }
-                                if ui.button("恢复所有显示屏").clicked() {
-                                    self.host_display_command(
-                                        viewing.local_id,
-                                        HostDisplayAction::OnlyVirtual { enabled: false },
-                                    );
-                                    ui.close();
-                                }
-                                if ui.button("分辨率与刷新率…").clicked() {
-                                    self.select_remote_display(viewing, index);
-                                    self.control_center_open = true;
-                                    self.screen_menu = ScreenMenu::Display;
-                                    ui.close();
-                                }
-                                ui.menu_button("观看缩放", |ui| self.scale_controls(ui));
-                                if let Some(target) = target {
-                                    ui.menu_button("被控端系统缩放", |ui| {
-                                        for percent in [100, 125, 150, 175, 200, 225, 250, 300] {
-                                            if ui
-                                                .selectable_label(
-                                                    target.scale_percent == Some(percent),
-                                                    format!("{percent}%"),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.host_display_command(
-                                                    viewing.local_id,
-                                                    HostDisplayAction::Scale {
-                                                        device: target.device.clone(),
-                                                        percent,
-                                                    },
-                                                );
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                                    if target.is_virtual && ui.button("删除此虚拟屏").clicked()
-                                    {
-                                        self.host_display_command(
-                                            viewing.local_id,
-                                            HostDisplayAction::RemoveVirtual {
-                                                device: target.device.clone(),
-                                            },
-                                        );
-                                        ui.close();
-                                    }
-                                }
-                            });
                         }
-                        if ui.button("＋ 虚拟屏").clicked() {
+                    });
+                    if target.is_virtual {
+                        if ui.button("使用被控端分辨率").clicked() {
+                            // Select the monitor first: its supported modes
+                            // arrive with the next desktop report.
+                            self.select_remote_display(viewing, index);
+                            self.virtual_follow = Some(super::VirtualFollow {
+                                local_id: viewing.local_id,
+                                started: Instant::now(),
+                                before: 0,
+                                display: Some(index),
+                            });
+                            ui.close();
+                        }
+                        if ui.button("删除此虚拟屏").clicked() {
                             self.host_display_command(
                                 viewing.local_id,
-                                HostDisplayAction::AddVirtual,
+                                HostDisplayAction::RemoveVirtual {
+                                    device: target.device.clone(),
+                                },
                             );
+                            ui.close();
                         }
-                        ui.small("拖动屏幕标签可分离窗口 · 右键设置");
-                    });
-                });
-        });
+                    }
+                }
+            });
+        }
+        if !self.borrowed_view {
+            let add = ui
+                .button("＋ 虚拟屏")
+                .on_hover_text("在被控端新增一个虚拟显示屏，并自动使用被控端分辨率；拖动屏幕标签可分离窗口，右键可设置");
+            if add.clicked() {
+                // The new monitor appears after the driver restarts, so remember
+                // how many virtual monitors existed to recognise it.
+                let before = targets.iter().filter(|t| t.active && t.is_virtual).count();
+                self.request_virtual_follow(viewing.local_id, before);
+                self.host_display_command(viewing.local_id, HostDisplayAction::AddVirtual);
+            }
+        }
     }
 
     pub(super) fn show_display_windows(&mut self, ctx: &egui::Context) {
@@ -297,7 +312,7 @@ impl App {
             self.host_display_command(viewing.local_id, HostDisplayAction::Refresh);
             self.backend.notify(
                 false,
-                "等待被控端更新显示屏信息；两端需要 0.2.10 或更新版本。",
+                "等待被控端更新显示屏信息；两端需要 0.2.11 或更新版本。",
             );
             return;
         }
@@ -423,6 +438,343 @@ mod tests {
         while let Some(command) = receive() {
             assert!(!matches!(command, Command::StopVideo { .. }));
         }
+    }
+
+    /// A view with one physical and one virtual monitor, for toolbar tests.
+    fn two_monitor_view() -> (crate::backend::Model, u64) {
+        let viewing = Viewing {
+            local_id: 7,
+            peer: "WIN11".into(),
+            quality: Quality {
+                max_width: 0,
+                fps: 30,
+                bitrate_kbps: 8000,
+            },
+            wanted_display: 0,
+            displays: vec![
+                tsremote_protocol::message::DisplayDesc {
+                    width: 3838,
+                    height: 1858,
+                    primary: true,
+                },
+                tsremote_protocol::message::DisplayDesc {
+                    width: 1920,
+                    height: 1080,
+                    primary: false,
+                },
+            ],
+            display: 0,
+            cursor: 0,
+            restored_audio: None,
+        };
+        let mut model = crate::backend::Model::default();
+        model.viewing = Some(viewing);
+        model.host_display_state = Some((
+            7,
+            tsremote_protocol::message::HostDisplayState {
+                targets: vec![
+                    HostDisplayTarget {
+                        device: r"\\.\DISPLAY1".into(),
+                        name: "physical".into(),
+                        active: true,
+                        is_virtual: false,
+                        scale_percent: Some(100),
+                        index: Some(0),
+                        left: 0,
+                        top: 0,
+                        width: 3838,
+                        height: 1858,
+                    },
+                    HostDisplayTarget {
+                        device: r"\\.\DISPLAY9".into(),
+                        name: "virtual".into(),
+                        active: true,
+                        is_virtual: true,
+                        scale_percent: Some(100),
+                        index: Some(1),
+                        left: 3838,
+                        top: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+                only_virtual: false,
+                virtual_limit: 4,
+            },
+        ));
+        (model, 7)
+    }
+
+    fn render_remote_screen(app: &mut App) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        // Areas settle their size on the second frame; textures must be
+        // consumed or the delta panics on drop.
+        let mut warmup = ctx.run_ui(input(), |ui| app.render_ui(ui));
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(input(), |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut stack: Vec<&egui::Shape> = output.shapes.iter().map(|shape| &shape.shape).collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Text(text) => found.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    fn text_top(output: &egui::FullOutput, label: &str) -> f32 {
+        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+                _ => None,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| find(&shape.shape, label))
+            .unwrap_or_else(|| panic!("the toolbar did not show {label}"))
+            .y
+    }
+
+    #[test]
+    fn fullscreen_keeps_only_the_floating_button_and_the_picture() {
+        let (model, local_id) = two_monitor_view();
+        let (backend, _) = Backend::for_ui_test(model);
+        let mut app = App::new(backend, None, None, Preferences::default());
+        app.viewed = Some(local_id);
+        app.tab = Tab::Screen;
+        app.fullscreen = true;
+        let output = render_remote_screen(&mut app);
+        let shown = texts(&output);
+        assert!(
+            !shown.iter().any(|text| text == "控制中心 ▾"),
+            "fullscreen must not keep the connection toolbar: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text == "☰"),
+            "fullscreen keeps the floating button: {shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|text| text.starts_with("显示屏 1")),
+            "fullscreen must not keep the monitor tabs: {shown:?}"
+        );
+        let picture = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == Color32::BLACK => Some(rect.rect),
+                _ => None,
+            })
+            .expect("the remote picture is always painted");
+        assert_eq!(
+            picture.top(),
+            0.0,
+            "fullscreen keeps no room for a toolbar above the picture"
+        );
+        assert_eq!(picture.width(), 1280.0);
+    }
+
+    #[test]
+    fn monitor_tabs_and_connection_controls_share_one_toolbar_row() {
+        let (model, local_id) = two_monitor_view();
+        let (backend, _) = Backend::for_ui_test(model);
+        let mut app = App::new(backend, None, None, Preferences::default());
+        app.viewed = Some(local_id);
+        app.tab = Tab::Screen;
+        let output = render_remote_screen(&mut app);
+        let physical = text_top(&output, "显示屏 1 · 3838×1858");
+        let virtual_tab = text_top(&output, "虚拟屏 2 · 1920×1080");
+        let center = text_top(&output, "控制中心 ▾");
+        // One row: the monitor tabs sit at the same height as the connection
+        // controls, and are not repeated in a second strip below.
+        assert!(
+            (physical - center).abs() < 30.0,
+            "monitor tabs and connection controls split into two rows"
+        );
+        assert!((virtual_tab - center).abs() < 30.0);
+        assert_eq!(
+            texts(&output)
+                .iter()
+                .filter(|text| *text == "显示屏 1 · 3838×1858")
+                .count(),
+            1,
+            "the monitor tabs must be drawn exactly once"
+        );
+    }
+
+    #[test]
+    fn a_virtual_monitor_takes_the_controlled_computers_resolution() {
+        use tsremote_protocol::message::{DesktopState, HostDisplayState};
+        let viewing = Viewing {
+            local_id: 7,
+            peer: "WIN11".into(),
+            quality: Quality {
+                max_width: 0,
+                fps: 30,
+                bitrate_kbps: 8000,
+            },
+            wanted_display: 1,
+            displays: vec![
+                tsremote_protocol::message::DisplayDesc {
+                    width: 3840,
+                    height: 2160,
+                    primary: true,
+                },
+                tsremote_protocol::message::DisplayDesc {
+                    width: 1920,
+                    height: 1080,
+                    primary: false,
+                },
+            ],
+            display: 1,
+            cursor: 0,
+            restored_audio: None,
+        };
+        let target = |index: u8, virtual_display: bool, width: u32, height: u32, left: i32| {
+            HostDisplayTarget {
+                device: format!(r"\\.\DISPLAY{}", index + 1),
+                name: format!("monitor {index}"),
+                active: true,
+                is_virtual: virtual_display,
+                scale_percent: Some(100),
+                index: Some(index),
+                left,
+                top: 0,
+                width,
+                height,
+            }
+        };
+        let targets = vec![
+            target(0, false, 3840, 2160, 0),
+            target(1, true, 1920, 1080, 3840),
+        ];
+        let mut model = crate::backend::Model::default();
+        model.viewing = Some(viewing.clone());
+        model.host_display_state = Some((
+            7,
+            HostDisplayState {
+                targets: targets.clone(),
+                only_virtual: false,
+                virtual_limit: 4,
+            },
+        ));
+        model.desktop_states.insert(
+            (7, 1),
+            DesktopState {
+                display: 1,
+                current: DesktopMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                },
+                supported: vec![
+                    DesktopMode {
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 60,
+                    },
+                    DesktopMode {
+                        width: 3840,
+                        height: 2160,
+                        refresh_hz: 60,
+                    },
+                ],
+                changed: false,
+                prevent_sleep: true,
+            },
+        );
+        let (backend, mut receive) = Backend::for_ui_test(model);
+        let mut app = App::new(backend, None, None, Preferences::default());
+        app.viewed = Some(7);
+        app.tab = Tab::Screen;
+        app.virtual_follow = Some(super::VirtualFollow {
+            local_id: 7,
+            started: Instant::now(),
+            before: 0,
+            display: Some(1),
+        });
+        app.maintain_virtual_follow(&viewing, &targets);
+        assert!(
+            app.virtual_follow.is_none(),
+            "the request settles once the mode is known"
+        );
+        let mut configured = None;
+        while let Some(command) = receive() {
+            if let Command::ConfigureDesktop {
+                local_id,
+                display,
+                mode,
+                ..
+            } = command
+            {
+                configured = Some((local_id, display, mode));
+            }
+        }
+        assert_eq!(
+            configured,
+            Some((
+                7,
+                1,
+                Some(DesktopMode {
+                    width: 3840,
+                    height: 2160,
+                    refresh_hz: 60
+                })
+            )),
+            "the virtual monitor takes the controlled computer's own size"
+        );
+    }
+
+    #[test]
+    fn a_new_virtual_monitor_waits_for_the_next_topology_report() {
+        let (model, local_id) = two_monitor_view();
+        let (backend, _) = Backend::for_ui_test(model);
+        let mut app = App::new(backend, None, None, Preferences::default());
+        app.viewed = Some(local_id);
+        app.tab = Tab::Screen;
+        let viewing = app.backend.read(|m| m.viewing.clone()).unwrap();
+        let targets = app
+            .backend
+            .read(|m| m.host_display_state.clone().unwrap().1.targets);
+        // One virtual monitor existed when "＋ 虚拟屏" was clicked; nothing new
+        // has arrived yet, so the request stays pending.
+        app.request_virtual_follow(local_id, 1);
+        app.maintain_virtual_follow(&viewing, &targets);
+        assert!(app.virtual_follow.is_some());
+        // A second virtual monitor appears.
+        let mut more = targets.clone();
+        more.push(HostDisplayTarget {
+            device: r"\\.\DISPLAY10".into(),
+            name: "virtual 2".into(),
+            active: true,
+            is_virtual: true,
+            scale_percent: Some(100),
+            index: Some(2),
+            left: 5758,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        });
+        app.maintain_virtual_follow(&viewing, &more);
+        // Its modes are unknown, so the window selects it and keeps waiting.
+        assert!(app.virtual_follow.is_some());
     }
 
     #[test]

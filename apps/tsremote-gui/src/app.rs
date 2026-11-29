@@ -16,7 +16,7 @@ use eframe::egui::{self, Color32, RichText};
 use tsremote_ipc::control::{AgentView, DeviceView, ListenerView, SessionView, StatusInfo};
 use tsremote_platform::clipboard::TextWatcher;
 use tsremote_protocol::limits::MAX_CLIPBOARD_BYTES;
-use tsremote_protocol::message::{DesktopMode, VideoRequest};
+use tsremote_protocol::message::{DesktopMode, HostDisplayTarget, VideoRequest};
 use tsremote_session::{Direction, SessionState};
 
 use crate::backend::{Backend, Command, Quality, Viewing};
@@ -268,6 +268,19 @@ enum ScreenMenu {
     More,
 }
 
+/// A virtual monitor that should take the controlled computer's own
+/// resolution: either the one the user asked for, or the one that appeared
+/// after "＋ 虚拟屏".
+pub(super) struct VirtualFollow {
+    pub(super) local_id: u64,
+    pub(super) started: Instant,
+    /// Virtual monitors present when the request was made. A larger count means
+    /// the requested monitor has arrived.
+    pub(super) before: usize,
+    /// Explicit monitor; `None` waits for the next virtual monitor.
+    pub(super) display: Option<u8>,
+}
+
 pub struct App {
     backend: Backend,
     tab: Tab,
@@ -290,6 +303,8 @@ pub struct App {
     selected_display: Option<u8>,
     borrowed_view: bool,
     display_detach_request: Option<(u8, Option<egui::Pos2>)>,
+    /// Pending "virtual monitor uses the controlled computer's resolution".
+    virtual_follow: Option<VirtualFollow>,
     /// Translates what happens over the picture into remote input.
     mapper: InputMapper,
     /// Follows the local clipboard while a remote screen is controlled.
@@ -316,7 +331,6 @@ pub struct App {
     follow_attempt: Option<(u64, u8, u32, u32)>,
     follow_candidate: Option<((u32, u32), Instant)>,
     show_network: bool,
-    toolbar_hidden: bool,
     small_window: bool,
     normal_window_size: Option<egui::Vec2>,
     last_notice: Option<(crate::backend::Notice, Instant)>,
@@ -408,6 +422,7 @@ impl App {
             selected_display: None,
             borrowed_view: false,
             display_detach_request: None,
+            virtual_follow: None,
             mapper: InputMapper::default(),
             clipboard: None,
             pending_clipboard: None,
@@ -432,7 +447,6 @@ impl App {
             follow_attempt: None,
             follow_candidate: None,
             show_network: false,
-            toolbar_hidden: false,
             small_window: false,
             normal_window_size: None,
             last_notice: None,
@@ -1028,6 +1042,7 @@ impl App {
         self.display_windows.clear();
         self.selected_display = None;
         self.display_detach_request = None;
+        self.virtual_follow = None;
         self.clipboard = None;
         self.pending_clipboard = None;
         self.microphone = None;
@@ -1037,7 +1052,7 @@ impl App {
         self.screen_menu = ScreenMenu::None;
         self.show_shortcut_config = false;
         self.show_custom_quality = false;
-        self.toolbar_hidden = false;
+        self.set_fullscreen(ui.ctx(), false);
         match current {
             Some(local_id) => {
                 self.tab = Tab::Screen;
@@ -1320,7 +1335,6 @@ impl App {
         }
         self.set_fullscreen(ctx, false);
         self.set_small_window(ctx, false);
-        self.toolbar_hidden = false;
         self.show_shortcut_config = false;
         self.show_custom_quality = false;
         self.tab = Tab::Devices;
@@ -1340,8 +1354,33 @@ impl App {
         let local_id = viewing.local_id;
         let content_rect = ui.max_rect();
         self.pump_microphone(ui.ctx(), local_id);
-        if ui.input(|input| input.key_pressed(egui::Key::F8)) || self.keyboard.is_disarmed() {
-            self.toolbar_hidden = false;
+        // Ctrl+Alt+F leaves or enters the picture-only window. While physical
+        // keys are captured the native hook reports the chord directly; with
+        // capture off the chord arrives as a normal key event.
+        let chord = ui.input_mut(|input| {
+            let mut hit = false;
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl && modifiers.alt => {
+                    hit = true;
+                    false
+                }
+                _ => true,
+            });
+            hit
+        });
+        if chord || self.keyboard.take_fullscreen_request() {
+            self.release_remote_input(local_id);
+            self.set_fullscreen(ui.ctx(), !self.fullscreen);
+        }
+        if (ui.input(|input| input.key_pressed(egui::Key::F8)) || self.keyboard.is_disarmed())
+            && self.fullscreen
+        {
+            self.set_fullscreen(ui.ctx(), false);
         }
         let info = self
             .backend
@@ -1384,9 +1423,10 @@ impl App {
         let popup_was_open = egui::Popup::is_any_open(ui.ctx());
         let overlay = self.floating_controls(ui.ctx(), content_rect, viewing);
         self.sync_local_display(ui.ctx(), viewing);
-        if !self.toolbar_hidden && !self.fullscreen {
-            ui.add_space(55.0);
-            self.display_strip(ui, viewing);
+        if !self.fullscreen {
+            // The monitor tabs and the connection controls share one toolbar
+            // row (34 pt plus the frame margins); the picture starts below it.
+            ui.add_space(52.0);
         }
         let over_controls =
             ui.input(|i| i.pointer.hover_pos().is_some_and(|p| overlay.contains(p)));
@@ -1472,7 +1512,9 @@ impl App {
         if released || disarmed {
             response.surrender_focus();
             self.keyboard_released = true;
-            self.toolbar_hidden = false;
+            if self.fullscreen {
+                self.set_fullscreen(ui.ctx(), false);
+            }
         }
         let mut keyboard = keyboard_to_remote(
             self.control,

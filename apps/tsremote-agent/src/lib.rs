@@ -41,6 +41,7 @@ use tsremote_platform::process::{
     current_process_id, current_session_id, process_image_path, process_session_id,
     process_token_info, same_file,
 };
+use tsremote_protocol::input::InputEvent;
 use tsremote_protocol::limits::MAX_CLIPBOARD_BYTES;
 
 /// How long the agent waits for the service's pipe to appear.
@@ -54,6 +55,10 @@ const SERVICE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
 const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
 /// A busy clipboard must not keep an old remote value queued indefinitely.
 const CLIPBOARD_RETRY_LIMIT: Duration = Duration::from_secs(3);
+/// A paste follows its clipboard message within a frame; give a momentarily
+/// contended clipboard a short, bounded chance before giving up on the paste.
+const CLIPBOARD_INPUT_ATTEMPTS: u32 = 4;
+const CLIPBOARD_INPUT_RETRY: Duration = Duration::from_millis(15);
 /// Sound frames that may wait for the pipe (about a third of a second).
 const SOUND_QUEUE: usize = 16;
 /// Encoded pictures that may wait for the pipe.
@@ -144,6 +149,20 @@ impl InputNotices {
     }
 }
 
+/// Removes the paste chords (Ctrl+V, Shift+Insert) from one input batch while
+/// the preceding clipboard update is still busy.
+fn strip_paste_trigger(events: &mut Vec<InputEvent>) {
+    events.retain(|event| {
+        !matches!(
+            event,
+            InputEvent::Key {
+                vk: 0x56 | 0x2d,
+                down: true
+            }
+        )
+    });
+}
+
 #[derive(Default)]
 struct PendingClipboard(Option<(String, Instant)>);
 
@@ -228,22 +247,28 @@ impl ClipboardSync {
         };
         if Instant::now() >= *deadline {
             self.pending.0 = None;
-            tracing::warn!("clipboard update expired before input; dropping the input batch");
+            tracing::warn!("clipboard update expired before input; dropping the paste");
             return false;
         }
-        // Do one non-blocking attempt here. The periodic clipboard poll keeps
-        // retrying while this input batch is dropped, so a held clipboard
-        // never stalls the agent's pipe or key-release handling.
-        match self.watcher.try_apply(text) {
-            Ok(()) => {
-                self.pending.0 = None;
-                true
-            }
-            Err(error) => {
-                tracing::debug!(%error, "clipboard is unavailable before input; dropping the input batch");
-                false
+        // A paste arrives within a frame of the clipboard message, and other
+        // programs hold the clipboard only for a few milliseconds. Retry here
+        // for a bounded time instead of failing the user's paste outright.
+        for attempt in 0..CLIPBOARD_INPUT_ATTEMPTS {
+            match self.watcher.try_apply(text) {
+                Ok(()) => {
+                    self.pending.0 = None;
+                    return true;
+                }
+                Err(error) => {
+                    if attempt + 1 == CLIPBOARD_INPUT_ATTEMPTS {
+                        tracing::debug!(%error, "clipboard is unavailable before input");
+                    } else {
+                        std::thread::sleep(CLIPBOARD_INPUT_RETRY);
+                    }
+                }
             }
         }
+        false
     }
 }
 
@@ -462,15 +487,22 @@ async fn serve(args: AgentArgs, instance: Option<String>) -> anyhow::Result<Exit
                             clipboard = None;
                         }
                     }
-                    Ok(ServiceMessage::Input { events }) => {
+                    Ok(ServiceMessage::Input { mut events }) => {
                         // Never logged: the events are what the remote user types.
                         // Pointer positions refer to the display being shared.
                         if input_active {
                             if let Some(sync) = clipboard.as_mut()
                                 && !sync.ready_for_input() {
-                                input.release()?;
-                                tracing::warn!("input discarded while the preceding clipboard update remains busy");
-                                continue;
+                                // The clipboard write is still contended. A
+                                // paste would use the previous clipboard, so
+                                // drop only its trigger; typing and key
+                                // releases must still reach the desktop.
+                                strip_paste_trigger(&mut events);
+                                if events.is_empty() {
+                                    input.release()?;
+                                    continue;
+                                }
+                                tracing::warn!("paste suppressed while the clipboard update remains busy");
                             }
                             let display = *screen::lock_display(&shared_display);
                             input.inject(events, display)?;
@@ -633,5 +665,61 @@ mod input_notice_tests {
         assert!(pending.retry(now + CLIPBOARD_RETRY_LIMIT, |_| {
             panic!("an expired update must not change the clipboard")
         }));
+    }
+
+    #[test]
+    fn a_contended_clipboard_drops_only_the_paste_trigger_of_one_batch() {
+        let mut events = vec![
+            InputEvent::Key {
+                vk: 0xa2,
+                down: true,
+            },
+            InputEvent::Key {
+                vk: 0x43,
+                down: true,
+            },
+            InputEvent::Key {
+                vk: 0x43,
+                down: false,
+            },
+            InputEvent::Key {
+                vk: 0x56,
+                down: true,
+            },
+            InputEvent::Key {
+                vk: 0x56,
+                down: false,
+            },
+        ];
+        strip_paste_trigger(&mut events);
+        // Typing and every release still reach the controlled desktop; only
+        // the paste key press is removed so it cannot paste stale text.
+        assert_eq!(
+            events,
+            [
+                InputEvent::Key {
+                    vk: 0xa2,
+                    down: true
+                },
+                InputEvent::Key {
+                    vk: 0x43,
+                    down: true
+                },
+                InputEvent::Key {
+                    vk: 0x43,
+                    down: false
+                },
+                InputEvent::Key {
+                    vk: 0x56,
+                    down: false
+                },
+            ]
+        );
+        let mut shift_insert = vec![InputEvent::Key {
+            vk: 0x2d,
+            down: true,
+        }];
+        strip_paste_trigger(&mut shift_insert);
+        assert!(shift_insert.is_empty());
     }
 }

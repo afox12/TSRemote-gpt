@@ -346,7 +346,7 @@ fn host_display_state(only_virtual: bool) -> HostDisplayState {
     HostDisplayState {
         targets,
         only_virtual,
-        virtual_limit: 4,
+        virtual_limit: tsremote_platform::virtual_display::MAX_VIRTUAL_MONITORS as u8,
     }
 }
 
@@ -472,10 +472,17 @@ fn share(
                             }
                         }
                         HostDisplayAction::AddVirtual => {
-                            let _ = notices.send(AgentMessage::DesktopSettingsFailed { reason: "虚拟屏驱动最多保留预置目标；新增设备请先在被控端安装/修复驱动后刷新。".into() });
+                            // The background (LocalSystem) owns device changes.
+                            // Reaching this branch means an older background
+                            // forwarded the request unchanged.
+                            let _ = notices.send(AgentMessage::DesktopSettingsFailed {
+                                reason: "新增虚拟屏需要在被控端后台执行；请安装并启动 0.2.11 或更新版本的 Windows 服务后重试。".into(),
+                            });
                         }
                         HostDisplayAction::RemoveVirtual { .. } => {
-                            let _ = notices.send(AgentMessage::DesktopSettingsFailed { reason: "虚拟屏驱动为持久设备，远控结束不会删除；请在被控端设备管理器中卸载。".into() });
+                            let _ = notices.send(AgentMessage::DesktopSettingsFailed {
+                                reason: "删除虚拟屏需要在被控端后台执行；请安装并启动 0.2.11 或更新版本的 Windows 服务后重试。".into(),
+                            });
                         }
                         HostDisplayAction::Scale { percent, .. } => {
                             if !(100..=500).contains(&percent) {
@@ -486,6 +493,23 @@ fn share(
                                 let _ = notices.send(AgentMessage::DesktopSettingsFailed { reason: "Windows 显示缩放由系统设置管理；已保留请求，不在远控退出时修改系统缩放。".into() });
                             }
                         }
+                    }
+                    // A removed or disabled monitor must not keep the stream on
+                    // a display that no longer exists: fall back to the whole
+                    // desktop instead of failing every capture attempt.
+                    if params.display != tsremote_capture::ALL_DISPLAYS
+                        && !host_display_state(only_virtual)
+                            .targets
+                            .iter()
+                            .any(|target| target.index.map(u32::from) == Some(params.display))
+                    {
+                        tracing::info!(
+                            display = params.display,
+                            "selected display is gone; capturing all displays"
+                        );
+                        params.display = tsremote_capture::ALL_DISPLAYS;
+                        only_virtual = false;
+                        desktop.restore(notices);
                     }
                     // Any topology action invalidates DXGI duplication and
                     // composite geometry, but never restores desktop modes.

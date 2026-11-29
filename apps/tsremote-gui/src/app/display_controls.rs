@@ -9,7 +9,12 @@ fn local_pixels(ctx: &egui::Context) -> Option<(u32, u32)> {
     ((320..=16384).contains(&pixels.0) && (200..=16384).contains(&pixels.1)).then_some(pixels)
 }
 
-fn matching_mode(modes: &[DesktopMode], target: (u32, u32), hz: u32) -> Option<DesktopMode> {
+/// Exact mode when the device offers it, otherwise the closest real mode.
+pub(super) fn matching_mode(
+    modes: &[DesktopMode],
+    target: (u32, u32),
+    hz: u32,
+) -> Option<DesktopMode> {
     mode_for_resolution(modes, target.0, target.1, hz).or_else(|| {
         // Prefer aspect ratio, then area, so unsupported laptop modes use the
         // closest real mode rather than stretching a differently shaped screen.
@@ -67,6 +72,139 @@ fn desktop_mode_picker(
 }
 
 impl App {
+    /// Size of the controlled computer's own screen: the physical monitor at
+    /// the desktop origin, or the first physical one.
+    fn host_primary_size(&self, local_id: u64) -> Option<(u32, u32)> {
+        self.backend.read(|m| {
+            let (_, state) = m
+                .host_display_state
+                .as_ref()
+                .filter(|(id, _)| *id == local_id)?;
+            let physical: Vec<_> = state
+                .targets
+                .iter()
+                .filter(|t| t.active && !t.is_virtual && t.width > 0 && t.height > 0)
+                .collect();
+            let target = physical
+                .iter()
+                .find(|t| t.left == 0 && t.top == 0)
+                .or_else(|| physical.first())?;
+            Some((target.width, target.height))
+        })
+    }
+
+    /// Applies the controlled computer's own screen resolution to one virtual
+    /// monitor. `true` means the request is settled: applied, already matching,
+    /// or impossible; `false` means that monitor's modes are not known yet.
+    pub(super) fn follow_host_resolution(&mut self, viewing: &Viewing, display: u8) -> bool {
+        let Some((width, height)) = self.host_primary_size(viewing.local_id) else {
+            self.backend.notify(
+                false,
+                "还没有被控端显示屏信息，无法把虚拟屏调整为被控端分辨率。",
+            );
+            return true;
+        };
+        let state = self.backend.read(|m| {
+            m.desktop_states
+                .get(&(viewing.local_id, display))
+                .cloned()
+                .or_else(|| {
+                    m.desktop_state
+                        .as_ref()
+                        .filter(|(id, s)| *id == viewing.local_id && s.display == display)
+                        .map(|(_, s)| s.clone())
+                })
+        });
+        let Some(state) = state else {
+            // Selecting the monitor makes the agent report its supported modes.
+            // Ask once: the report arrives with the next desktop state.
+            if viewing.wanted_display != display {
+                self.select_remote_display(viewing, display);
+            }
+            return false;
+        };
+        let Some(mode) = matching_mode(&state.supported, (width, height), state.current.refresh_hz)
+        else {
+            self.backend.notify(
+                false,
+                "被控端虚拟屏没有报告可用的分辨率；请刷新显示屏列表后重试。",
+            );
+            return true;
+        };
+        if mode == state.current {
+            return true;
+        }
+        self.backend.send(Command::ConfigureDesktop {
+            local_id: viewing.local_id,
+            display,
+            mode: Some(mode),
+            restore_mode: false,
+            prevent_sleep: state.prevent_sleep,
+        });
+        self.backend.notify(
+            true,
+            if (mode.width, mode.height) == (width, height) {
+                format!("虚拟屏已跟随被控端分辨率 {}×{}。", width, height)
+            } else {
+                format!(
+                    "虚拟屏驱动没有 {}×{}，已使用最接近的 {}×{}。",
+                    width, height, mode.width, mode.height
+                )
+            },
+        );
+        true
+    }
+
+    /// Runs one pending follow request. A monitor that has not appeared yet or
+    /// whose modes are still unknown keeps the request alive until it expires.
+    pub(super) fn maintain_virtual_follow(
+        &mut self,
+        viewing: &Viewing,
+        targets: &[HostDisplayTarget],
+    ) {
+        let Some(follow) = self.virtual_follow.as_ref() else {
+            return;
+        };
+        if follow.local_id != viewing.local_id || follow.started.elapsed() > Duration::from_secs(20)
+        {
+            self.virtual_follow = None;
+            return;
+        }
+        let virtuals: Vec<u8> = targets
+            .iter()
+            .filter(|t| t.active && t.is_virtual)
+            .filter_map(|t| t.index)
+            .collect();
+        let display = match follow.display {
+            Some(display) => display,
+            None => {
+                if virtuals.len() <= follow.before {
+                    return;
+                }
+                match virtuals.iter().max().copied() {
+                    Some(newest) => newest,
+                    None => return,
+                }
+            }
+        };
+        if !virtuals.contains(&display) {
+            return;
+        }
+        if self.follow_host_resolution(viewing, display) {
+            self.virtual_follow = None;
+        }
+    }
+
+    /// Asks for the next virtual monitor to take the controlled resolution.
+    pub(super) fn request_virtual_follow(&mut self, local_id: u64, before: usize) {
+        self.virtual_follow = Some(VirtualFollow {
+            local_id,
+            started: Instant::now(),
+            before,
+            display: None,
+        });
+    }
+
     pub(super) fn sync_local_display(&mut self, ctx: &egui::Context, viewing: &Viewing) {
         if !self.follow_local_display {
             return;
@@ -227,7 +365,7 @@ impl App {
             )
         });
         ui.strong("被控端虚拟显示屏");
-        ui.small("下面的安装发送到当前被控电脑，由其管理员后台执行。");
+        ui.small("“＋ 虚拟屏”与“删除此虚拟屏”由被控端后台执行，会短暂重启显示设备；安装驱动仍需下面的按钮。");
         if ui
             .add_enabled(!installing, egui::Button::new("在被控端安装 / 修复虚拟屏…"))
             .clicked()

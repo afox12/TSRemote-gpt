@@ -24,7 +24,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Oldest background this window/CLI can reuse. Bump this only when background
 /// behavior or protocol support is required, not for presentation-only changes.
 /// IPC compatibility and background/desktop-agent consistency are checked too.
-pub const MIN_BACKGROUND_VERSION: &str = "0.2.10";
+pub const MIN_BACKGROUND_VERSION: &str = "0.2.11";
 
 /// Whether a recognized background version meets this build's minimum.
 /// Unknown versions are errors, never a reason to replace a running background.

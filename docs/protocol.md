@@ -14,12 +14,15 @@ TSRP 1.5 adds `HostDisplayConfigure` (0x010C) and `HostDisplayState`
 (0x010D), gated by `host-displays` (capability bit 20). The state reports
 active monitor geometry, virtual-display identity, scale metadata and the
 stable capture index. `OnlyVirtual` changes the capture target without
-reloading the driver. Runtime add/remove and system-scale changes are
-currently unsupported. A viewer can request display 255 in `VideoRequest` to receive one
+reloading the driver. `AddVirtual` and `RemoveVirtual` are executed by the
+controlled computer's background (LocalSystem), which rewrites the driver's
+monitor count and restarts the adapter; the desktop agent only refreshes its
+list. System-scale changes remain unsupported. A viewer can request display
+255 in `VideoRequest` to receive one
 bounded composite desktop with all active monitors and negative-coordinate
 layouts preserved.
 
-Local GUI/service/desktop-agent IPC is version 2 in application 0.2.10.
+Local GUI/service/desktop-agent IPC is version 2 in application 0.2.11.
 Event subscribers send `SubscribeVersioned` with the exact IPC version;
 legacy and mismatched subscriptions receive an upgrade error. `GetStatus`
 remains available to discover an older background before updating it.

@@ -441,13 +441,23 @@ impl App {
             self.control = !watch_only;
             self.release_remote_input(viewing.local_id);
         }
+        let fullscreen = self.fullscreen;
         if ui
-            .checkbox(&mut self.toolbar_hidden, "隐藏工具栏")
-            .changed()
+            .add(egui::Button::selectable(
+                fullscreen,
+                if fullscreen {
+                    "退出全屏（只保留悬浮球）"
+                } else {
+                    "全屏（只保留悬浮球）"
+                },
+            ))
+            .clicked()
         {
+            self.release_remote_input(viewing.local_id);
+            self.set_fullscreen(ui.ctx(), !fullscreen);
             egui::Popup::close_all(ui.ctx());
         }
-        ui.small("F8 释放键盘并重新显示工具栏。");
+        ui.small("全屏隐藏标题栏、任务栏和工具栏，仅保留悬浮球；Ctrl+Alt+F 或 F8 退出。");
         ui.separator();
         if ui.button("刷新远程画面").clicked() {
             self.refresh_picture(viewing.local_id);

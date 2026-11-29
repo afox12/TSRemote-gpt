@@ -81,6 +81,11 @@ impl KeyboardCapture {
     pub fn take_paste_request(&self) -> bool {
         std::mem::take(&mut self.paste.lock().unwrap_or_else(|p| p.into_inner()).pending)
     }
+    /// Ctrl+Alt+F was pressed while physical keys were captured. It belongs to
+    /// this window and was not sent to the remote device.
+    pub fn take_fullscreen_request(&self) -> bool {
+        self.capture.take_fullscreen_request()
+    }
     pub fn release(&self) -> Vec<InputEvent> {
         *self.paste.lock().unwrap_or_else(|p| p.into_inner()) = PasteTracker::default();
         self.capture

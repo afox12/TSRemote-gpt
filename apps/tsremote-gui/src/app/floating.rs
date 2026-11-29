@@ -30,7 +30,7 @@ impl App {
         screen: egui::Rect,
         viewing: &Viewing,
     ) -> egui::Rect {
-        let compact = self.fullscreen || self.toolbar_hidden;
+        let compact = self.fullscreen;
         let mut occupied;
         if compact {
             let stored = self
@@ -132,24 +132,33 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(250, 252, 255))
-                    .inner_margin(10)
+                    .inner_margin(8)
                     .show(ui, |ui| {
-                        ui.set_width((screen.width() - 20.0).max(200.0));
+                        ui.set_width((screen.width() - 16.0).max(200.0));
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "显示屏 {}  ·  {}",
-                                    viewing.display + 1,
-                                    viewing.peer
-                                ))
-                                .strong()
-                                .color(Color32::from_rgb(35, 45, 60)),
+                            // Monitor tabs share this row with the controls, so
+                            // the picture has exactly one line of chrome.
+                            let tabs_width = (ui.available_width() - 330.0).max(160.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(tabs_width, 34.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    // Fill the reserved width so many monitors
+                                    // scroll inside this row instead of pushing
+                                    // the connection controls off the toolbar.
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt("monitor-tabs")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| self.display_tabs(ui, viewing));
+                                        });
+                                },
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_sized([112.0, 32.0], egui::Button::new("控制中心 ▾"))
+                                        .add_sized([112.0, 30.0], egui::Button::new("控制中心 ▾"))
                                         .clicked()
                                     {
                                         self.control_center_open = !self.control_center_open;
@@ -167,6 +176,11 @@ impl App {
                                     ui.label(
                                         RichText::new("● 已连接")
                                             .color(Color32::from_rgb(28, 143, 94)),
+                                    );
+                                    ui.label(
+                                        RichText::new(&viewing.peer)
+                                            .strong()
+                                            .color(Color32::from_rgb(35, 45, 60)),
                                     );
                                 },
                             );

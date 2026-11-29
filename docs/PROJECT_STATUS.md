@@ -12,11 +12,11 @@ column. It never means more than those tests cover.
 | Item | Value |
 |---|---|
 | Project | TS Remote |
-| Version | 0.2.10 (local regression and ZIP verified; no public release) |
+| Version | 0.2.11 (local regression and ZIP verified; no public release) |
 | Goal | practical remote control with the feature set of "UU Remote"; devices come from the Tailscale tailnet |
 | Working mode | straight towards the finished product; no stage gates (owner's decision, 2026-11-28). Honest test status stays mandatory |
 | Deliverable | **one program, `tsremote.exe`** (window, service, desktop agent, command line) |
-| Current work | 0.2.10 monitor windows and composite capture, virtual-display installation diagnostics and lifecycle safeguards, shortcut and clipboard forwarding, versioned IPC subscriptions. **Runtime virtual-monitor add/remove, physical-display disabling, real driver installation and two-machine / physical multi-display acceptance remain pending.** |
+| Current work | 0.2.11 single-row monitor toolbar, runtime virtual-monitor add/remove through the background, keyboard-capture hardening (Win chords, Ctrl+Alt+F, foreground adoption), paste ordering, picture-only fullscreen. **Physical two-machine acceptance, the real driver monitor-count change on an installed VDD, and Windows system DPI changes remain pending.** |
 | Branch | `develop` (work), `main` |
 | Rust | 1.100.0, target `x86_64-pc-windows-msvc` |
 | Platform | Windows 10/11 x64 |
@@ -446,3 +446,72 @@ driver installation/reboot behavior, physical multi-monitor window/input
 acceptance and two-machine direct/DERP performance remain PENDING_TEST. No
 installed service, firewall, Tailscale configuration, driver or physical
 display topology was changed by this session.
+
+## 12. 2026-11-29 — 0.2.11 single-row toolbar, virtual-monitor add/remove, keyboard and fullscreen
+
+Application and minimum background are 0.2.11; local IPC is 2 and TSRP is 1.3.
+The window needs the 0.2.11 background because monitor add/remove is now
+performed there.
+
+Implemented:
+
+* The monitor tabs ("显示屏 1 · 3838×1858", "虚拟屏 2 · 1920×1080", "＋ 虚拟屏")
+  share the single connection toolbar row. The separate strip row is gone, so
+  the picture starts below one line of chrome. Drag-to-detach and the right
+  click menu are unchanged; the hint moved into the hover text.
+* **Runtime virtual-monitor add/remove.** The controlling device sends the
+  existing `HostDisplayAction::AddVirtual` / `RemoveVirtual`; the background
+  (LocalSystem) runs the new embedded `virtual-display-monitors.ps1`, which
+  edits only `monitors/count` of `vdd_settings.xml` (bounded to
+  `MAX_VIRTUAL_MONITORS = 4`) and restarts the `Root\MttVDD` adapter, then asks
+  the agent to refresh its list immediately and again after 2 s and 6 s. The
+  result reaches the window as `VirtualDisplayInstallResult` and as a notice.
+  The driver is never removed and no other setting is touched. If the captured
+  display disappears, the agent falls back to composite capture instead of
+  failing every frame.
+* **Virtual monitors follow the controlled computer's resolution.** A monitor
+  created with "＋ 虚拟屏" is switched to the size of the controlled computer's
+  own screen (the physical monitor at the desktop origin) as soon as it appears,
+  and every virtual tab offers "使用被控端分辨率" for a later re-apply. The
+  window reads that size from the reported monitor geometry and picks the exact
+  driver mode, or the closest one, then applies it with the ordinary
+  `DesktopConfigure` path, so the temporary-mode lease restores it at the end
+  of the view. When the driver does not advertise the exact size, the notice
+  says which mode was used.
+* **Keyboard capture.** Focus moving to another window of this program now
+  moves the capture owner instead of latching a disarm, and another program in
+  front pauses capture without setting the F8 state. Win chords (Win+V) are
+  captured and forwarded with a regression test. `Ctrl+Alt+F` is consumed by
+  the viewer (a flag polled by the window, not a replay) and never reaches the
+  remote desktop or the local shell.
+* **Clipboard.** Before injecting a paste the agent retries a momentarily
+  contended clipboard four times (15 ms each). If it is still busy, only the
+  paste trigger of that batch is dropped: typing and key releases still arrive
+  instead of the whole batch being discarded.
+* **Fullscreen.** "隐藏工具栏" is replaced by one real fullscreen state. It
+  hides the device tab bar, the connection toolbar, the window decorations and
+  the taskbar, leaving only the floating button; `Ctrl+Alt+F` or `F8` exits.
+  Three UI tests assert the single row and the picture-only window.
+
+| Verification | Result | Evidence / scope |
+|---|---|---|
+| Format and lint | PASS | `cargo fmt --all --check`; workspace/all-target Clippy, warnings denied |
+| New UI tests | PASS | `monitor_tabs_and_connection_controls_share_one_toolbar_row`, `fullscreen_keeps_only_the_floating_button_and_the_picture`, `fullscreen_hides_the_device_bar_above_the_picture` |
+| Virtual-follow tests | PASS | `a_virtual_monitor_takes_the_controlled_computers_resolution` (sends `DesktopConfigure` with the host size), `a_new_virtual_monitor_waits_for_the_next_topology_report` |
+| Keyboard and agent tests | PASS | `windows_chords_reach_the_remote_desktop_and_never_the_local_shell`, `the_fullscreen_chord_stays_local_and_plain_f_still_reaches_the_remote`, `losing_the_foreground_pauses_capture_without_latching_the_f8_disarm`, `a_contended_clipboard_drops_only_the_paste_trigger_of_one_batch` |
+| Workspace tests | 2 FAILED (environment) | 103 GUI and every other suite pass. `tsremote-codec --test roundtrip the_real_desktop_survives_encoding_and_decoding` fails on this machine's live 4K desktop: idle P-frames settle at ~20 KB against the test's 25 %-of-IDR bound, which the same test met earlier in this session on a plainer desktop. `tsremote-input injecting_a_pointer_move_reaches_windows` fails while the physical pointer is being moved and passes when it is still. Codec, capture and input sources were not changed by this build; the tests were not weakened |
+| Release and ZIP | PASS | x64 EXE 24,450,048 bytes; 13 files verified against the manifest (the new monitor-count script included); packaged EXE matches the release output |
+| Extracted-package startup | PASS | Packaged console service reports 0.2.11, loopback listener up, clean `shutdown` |
+| Real driver monitor-count change | PENDING_TEST | The virtual display driver is not installed on this machine and changing a display topology needs the owner's consent. The script's edit and adapter restart have never run against a real installed VDD |
+| Physical keyboard/fullscreen acceptance | PENDING_TEST | Needs two machines and a person: Win+V, Ctrl+C/V, Ctrl+Alt+F and the taskbar-free fullscreen |
+| Virtual monitor at the host resolution | PENDING_TEST | The window-side request is covered by tests; applying it to a real virtual adapter was never seen because no VDD is installed here. A host size the driver does not advertise falls back to the closest mode |
+
+Local package: `dist/TSRemote-0.2.11-x64.zip`. ZIP SHA-256:
+`4351b98444d7982e4d5a139915810a38e957bdc9ab7855232370f029d8f4153e`.
+
+**Decision:** creating or removing a monitor is executed by the background, not
+by the desktop agent, because only LocalSystem may restart a display device;
+the agent keeps reporting geometry and falls back to composite capture.
+Windows system DPI changes remain unsupported. No installed service, firewall
+rule, Tailscale setting, driver or display topology was changed by this
+session.

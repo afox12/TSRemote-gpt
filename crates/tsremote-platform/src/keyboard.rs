@@ -57,6 +57,8 @@ struct CaptureState {
     queue: VecDeque<KeyEvent>,
     local_shortcuts: u8,
     local_replay: Vec<KeyEvent>,
+    /// Ctrl+Alt+F was pressed: the viewer toggles its picture-only window.
+    fullscreen_requested: bool,
 }
 
 impl Default for CaptureState {
@@ -70,6 +72,7 @@ impl Default for CaptureState {
             queue: VecDeque::new(),
             local_shortcuts: 0,
             local_replay: Vec::new(),
+            fullscreen_requested: false,
         }
     }
 }
@@ -99,6 +102,17 @@ impl CaptureState {
             0x1b => self.local_shortcuts & 4 != 0 && control && shift && !alt && !windows,
             _ => false,
         }
+    }
+
+    /// Ctrl+Alt+F belongs to the viewer itself: it switches the picture-only
+    /// window and must never reach the remote desktop or the local shell.
+    fn is_fullscreen_chord(&self, vk: u16) -> bool {
+        let held = |keys: &[usize]| keys.iter().any(|key| self.captured[*key]);
+        vk == 0x46
+            && held(&[0x11, 0xa2, 0xa3])
+            && held(&[0x12, 0xa4, 0xa5])
+            && !held(&[0x10, 0xa0, 0xa1])
+            && !held(&[0x5b, 0x5c])
     }
 
     fn replay_locally(&mut self, vk: u16) {
@@ -164,6 +178,12 @@ impl CaptureState {
             self.deactivate(true);
             return false;
         }
+        if down && self.is_fullscreen_chord(vk) {
+            // The chord is consumed here: no local replay is needed, because
+            // the viewer polls this flag, and nothing reaches the remote.
+            self.fullscreen_requested = true;
+            return true;
+        }
         if down && self.is_local_shortcut(vk) {
             self.replay_locally(vk);
             return true;
@@ -192,6 +212,10 @@ impl CaptureState {
             .drain(..)
             .inspect(|event| self.forwarded[usize::from(event.vk)] = event.down)
             .collect()
+    }
+
+    fn take_fullscreen_request(&mut self) -> bool {
+        std::mem::take(&mut self.fullscreen_requested)
     }
 }
 
@@ -382,6 +406,17 @@ impl KeyboardCapture {
             .take_events()
     }
 
+    /// Ctrl+Alt+F was pressed while physical keys were captured. The viewer
+    /// toggles its picture-only window; the chord never reached this computer's
+    /// shell or the remote desktop.
+    pub fn take_fullscreen_request(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take_fullscreen_request()
+    }
+
     /// Disarm and return releases for only keys already sent by this hook.
     pub fn release(&self) -> Vec<KeyEvent> {
         self.set_active(false);
@@ -546,11 +581,24 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     shared.process_id,
                     foreground_pid,
                 ) {
-                    state.deactivate(true);
-                    drop(state);
-                    shared.update();
-                    shared.wake_viewer();
-                    return false;
+                    if foreground_pid == shared.process_id && foreground != 0 {
+                        // Focus moved to another window of this program (the
+                        // device list, a settings window, a detached monitor).
+                        // Keep swallowing the keys so nothing leaks into the
+                        // local shell, and follow the window that now owns the
+                        // focus. The viewer whose picture lost focus disarms
+                        // itself on its next frame.
+                        state.owner_window = foreground;
+                    } else {
+                        // Another program is in front. Pause capture without
+                        // latching the F8 disarm state, so returning to the
+                        // viewer restores capture on the next click.
+                        state.deactivate(false);
+                        drop(state);
+                        shared.update();
+                        shared.wake_viewer();
+                        return false;
+                    }
                 }
                 let vk = match key.vkCode {
                     0x10 => {
@@ -618,6 +666,102 @@ mod tests {
             assert!(state.key(vk as u16, down));
         }
         assert_eq!(state.take_events().len(), 4);
+    }
+
+    #[test]
+    fn windows_chords_reach_the_remote_desktop_and_never_the_local_shell() {
+        // The hook returns 1 for every captured key, so Win+V can only arrive
+        // at the controlled computer. This is the regression for a chord that
+        // opened the local clipboard while also opening the remote Start menu.
+        let mut state = CaptureState::default();
+        state.set_active(true);
+        for (vk, down) in [(0x5b, true), (0x56, true), (0x56, false), (0x5b, false)] {
+            assert!(state.key(vk, down), "Win+V must be swallowed locally");
+        }
+        assert_eq!(
+            state.take_events(),
+            [
+                KeyEvent {
+                    vk: 0x5b,
+                    down: true
+                },
+                KeyEvent {
+                    vk: 0x56,
+                    down: true
+                },
+                KeyEvent {
+                    vk: 0x56,
+                    down: false
+                },
+                KeyEvent {
+                    vk: 0x5b,
+                    down: false
+                },
+            ]
+        );
+        assert!(!state.take_fullscreen_request());
+    }
+
+    #[test]
+    fn the_fullscreen_chord_stays_local_and_plain_f_still_reaches_the_remote() {
+        let mut state = CaptureState::default();
+        state.set_active(true);
+        assert!(state.key(0xa2, true));
+        assert!(state.key(0xa4, true));
+        assert!(state.key(0x46, true));
+        assert!(state.take_fullscreen_request());
+        // Only the modifiers already held for the chord are remote input; F
+        // itself never leaves this computer.
+        assert_eq!(
+            state.take_events(),
+            [
+                KeyEvent {
+                    vk: 0xa2,
+                    down: true
+                },
+                KeyEvent {
+                    vk: 0xa4,
+                    down: true
+                },
+            ]
+        );
+        assert!(
+            state.accepting,
+            "the chord must not disarm keyboard capture"
+        );
+        // Releasing the modifiers ends the chord: F alone is ordinary input.
+        assert!(state.key(0xa4, false));
+        assert!(state.key(0xa2, false));
+        assert!(state.key(0x46, true));
+        assert!(!state.take_fullscreen_request());
+        assert_eq!(
+            state.take_events().last(),
+            Some(&KeyEvent {
+                vk: 0x46,
+                down: true
+            })
+        );
+    }
+
+    #[test]
+    fn losing_the_foreground_pauses_capture_without_latching_the_f8_disarm() {
+        let mut state = CaptureState::default();
+        state.set_active(true);
+        assert!(state.accepting);
+        // Another program came to the front: pause, but stay re-armable.
+        state.deactivate(false);
+        assert!(!state.accepting);
+        assert!(!state.disarmed);
+        state.set_active(true);
+        assert!(state.accepting);
+        // F8 keeps capture off until the viewer arms it again.
+        state.key(VK_F8, true);
+        assert!(state.disarmed);
+        state.set_active(true);
+        assert!(!state.accepting);
+        state.set_active(false);
+        state.set_active(true);
+        assert!(state.accepting);
     }
 
     #[test]

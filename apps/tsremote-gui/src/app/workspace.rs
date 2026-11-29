@@ -90,35 +90,43 @@ impl App {
                 let mut select = None;
                 let mut remove = None;
                 let mut add_device = false;
-                egui::Panel::top("remote-device-tabs").show(ui, |ui| {
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (index, tab) in workspace.tabs.iter().enumerate() {
-                                let name = tab
-                                    .app
-                                    .backend
-                                    .read(|m| m.viewing.as_ref().map(|v| v.peer.clone()))
-                                    .filter(|name| !name.is_empty())
-                                    .unwrap_or_else(|| tab.target.clone());
-                                if ui
-                                    .selectable_label(workspace.active == index, name)
-                                    .clicked()
-                                {
-                                    select = Some(index);
+                // A picture-only window keeps no device bar either: only the
+                // floating button stays, and Ctrl+Alt+F or F8 brings it back.
+                let picture_only = workspace
+                    .tabs
+                    .get(workspace.active)
+                    .is_some_and(|tab| tab.app.fullscreen);
+                if !picture_only {
+                    egui::Panel::top("remote-device-tabs").show(ui, |ui| {
+                        egui::ScrollArea::horizontal().show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (index, tab) in workspace.tabs.iter().enumerate() {
+                                    let name = tab
+                                        .app
+                                        .backend
+                                        .read(|m| m.viewing.as_ref().map(|v| v.peer.clone()))
+                                        .filter(|name| !name.is_empty())
+                                        .unwrap_or_else(|| tab.target.clone());
+                                    if ui
+                                        .selectable_label(workspace.active == index, name)
+                                        .clicked()
+                                    {
+                                        select = Some(index);
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("结束此设备的远控")
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                    ui.separator();
                                 }
-                                if ui
-                                    .small_button("×")
-                                    .on_hover_text("结束此设备的远控")
-                                    .clicked()
-                                {
-                                    remove = Some(index);
-                                }
-                                ui.separator();
-                            }
-                            add_device = ui.button("＋ 添加设备").clicked();
+                                add_device = ui.button("＋ 添加设备").clicked();
+                            });
                         });
                     });
-                });
+                }
                 if let Some(index) = select {
                     workspace.select(index, &ctx);
                 }
@@ -296,6 +304,85 @@ mod tests {
             Some(1)
         );
         assert_eq!(target_index(["node-a"].into_iter(), "node-c"), None);
+    }
+
+    #[test]
+    fn fullscreen_hides_the_device_bar_above_the_picture() {
+        use tsremote_protocol::message::DisplayDesc;
+        let viewing = Viewing {
+            local_id: 9,
+            peer: "WIN11".into(),
+            quality: Quality {
+                max_width: 0,
+                fps: 30,
+                bitrate_kbps: 8000,
+            },
+            wanted_display: 0,
+            displays: vec![DisplayDesc {
+                width: 1920,
+                height: 1080,
+                primary: true,
+            }],
+            display: 0,
+            cursor: 0,
+            restored_audio: None,
+        };
+        let mut model = crate::backend::Model::default();
+        model.viewing = Some(viewing);
+        let (root_backend, _) = Backend::for_ui_test(Default::default());
+        let mut root = App::new(root_backend, None, None, Preferences::default());
+        let (backend, _) = Backend::for_ui_test(model);
+        let mut child = App::new(backend, None, None, Preferences::default());
+        child.viewed = Some(9);
+        child.tab = Tab::Screen;
+        child.fullscreen = true;
+        root.remote_workspace = Some(RemoteWorkspace {
+            tabs: vec![RemoteTab {
+                target: "node-a".into(),
+                app: child,
+            }],
+            ..Default::default()
+        });
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            focused: true,
+            ..Default::default()
+        };
+        let render = |root: &mut App, ctx: &egui::Context| {
+            let mut output = ctx.run_ui(input(), |ui| {
+                root.render_ui(ui);
+                root.show_remote_workspace(ui.ctx());
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let _ = render(&mut root, &ctx);
+        let output = render(&mut root, &ctx);
+        let mut texts = Vec::new();
+        let mut stack: Vec<&egui::Shape> = output.shapes.iter().map(|shape| &shape.shape).collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => stack.extend(shapes.iter()),
+                _ => {}
+            }
+        }
+        assert!(
+            !texts.iter().any(|text| text.contains("添加设备")),
+            "fullscreen must hide the device bar: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "WIN11"),
+            "fullscreen must hide the device tab: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "☰"),
+            "fullscreen keeps the floating button: {texts:?}"
+        );
     }
     #[test]
     fn custom_megabytes_are_converted_to_protocol_bits_without_losing_other_settings() {

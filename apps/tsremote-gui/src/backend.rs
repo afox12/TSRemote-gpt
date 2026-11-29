@@ -2095,7 +2095,33 @@ async fn execute(
             if !lock(&model).security_view_active(local_id) {
                 return;
             }
-            lock(&model).busy.push(label.into());
+            // Adding or removing a virtual monitor changes a device on the
+            // controlled computer and reports its own result, exactly like the
+            // driver installation does.
+            let device_change = matches!(
+                request.action,
+                tsremote_protocol::message::HostDisplayAction::AddVirtual
+                    | tsremote_protocol::message::HostDisplayAction::RemoveVirtual { .. }
+            );
+            {
+                let mut state = lock(&model);
+                state.busy.push(label.into());
+                if device_change {
+                    state.virtual_display_installing = Some(local_id);
+                    state.virtual_display_install_started = Some(Instant::now());
+                    state.notice = Some(Notice {
+                        ok: true,
+                        text: if matches!(
+                            request.action,
+                            tsremote_protocol::message::HostDisplayAction::AddVirtual
+                        ) {
+                            "正在被控端新增虚拟屏，Windows 会短暂重启显示设备…".into()
+                        } else {
+                            "正在被控端删除虚拟屏，Windows 会短暂重启显示设备…".into()
+                        },
+                    });
+                }
+            }
             let result = client
                 .call(
                     Request::ConfigureHostDisplay { local_id, request },
@@ -2104,6 +2130,11 @@ async fn execute(
                 .await
                 .map(|_| "已发送显示屏设置，等待被控端确认。".into())
                 .map_err(|error| format!("被控端显示屏设置失败：{error}"));
+            if result.is_err() && device_change {
+                let mut state = lock(&model);
+                state.virtual_display_installing = None;
+                state.virtual_display_install_started = None;
+            }
             report(&model, label, result);
             repaint();
             return;

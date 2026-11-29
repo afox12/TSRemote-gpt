@@ -1,0 +1,99 @@
+<# Change the monitor count of the pinned, already installed virtual display driver.
+
+The driver creates as many virtual monitors as vdd_settings.xml asks for. Its
+configuration is read when the adapter starts, so the device is restarted after
+the file is written. Only the count is edited: every other setting, resolution
+and option of the existing file is preserved.
+
+This script never installs the driver and never removes the device. It runs in
+the controlled computer's background (LocalSystem) or under an explicit
+administrator prompt. Messages stay ASCII: the caller writes the user-facing
+text, so this file needs no specific code page.
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('add', 'remove')][string]$Action,
+    [int]$MaxMonitors = 4,
+    [string]$ResultPath
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$written = $false
+try {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Changing the virtual display needs administrator permission on the controlled computer.'
+    }
+    $key = 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver'
+    $existing = Get-ItemProperty -LiteralPath $key -Name VDDPATH -ErrorAction SilentlyContinue
+    $settingsDir = if ($existing -and $existing.VDDPATH) { [string]$existing.VDDPATH } else {
+        $candidates = @(
+            (Join-Path $env:ProgramData 'TSRemote\VirtualDisplayDriver'),
+            (Join-Path $env:SystemDrive 'VirtualDisplayDriver')
+        )
+        $candidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'vdd_settings.xml') } | Select-Object -First 1
+    }
+    if ([string]::IsNullOrWhiteSpace($settingsDir)) {
+        throw 'The virtual display driver is not installed on this computer; install it first.'
+    }
+    $settings = Join-Path $settingsDir 'vdd_settings.xml'
+    if (-not (Test-Path -LiteralPath $settings)) {
+        throw "The virtual display settings file is missing: $settings"
+    }
+    $document = [xml](Get-Content -LiteralPath $settings -Raw)
+    $node = $document.SelectSingleNode('/vdd_settings/monitors/count')
+    if (-not $node) {
+        if (-not $document.SelectSingleNode('/vdd_settings/monitors')) {
+            $monitors = $document.CreateElement('monitors')
+            $document.DocumentElement.AppendChild($monitors) | Out-Null
+        }
+        $node = $document.CreateElement('count')
+        $node.InnerText = '1'
+        $document.SelectSingleNode('/vdd_settings/monitors').AppendChild($node) | Out-Null
+    }
+    $current = 0
+    if (-not [int]::TryParse($node.InnerText.Trim(), [ref]$current)) { $current = 1 }
+    if ($current -lt 1) { $current = 1 }
+    $target = if ($Action -eq 'add') { $current + 1 } else { $current - 1 }
+    if ($target -gt $MaxMonitors) { throw "The virtual display driver keeps at most $MaxMonitors monitors." }
+    if ($target -lt 0) { $target = 0 }
+    if ($target -eq $current) { throw "The virtual display driver already has $current monitor(s)." }
+    $node.InnerText = [string]$target
+    $document.Save($settings)
+    $written = $true
+
+    # The count is read when the adapter starts, so restart every virtual
+    # adapter instance that is present on this computer.
+    $devices = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction Stop |
+        Where-Object { $_.HardwareID -contains 'Root\MttVDD' })
+    if ($devices.Count -eq 0) {
+        throw 'The virtual display device is not present; repair the driver on this computer first.'
+    }
+    foreach ($device in $devices) {
+        $done = $false
+        try {
+            & "$env:WINDIR\System32\pnputil.exe" /restart-device "$($device.InstanceId)" | Out-Null
+            $done = $LASTEXITCODE -eq 0
+        } catch { $done = $false }
+        if (-not $done) {
+            try {
+                Disable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
+                Start-Sleep -Milliseconds 600
+                Enable-PnpDevice -InstanceId $device.InstanceId -Confirm:$false -ErrorAction Stop
+                $done = $true
+            } catch { $done = $false }
+        }
+        if (-not $done) { throw "Windows refused to restart the virtual display device $($device.InstanceId)." }
+    }
+    if ($ResultPath) { [IO.File]::WriteAllText($ResultPath, "count=$target", [Text.UTF8Encoding]::new($false)) }
+    Write-Output "count=$target"
+    exit 0
+} catch {
+    $failure = $_.Exception
+    while ($failure.InnerException) { $failure = $failure.InnerException }
+    $message = $failure.Message
+    if ($written) { $message = "$message The settings file was changed; restart the controlled computer if the monitor count did not apply." }
+    if ($ResultPath) { [IO.File]::WriteAllText($ResultPath, $message, [Text.UTF8Encoding]::new($false)) }
+    Write-Error $message -ErrorAction Continue
+    exit 1
+}

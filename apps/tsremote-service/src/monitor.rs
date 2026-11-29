@@ -18,9 +18,10 @@ use crate::state::{Shared, lock};
 /// How often the path of active sessions is compared with Tailscale's view.
 const PATH_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
-async fn install_remote_virtual_display(shared: Arc<Shared>, local_id: u64) {
-    use tsremote_protocol::message::{HostDevicesConfigure, VirtualDisplayInstallResult};
-    let authorized = shared.manager.session(local_id).is_some_and(|session| {
+/// Whether a session may change the controlled computer's displays: it must be
+/// an incoming control session that currently owns the screen.
+fn display_change_authorized(shared: &Shared, local_id: u64) -> bool {
+    shared.manager.session(local_id).is_some_and(|session| {
         session.direction == tsremote_session::Direction::Incoming
             && session.state.is_active()
             && session.permissions.contains(
@@ -31,7 +32,71 @@ async fn install_remote_virtual_display(shared: Arc<Shared>, local_id: u64) {
         && shared
             .capture_fence
             .with_owner(&shared.capture_target, local_id, || ())
-            .is_some();
+            .is_some()
+}
+
+/// Adds or removes one virtual monitor of the pinned driver.
+///
+/// The driver reads its monitor count when the adapter starts, so this runs in
+/// the background (LocalSystem) rather than in the desktop agent: the agent is
+/// an ordinary user process and cannot restart a display device. The agent is
+/// asked to refresh its list twice, because Windows enumerates the new monitor
+/// asynchronously.
+async fn configure_virtual_monitors(shared: Arc<Shared>, local_id: u64, add: bool) {
+    use tsremote_protocol::message::{HostDisplayConfigure, VirtualDisplayInstallResult};
+    let authorized = display_change_authorized(&shared, local_id);
+    let result = if !authorized {
+        Err("远控已停止或控制权限已撤销，未修改虚拟屏。".to_owned())
+    } else if shared
+        .virtual_display_installing
+        .swap(true, Ordering::SeqCst)
+    {
+        Err("被控端已有一个虚拟屏任务，请稍后刷新。".to_owned())
+    } else {
+        let result = tokio::task::spawn_blocking(move || {
+            tsremote_platform::virtual_display::set_monitor_count(add)
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("被控端虚拟屏任务异常：{error}")));
+        shared
+            .virtual_display_installing
+            .store(false, Ordering::SeqCst);
+        if result.is_ok() {
+            let refresh = || ServiceMessage::ConfigureHostDisplay {
+                request: HostDisplayConfigure {
+                    action: tsremote_protocol::message::HostDisplayAction::Refresh,
+                },
+            };
+            let _ = shared.agent_cmd.send(refresh());
+            let commands = shared.agent_cmd.clone();
+            tokio::spawn(async move {
+                for delay in [2u64, 6] {
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    let _ = commands.send(refresh());
+                }
+            });
+        }
+        result
+    };
+    let result = match result {
+        Ok(reason) => VirtualDisplayInstallResult {
+            ok: true,
+            reason: tsremote_protocol::message::truncate_reason(reason),
+        },
+        Err(reason) => VirtualDisplayInstallResult {
+            ok: false,
+            reason: tsremote_protocol::message::truncate_reason(reason),
+        },
+    };
+    let _ = shared
+        .manager
+        .send_virtual_display_install_result(local_id, result)
+        .await;
+}
+
+async fn install_remote_virtual_display(shared: Arc<Shared>, local_id: u64) {
+    use tsremote_protocol::message::{HostDevicesConfigure, VirtualDisplayInstallResult};
+    let authorized = display_change_authorized(&shared, local_id);
     let result = if !authorized {
         Err("远控已停止或控制权限已撤销，未安装驱动。".to_owned())
     } else if shared
@@ -257,6 +322,24 @@ pub(crate) async fn forward_session_events(
                         continue;
                     }
                     SessionEvent::HostDisplayConfigure { local_id, request } => {
+                        // Creating or removing a monitor is a device change that
+                        // needs administrator rights, so the background performs
+                        // it instead of the ordinary-user desktop agent.
+                        match request.action {
+                            tsremote_protocol::message::HostDisplayAction::AddVirtual => {
+                                let shared = shared.clone();
+                                tokio::spawn(configure_virtual_monitors(shared, local_id, true));
+                                continue;
+                            }
+                            tsremote_protocol::message::HostDisplayAction::RemoveVirtual {
+                                ..
+                            } => {
+                                let shared = shared.clone();
+                                tokio::spawn(configure_virtual_monitors(shared, local_id, false));
+                                continue;
+                            }
+                            _ => {}
+                        }
                         let accepted = shared.agent_connected.load(Ordering::SeqCst)
                             && shared
                                 .capture_fence
